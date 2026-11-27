@@ -9,6 +9,7 @@ Work :: struct {
     mutex: Mutex;
     total: s64;
     atomic_total: s64;
+    atomic_small: u16;  // 4 * 10000 * 3 = 120000 wraps around to 54464
 }
 
 worker :: (thread: *Thread) -> s64 {
@@ -18,6 +19,7 @@ worker :: (thread: *Thread) -> s64 {
         work.total += 1;
         unlock(*work.mutex);
         atomic_add(*work.atomic_total, 2);
+        atomic_add(*work.atomic_small, 3);
     }
     // Each thread has its own context and temporary storage.
     s := tprint("thread %", context.thread_index);
@@ -43,7 +45,7 @@ main :: () {
     for * threads  while !thread_is_done(it, 100) {}
     indices_ok := true;
     for threads  indices_ok = indices_ok && it.result == it.index && it.index > 0;
-    print("% % %\n", work.total, work.atomic_total, indices_ok);
+    print("% % % %\n", work.total, work.atomic_total, work.atomic_small, indices_ok);
     print("main thread index %\n", context.thread_index);
     for * threads  thread_deinit(it);
     destroy(*work.mutex);

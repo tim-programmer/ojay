@@ -1,0 +1,8 @@
+int 42
+float 2.5
+string ab x3
+(string, s64) -> string
+225 (u8) -> u8
+21 (s64) -> s64
+int 9 calls 0
+144

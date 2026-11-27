@@ -271,6 +271,7 @@ extern uint8_t __ojay_semihost_always __attribute__((weak));
  * could show the output. */
 #define OJAY_DEBUGGER_MAGIC 0x5E41D0B6u
 extern uint8_t __ojay_console_mcxn947 __attribute__((weak));
+extern uint8_t __ojay_console_mps2 __attribute__((weak));
 extern uint8_t __ojay_console_plain __attribute__((weak));
 extern void __ojay_console_write(const uint8_t *data, int64_t len) __attribute__((weak));
 extern void __ojay_console_write_error(const uint8_t *data, int64_t len) __attribute__((weak));
@@ -278,7 +279,8 @@ extern void __ojay_console_write_error(const uint8_t *data, int64_t len) __attri
 static int debugger_announced; /* set by Reset_Handler */
 
 static int have_console(void) {
-  return __ojay_console_write != 0 || (uintptr_t)&__ojay_console_mcxn947 != 0;
+  return __ojay_console_write != 0 || (uintptr_t)&__ojay_console_mcxn947 != 0 ||
+         (uintptr_t)&__ojay_console_mps2 != 0;
 }
 
 static int semihost_available(void) {
@@ -305,16 +307,31 @@ static int semihost_available(void) {
 #define LPUART_STAT_RDRF (1u << 21)
 #define LPUART_STAT_ERRORS (0xFu << 16) /* OR, NF, FE, PF (write 1 to clear) */
 
-static int mcx_uart_ready;
+#define NVIC_ISER(n) MMIO(0xE000E100u + 4u * (n))
 
-/* Received bytes, from the receive interrupt (head) to mcx_uart_read (tail).
+/* Which built-in UART the board script selected. */
+static int uart_is_mcx(void) { return (uintptr_t)&__ojay_console_mcxn947 != 0; }
+static int uart_is_mps2(void) { return (uintptr_t)&__ojay_console_mps2 != 0; }
+static int have_uart(void) { return uart_is_mcx() || uart_is_mps2(); }
+
+static int uart_ready;
+
+/* Received bytes, from the receive interrupt (head) to uart_read (tail).
  * The indices only grow; a byte that finds the ring full is dropped. */
-#define MCX_RX_RING 512
-static volatile uint8_t mcx_rx_ring[MCX_RX_RING];
-static volatile uint32_t mcx_rx_head, mcx_rx_tail;
+#define UART_RX_RING 512
+static volatile uint8_t uart_rx_ring[UART_RX_RING];
+static volatile uint32_t uart_rx_head, uart_rx_tail;
+
+static void uart_received(uint8_t c) {
+  uint32_t h = uart_rx_head;
+  if (h - uart_rx_tail < UART_RX_RING) {
+    uart_rx_ring[h % UART_RX_RING] = c;
+    uart_rx_head = h + 1;
+  }
+}
+
 #define LPUART_CTRL_RIE (1u << 21)
 #define MCX_LP_FLEXCOMM4_IRQ 39
-#define NVIC_ISER(n) MMIO(0xE000E100u + 4u * (n))
 
 /* LP_FLEXCOMM4's interrupt (vector 16 + MCX_LP_FLEXCOMM4_IRQ): moves what
  * the receive FIFO holds into the ring and clears receive errors (overrun). */
@@ -323,12 +340,7 @@ void __ojay_mcx_uart_irq(void) {
     uint32_t stat = MMIO(MCX_FC4 + LPUART_STAT);
     if (stat & LPUART_STAT_ERRORS) MMIO(MCX_FC4 + LPUART_STAT) = stat & LPUART_STAT_ERRORS;
     if (!(stat & LPUART_STAT_RDRF)) break;
-    uint8_t c = (uint8_t)MMIO(MCX_FC4 + LPUART_DATA);
-    uint32_t h = mcx_rx_head;
-    if (h - mcx_rx_tail < MCX_RX_RING) {
-      mcx_rx_ring[h % MCX_RX_RING] = c;
-      mcx_rx_head = h + 1;
-    }
+    uart_received((uint8_t)MMIO(MCX_FC4 + LPUART_DATA));
   }
 }
 
@@ -355,56 +367,93 @@ static void mcx_uart_init(void) {
   /* Receive interrupt: when the FIFO holds more than WATER.RXWATER (0) bytes. */
   MMIO(MCX_FC4 + LPUART_CTRL) |= LPUART_CTRL_RIE;
   NVIC_ISER(MCX_LP_FLEXCOMM4_IRQ / 32) = 1u << (MCX_LP_FLEXCOMM4_IRQ % 32);
-  mcx_uart_ready = 1;
+}
+
+/* ---- Arm MPS2+ AN505 (and QEMU's mps2-an505): UART0, an Arm CMSDK APB UART
+ * (registers from the CMSDK technical reference manual), at its secure
+ * alias, 115200 baud from the 20 MHz peripheral clock; its receive
+ * interrupt is IRQ 32 (the AN505 application note's interrupt map). */
+#define MPS2_UART0 0x50200000u
+#define CMSDK_DATA 0x00u
+#define CMSDK_STATE 0x04u   /* TXBF (bit 0), RXBF (bit 1), TX / RX overrun (bits 2, 3; write 1 to clear) */
+#define CMSDK_CTRL 0x08u    /* TXEN, RXEN, TXINTEN, RXINTEN, ... */
+#define CMSDK_INTCLEAR 0x0Cu
+#define CMSDK_BAUDDIV 0x10u
+#define MPS2_UART0_RX_IRQ 32
+
+void __ojay_mps2_uart_irq(void) {
+  MMIO(MPS2_UART0 + CMSDK_INTCLEAR) = 2u;  /* RX */
+  while (MMIO(MPS2_UART0 + CMSDK_STATE) & 2u) uart_received((uint8_t)MMIO(MPS2_UART0 + CMSDK_DATA));
+  MMIO(MPS2_UART0 + CMSDK_STATE) = 0xCu;   /* overruns */
+}
+
+static void mps2_uart_init(void) {
+  MMIO(MPS2_UART0 + CMSDK_BAUDDIV) = 20000000u / 115200u;
+  MMIO(MPS2_UART0 + CMSDK_CTRL) = 1u | 2u | 8u;  /* TXEN, RXEN, RXINTEN */
+  /* Reading DATA drops a stale byte, and makes QEMU's UART (which only
+   * checks for input again when DATA is read) start taking input. */
+  (void)MMIO(MPS2_UART0 + CMSDK_DATA);
+  NVIC_ISER(MPS2_UART0_RX_IRQ / 32) = 1u << (MPS2_UART0_RX_IRQ % 32);
+}
+
+static void uart_init(void) {
+  if (uart_is_mcx()) mcx_uart_init();
+  else mps2_uart_init();
+  uart_ready = 1;
 }
 
 /* Which stream the UART is carrying (2: inside the stderr escapes). */
-static int mcx_uart_stream = 1;
+static int uart_stream = 1;
 
-static void mcx_uart_put(uint8_t c) {
-  while (!(MMIO(MCX_FC4 + LPUART_STAT) & LPUART_STAT_TDRE)) {}
-  MMIO(MCX_FC4 + LPUART_DATA) = c;
+static void uart_put(uint8_t c) {
+  if (uart_is_mcx()) {
+    while (!(MMIO(MCX_FC4 + LPUART_STAT) & LPUART_STAT_TDRE)) {}
+    MMIO(MCX_FC4 + LPUART_DATA) = c;
+  } else {
+    while (MMIO(MPS2_UART0 + CMSDK_STATE) & 1u) {}
+    MMIO(MPS2_UART0 + CMSDK_DATA) = c;
+  }
 }
 
-static void mcx_uart_switch(int fd) {
+static void uart_switch(int fd) {
   int stream = fd == 2 ? 2 : 1;
-  if (stream == mcx_uart_stream || (uintptr_t)&__ojay_console_plain != 0) return;
+  if (stream == uart_stream || (uintptr_t)&__ojay_console_plain != 0) return;
   const char *esc = stream == 2 ? "\033[31m" : "\033[39m";
-  while (*esc) mcx_uart_put((uint8_t)*esc++);
-  mcx_uart_stream = stream;
+  while (*esc) uart_put((uint8_t)*esc++);
+  uart_stream = stream;
 }
 
-static void mcx_uart_write(int fd, const uint8_t *p, int64_t n) {
-  if (!mcx_uart_ready) mcx_uart_init();
-  mcx_uart_switch(fd);
+static void uart_write(int fd, const uint8_t *p, int64_t n) {
+  if (!uart_ready) uart_init();
+  uart_switch(fd);
   for (int64_t i = 0; i < n; i++) {
-    if (p[i] == '\n') mcx_uart_put('\r');
-    mcx_uart_put(p[i]);
+    if (p[i] == '\n') uart_put('\r');
+    uart_put(p[i]);
   }
 }
 
 /* Waits for at least one byte, then takes what has arrived (up to n) from
  * the ring. A terminal's Enter (CR, or CR LF) becomes "\n", and Ctrl-D ends
  * the input (reads then return 0). */
-static int64_t mcx_uart_read(uint8_t *p, int64_t n) {
+static int64_t uart_read(uint8_t *p, int64_t n) {
   static int after_cr;
   static int ended;
   if (ended) return 0;
-  if (!mcx_uart_ready) mcx_uart_init();
+  if (!uart_ready) uart_init();
   int64_t got = 0;
   while (got < n) {
-    if (mcx_rx_tail == mcx_rx_head) {
+    if (uart_rx_tail == uart_rx_head) {
       if (got > 0) break;
       /* Sleep until the next interrupt; with interrupts masked between the
        * check and the wfi, a byte arriving in between still wakes it. */
       __asm__ volatile("cpsid i" ::: "memory");
-      if (mcx_rx_tail == mcx_rx_head) __asm__ volatile("wfi");
+      if (uart_rx_tail == uart_rx_head) __asm__ volatile("wfi");
       __asm__ volatile("cpsie i" ::: "memory");
       continue;
     }
-    uint32_t t = mcx_rx_tail;
-    uint8_t c = mcx_rx_ring[t % MCX_RX_RING];
-    mcx_rx_tail = t + 1;
+    uint32_t t = uart_rx_tail;
+    uint8_t c = uart_rx_ring[t % UART_RX_RING];
+    uart_rx_tail = t + 1;
     if (c == 4) {  /* Ctrl-D: the end of the input (this read's bytes come first) */
       ended = 1;
       break;
@@ -422,21 +471,22 @@ static int64_t mcx_uart_read(uint8_t *p, int64_t n) {
 static void console_write(int fd, const void *buf, int64_t n) {
   if (fd == 2 && __ojay_console_write_error) __ojay_console_write_error((const uint8_t *)buf, n);
   else if (__ojay_console_write) __ojay_console_write((const uint8_t *)buf, n);
-  else if ((uintptr_t)&__ojay_console_mcxn947 != 0) mcx_uart_write(fd, (const uint8_t *)buf, n);
+  else if (have_uart()) uart_write(fd, (const uint8_t *)buf, n);
 }
 
 extern int64_t __ojay_console_read(uint8_t *data, int64_t len) __attribute__((weak));
 
 static int64_t console_read(uint8_t *buf, int64_t n) {
   if (__ojay_console_read) return __ojay_console_read(buf, n);
-  if ((uintptr_t)&__ojay_console_mcxn947 != 0) return mcx_uart_read(buf, n);
+  if (have_uart()) return uart_read(buf, n);
   return -1;
 }
 
 static void console_drain(void) {
-  if (!__ojay_console_write && mcx_uart_ready) {
-    mcx_uart_switch(1);  /* (the terminal's color back to the default) */
-    while (!(MMIO(MCX_FC4 + LPUART_STAT) & LPUART_STAT_TC)) {}
+  if (!__ojay_console_write && uart_ready) {
+    uart_switch(1);  /* (the terminal's color back to the default) */
+    if (uart_is_mcx()) while (!(MMIO(MCX_FC4 + LPUART_STAT) & LPUART_STAT_TC)) {}
+    else while (MMIO(MPS2_UART0 + CMSDK_STATE) & 1u) {}
   }
 }
 
@@ -480,16 +530,24 @@ static int64_t plat_read(uint8_t *buf, int64_t n) {
   return r < 0 || r > n ? -1 : n - r;
 }
 
-/* Without semihosting the program ends in a wfi loop with r0 = OJAY_EXITED_MAGIC
- * and r1 = the exit status, where a debugger can read them. */
+/* Without semihosting the program ends in a wfi loop, at the global label
+ * __ojay_exited, with r0 = OJAY_EXITED_MAGIC and r1 = the exit status, where
+ * a debugger can read them (tools/run_mps2.py breaks there). */
 #define OJAY_EXITED_MAGIC 0xE417C0DEu
+
+__asm__(".section .text.__ojay_exited, \"ax\", %progbits\n"
+        ".global __ojay_exited\n"
+        ".type __ojay_exited, %function\n"
+        ".thumb_func\n"
+        "__ojay_exited:\n"
+        "  wfi\n"
+        "  b __ojay_exited\n");
+__attribute__((noreturn)) void __ojay_exited(uint32_t magic, uint32_t status);
 
 __attribute__((noreturn)) static void plat_exit(int code) {
   if (!semihost_available()) {
     console_drain();
-    register uint32_t r0 __asm__("r0") = OJAY_EXITED_MAGIC;
-    register uint32_t r1 __asm__("r1") = (uint32_t)code;
-    for (;;) __asm__ volatile("wfi" : : "r"(r0), "r"(r1));
+    __ojay_exited(OJAY_EXITED_MAGIC, (uint32_t)code);
   }
   {
     /* ADP_Stopped_ApplicationExit with an exit code (SYS_EXIT_EXTENDED),
@@ -1935,6 +1993,7 @@ __asm__(
     ".global Reset_Handler\n"
     ".type Reset_Handler, %function\n"
     ".thumb_func\n"
+    ".weak __ojay_board_mcxn947\n"
     "Reset_Handler:\n"
     "  ldr r2, =__ojay_board_mcxn947\n"
     "  cbz r2, 1f\n"
@@ -1973,8 +2032,7 @@ __attribute__((noreturn, used)) void __ojay_reset(uint32_t r0, uint32_t r1) {
   for (uint8_t *d = __bss_start; d < __bss_end;) *d++ = 0;
   debugger_announced = announced;
   /* Drive the console's TX line from the start when it will carry the output. */
-  if (!semihost_available() && !__ojay_console_write && (uintptr_t)&__ojay_console_mcxn947 != 0)
-    mcx_uart_init();
+  if (!semihost_available() && !__ojay_console_write && have_uart()) uart_init();
   int argc = 0;
   char **argv = 0;
   if (semihost_available()) {  /* the arguments the debugger (or simulator) was given */
@@ -2038,9 +2096,10 @@ void Default_Handler(void);
 
 
 /* The vector table: the core exceptions, then the device interrupts up to
- * the one the runtime uses, the MCX N947's LP_FLEXCOMM4 (the UART console's
- * receive interrupt, enabled only on that board). The others are never
- * enabled by the runtime. */
+ * the last one the runtime uses: the UART consoles' receive interrupts, the
+ * MPS2 AN505's UART0 RX (IRQ 32) and the MCX N947's LP_FLEXCOMM4 (IRQ 39),
+ * each enabled only on its board. The others are never enabled by the
+ * runtime. */
 __attribute__((section(".vectors"), used)) const Vector __ojay_vectors[OJAY_VECTORS] = {
     (Vector)(uintptr_t)__stack_top,
     (Vector)Reset_Handler,
@@ -2056,7 +2115,9 @@ __attribute__((section(".vectors"), used)) const Vector __ojay_vectors[OJAY_VECT
     0,                       /* reserved */
     (Vector)Default_Handler, /* PendSV */
     (Vector)Default_Handler, /* SysTick */
-    [16 ... 16 + MCX_LP_FLEXCOMM4_IRQ - 1] = (Vector)Default_Handler,
+    [16 ... 16 + MPS2_UART0_RX_IRQ - 1] = (Vector)Default_Handler,
+    [16 + MPS2_UART0_RX_IRQ] = (Vector)__ojay_mps2_uart_irq,
+    [16 + MPS2_UART0_RX_IRQ + 1 ... 16 + MCX_LP_FLEXCOMM4_IRQ - 1] = (Vector)Default_Handler,
     [16 + MCX_LP_FLEXCOMM4_IRQ] = (Vector)__ojay_mcx_uart_irq,
 };
 
@@ -2230,9 +2291,11 @@ int32_t __ojay_semihost_call(int32_t op, void *args) {
 /* ------------------------------------------------------------------------ */
 /* Atomics and cooperative tasks (the Thread module)                         */
 /*                                                                           */
-/* 64-bit atomics for the Thread module. x86-64 has the instructions; the    */
-/* 32-bit microcontrollers have no 64-bit exclusive access, so the update is */
-/* done with interrupts masked (they are single core).                       */
+/* Atomics for the Thread module (atomic_add, atomic_swap, compare_and_swap */
+/* on 1-, 2-, 4- and 8-byte values). Up to 32 bits every target has the     */
+/* instructions (x86 lock prefix, Arm LDREX/STREX, RISC-V LR/SC and AMOs);   */
+/* the 32-bit microcontrollers have no 64-bit exclusive access, so there the */
+/* 64-bit update is done with interrupts masked (they are single core).      */
 
 #if defined(OJAY_PLATFORM_CORTEXM)
 static inline uint32_t irq_save(void) {
@@ -2250,11 +2313,26 @@ static inline uint32_t irq_save(void) {
 static inline void irq_restore(uint32_t m) { __asm__ volatile("csrs mstatus, %0" : : "r"(m & 8) : "memory"); }
 #endif
 
+#define OJAY_ATOMICS(BITS, T)                                                         \
+  T __ojay_atomic_add##BITS(T *p, T delta) {                                          \
+    return __atomic_fetch_add(p, delta, __ATOMIC_SEQ_CST);                            \
+  }                                                                                   \
+  T __ojay_atomic_swap##BITS(T *p, T value) {                                         \
+    return __atomic_exchange_n(p, value, __ATOMIC_SEQ_CST);                           \
+  }                                                                                   \
+  T __ojay_atomic_cas##BITS(T *p, T expected, T desired) {                            \
+    __atomic_compare_exchange_n(p, &expected, desired, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); \
+    return expected; /* the old value */                                              \
+  }
+OJAY_ATOMICS(8, uint8_t)
+OJAY_ATOMICS(16, uint16_t)
+OJAY_ATOMICS(32, uint32_t)
+
 #if defined(OJAY_PLATFORM_CORTEXM) || defined(OJAY_RISCV_BAREMETAL)
 int64_t __ojay_atomic_add64(int64_t *p, int64_t delta) {
   uint32_t m = irq_save();
   int64_t old = *(volatile int64_t *)p;
-  *(volatile int64_t *)p = old + delta;
+  *(volatile int64_t *)p = (int64_t)((uint64_t)old + (uint64_t)delta);
   irq_restore(m);
   return old;
 }
@@ -2273,10 +2351,7 @@ int64_t __ojay_atomic_cas64(int64_t *p, int64_t expected, int64_t desired) {
   return old;
 }
 #else
-int64_t __ojay_atomic_cas64(int64_t *p, int64_t expected, int64_t desired) {
-  __atomic_compare_exchange_n(p, &expected, desired, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
-  return expected; /* the old value */
-}
+OJAY_ATOMICS(64, int64_t)
 #endif
 
 /* Cooperative tasks (bare metal). The Thread module keeps the run queue (in

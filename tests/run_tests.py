@@ -41,11 +41,14 @@ runtime (the same commands as in README.md) and runs the result. ARM32
 (Cortex-M33) images are executed, in order of preference, on:
   board        an FRDM-MCXN947 attached through its MCU-Link (RAM images,
                loaded with OpenOCD by tools/run_mcxn947.py)
-  qemu         qemu-system-arm -M mps2-an505
+  qemu         qemu-system-arm -M mps2-an505 (PATH, ~/.local/xpack or
+               $OJAY_QEMU_ARM), with semihosting
 otherwise they are only linked and checked. Override with
---arm=board|board-flash|board-uart|qemu|none (board-flash programs each test
-into flash; board-uart runs RAM images without semihosting and reads their
-output from the board's UART, which also carries what they write to stderr).
+--arm=board|board-flash|board-uart|qemu|qemu-uart|none (board-flash programs
+each test into flash; board-uart runs RAM images without semihosting and reads
+their output from the board's UART, which also carries what they write to
+stderr; qemu-uart does the same under QEMU with mps2-an505-uart.ld, through
+tools/run_mps2.py).
 
 RISC-V (ESP32-C6) images are run on an attached ESP32-C6 through its built-in
 USB-JTAG (RAM images, loaded with openocd-esp32 by tools/run_esp32c6.py) when
@@ -90,6 +93,17 @@ def find_riscv_fpu_tools():
         found = sorted(glob.glob(os.path.expanduser(f"~/.local/xpack/*/bin/{name}")))
         return found[-1] if found else None
     return find("OJAY_RISCV_FPU_GCC", "riscv-none-elf-gcc"), find("OJAY_QEMU_RISCV32", "qemu-system-riscv32")
+
+
+def find_qemu_arm():
+    """qemu-system-arm: $OJAY_QEMU_ARM, PATH or ~/.local/xpack."""
+    if os.environ.get("OJAY_QEMU_ARM"):
+        return os.environ["OJAY_QEMU_ARM"]
+    found = shutil.which("qemu-system-arm")
+    if found:
+        return found
+    found = sorted(glob.glob(os.path.expanduser("~/.local/xpack/*/bin/qemu-system-arm")))
+    return found[-1] if found else None
 
 
 def esp_openocd_present():
@@ -157,7 +171,7 @@ def make_configs(build_dir, arm_mode, riscv_mode, riscv_fpu_mode):
     if arm_mode == "auto":
         if mcu_link_present() and shutil.which("openocd") and board_responds("run_mcxn947.py"):
             arm_mode = "board"
-        elif shutil.which("qemu-system-arm"):
+        elif find_qemu_arm():
             arm_mode = "qemu"
         else:
             arm_mode = "none"
@@ -173,13 +187,17 @@ def make_configs(build_dir, arm_mode, riscv_mode, riscv_fpu_mode):
             [sys.executable, run_board, "--flash", "--timeout", "20"], "MCX N947 board (flash)"
     elif arm_mode == "qemu":
         arm_link, arm_run, where = link_arm("mps2-an505.ld"), \
-            [shutil.which("qemu-system-arm"), "-M", "mps2-an505", "-nographic", "-monitor", "none", "-serial",
+            [find_qemu_arm(), "-M", "mps2-an505", "-nographic", "-monitor", "none", "-serial",
              "none", "-semihosting-config", "enable=on,target=native", "-kernel"], "QEMU mps2-an505"
+    elif arm_mode == "qemu-uart":
+        arm_link, arm_run, where = link_arm("mps2-an505-uart.ld"), \
+            [sys.executable, os.path.join(REPO, "tools", "run_mps2.py"), "--timeout", "30"], \
+            "QEMU mps2-an505 (UART console)"
     else:
         arm_link, arm_run, where = link_arm("mcxn947-flash.ld"), False, "linked only, not executed"
 
     # Without semihosting (no arguments, no files): `// SKIP: uart` skips these.
-    arm_suffix = " uart" if arm_mode == "board-uart" else ""
+    arm_suffix = " uart" if arm_mode in ("board-uart", "qemu-uart") else ""
 
     configs_rv = []
     rv_where = "skipped" if riscv_mode == "skip" else "toolchain (riscv32-esp-elf-gcc) not found; skipped"
@@ -284,7 +302,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--build-dir", default=os.path.join(REPO, "build"))
     ap.add_argument("--filter", default="")
-    ap.add_argument("--arm", choices=["auto", "board", "board-flash", "board-uart", "qemu", "none"], default="auto",
+    ap.add_argument("--arm", choices=["auto", "board", "board-flash", "board-uart", "qemu", "qemu-uart", "none"], default="auto",
                     help="where to execute ARM32 tests (default: auto)")
     ap.add_argument("--riscv", choices=["auto", "board", "none", "skip"], default="auto",
                     help="where to execute RISC-V tests (default: auto)")

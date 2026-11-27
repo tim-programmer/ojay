@@ -3266,6 +3266,7 @@ class Checker : public InterpHost {
           e->cv = ConstValue::of_string(proc_->name);
           return T.string_t;
         }
+        if (d->name == "procedure_of_call") return check_procedure_of_call(d);
         if (d->name == "exists") {
           e->cv = ConstValue::of_bool(name_exists(d->operand));
           return T.bool_t;
@@ -3280,6 +3281,28 @@ class Checker : public InterpHost {
       default:
         fail(e->loc, "unexpected node in expression");
     }
+  }
+
+  // `#procedure_of_call(f(args))`: the procedure the call would call, as a
+  // constant procedure value, without calling it. The call is checked as
+  // usual (overloads, polymorphic instances, defaults), so its arguments are
+  // typechecked but never evaluated. Its type is the procedure's own (a
+  // polymorphic instance's without its compile-time parameters).
+  Type* check_procedure_of_call(DirectiveExpr* d) {
+    auto* c = static_cast<Call*>(d->operand);
+    check_call(c, nullptr);
+    if (c->expansion) fail(d->loc, "#procedure_of_call of an #expand macro: a macro is expanded, not called");
+    if (c->builtin != Builtin::None)
+      fail(d->loc, "#procedure_of_call of a built-in procedure, which has no procedure value");
+    ProcLit* p = nullptr;
+    if (c->callee->kind == NK::Ident && static_cast<Ident*>(c->callee)->sym &&
+        static_cast<Ident*>(c->callee)->sym->kind == SymKind::Proc)
+      p = static_cast<Ident*>(c->callee)->sym->proc;
+    if (!p) fail(d->loc, "#procedure_of_call needs a call of a named procedure, not of a procedure value");
+    want_proc(p);
+    d->cv = ConstValue::procedure(p);
+    d->type = c->proc_type;
+    return d->type;
   }
 
   // The procedure initializer_of(t) returns: `(p: *t) { p.* = <t's default>; }`,
@@ -4714,6 +4737,33 @@ class Checker : public InterpHost {
     for_each_poly(e, f, true);
     return found;
   }
+  // Whether value expression e (a constant's value, unchecked) names `name`.
+  static bool value_mentions(Expr* e, const std::string& name) {
+    if (!e) return false;
+    switch (e->kind) {
+      case NK::Ident: return static_cast<Ident*>(e)->name == name;
+      case NK::Unary: return value_mentions(static_cast<Unary*>(e)->operand, name);
+      case NK::Binary:
+        return value_mentions(static_cast<Binary*>(e)->lhs, name) || value_mentions(static_cast<Binary*>(e)->rhs, name);
+      case NK::Call: {
+        auto* c = static_cast<Call*>(e);
+        if (value_mentions(c->callee, name)) return true;
+        for (auto& a : c->args)
+          if (value_mentions(a.value, name)) return true;
+        return false;
+      }
+      case NK::Index:
+        return value_mentions(static_cast<Index*>(e)->base, name) || value_mentions(static_cast<Index*>(e)->index, name);
+      case NK::Member: return value_mentions(static_cast<Member*>(e)->base, name);
+      case NK::Cast:
+        return value_mentions(static_cast<Cast*>(e)->type_expr, name) || value_mentions(static_cast<Cast*>(e)->operand, name);
+      case NK::Ifx: {
+        auto* x = static_cast<Ifx*>(e);
+        return value_mentions(x->cond, name) || value_mentions(x->then_e, name) || value_mentions(x->else_e, name);
+      }
+      default: return mentions(e, name);
+    }
+  }
   static Ident* find_poly(Expr* e) {
     Ident* found = nullptr;
     auto f = [&](Ident* id) { if (!found) found = id; };
@@ -5677,6 +5727,26 @@ class Checker : public InterpHost {
         if (mentions(e, n)) return true;
       return false;
     };
+    auto value_uses_params = [&](Expr* e) {
+      for (const std::string& n : names)
+        if (value_mentions(e, n)) return true;
+      return false;
+    };
+    // The struct's constants that depend on the parameters (`SIZE :: N * 2;`,
+    // also through each other) count as uses of them.
+    for (bool grew = true; grew;) {
+      grew = false;
+      for (Decl* d : sd->members) {
+        if (!d->is_const || d->names.size() != 1 || d->values.size() != 1 || d->values[0]->kind == NK::ProcLit)
+          continue;
+        const std::string& n = d->names[0].name;
+        if (std::find(names.begin(), names.end(), n) != names.end()) continue;
+        if (value_uses_params(d->values[0]) || (d->type_expr && uses_params(d->type_expr))) {
+          names.push_back(n);
+          grew = true;
+        }
+      }
+    }
     std::function<Type*(Expr*, Type*)> describe = [&](Expr* e, Type* it) -> Type* {
       if (!uses_params(e)) return it;
       switch (e->kind) {
@@ -5726,6 +5796,38 @@ class Checker : public InterpHost {
         break;
       }
       t->fields.push_back(g);
+    }
+    // The constants, at the same places among the members. A typed constant
+    // (`N : T : 0;`) and a procedure are described like member types (a
+    // procedure from its parameter and return types); an untyped one has the
+    // instance's type, a type constant is a Type.
+    for (const StructConstant& k : inst->constants) {
+      StructConstant c = k;
+      for (Decl* d : sd->members) {
+        if (!d->is_const || d->names.size() != 1 || d->names[0].name != k.name) continue;
+        if (k.type == T.type_t) break;
+        if (d->type_expr) {
+          c.type = describe(d->type_expr, k.type);
+        } else if (k.type->is_proc() && d->values.size() == 1 && d->values[0]->kind == NK::ProcLit) {
+          auto* pl = static_cast<ProcLit*>(d->values[0]);
+          if (pl->params.size() != k.type->params.size() || pl->returns.size() != k.type->returns.size()) break;
+          std::vector<Type*> ps, rs;
+          for (size_t i = 0; i < pl->params.size(); ++i) {
+            Type* want = k.type->params[i];
+            Expr* te = pl->params[i]->type_expr;
+            if (!te) ps.push_back(want);
+            else if (pl->params[i]->is_vararg && want->is_view())
+              ps.push_back(T.array_of(describe(te, want->elem), ArrayKind::View));
+            else ps.push_back(describe(te, want));
+          }
+          for (size_t i = 0; i < pl->returns.size(); ++i)
+            rs.push_back(pl->returns[i].type_expr ? describe(pl->returns[i].type_expr, k.type->returns[i])
+                                                  : k.type->returns[i]);
+          c.type = T.proc(ps, rs, k.type->c_call, k.type->vararg);
+        }
+        break;
+      }
+      t->constants.push_back(c);
     }
   }
 

@@ -1,6 +1,7 @@
 // get_command_line_arguments() and Jai's __command_line_arguments (C strings): on Linux from argv, on the boards from semihosting (SYS_GET_CMDLINE).
 // COMPILE_OUTPUT: at compile time: 0
 // ARGS: one "two words" 3 ""
+// SKIP: uart
 #import "Basic";
 
 main :: () {

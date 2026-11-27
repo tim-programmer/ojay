@@ -76,36 +76,67 @@ thread_init :: (thread: *Thread, proc: Thread_Proc, temporary_storage_size: s32 
 
 // ------------------------------------------------------------------ atomics
 
-#if CPU == .X64 {
+// On 1-, 2-, 4- and 8-byte values: integers, enums, distinct types of them
+// and (atomic_swap, compare_and_swap) pointers. The runtime does them with the
+// target's atomic instructions; 64-bit values on the 32-bit microcontrollers
+// (which have no 64-bit atomic access) with interrupts masked.
 
-// Adds `delta` to the s64 at `p` as one indivisible step; returns the old value.
-atomic_add :: (p: *s64, delta: s64) -> s64 {
-    v := delta;
-    #asm { lock xadd qword ptr [p], v }
-    return v;
+// Adds `delta` to the integer at `p` as one indivisible step (wrapping
+// around); returns the old value.
+atomic_add :: (p: *$T, delta: T) -> T #modify { return atomic_kind(T, false), "atomic_add needs an integer of 1, 2, 4 or 8 bytes"; } {
+    #if size_of(T) == 1       r := __ojay_atomic_add8(cast(*u8) p, (cast(*u8) *delta).*);
+    else #if size_of(T) == 2  r := __ojay_atomic_add16(cast(*u16) p, (cast(*u16) *delta).*);
+    else #if size_of(T) == 4  r := __ojay_atomic_add32(cast(*u32) p, (cast(*u32) *delta).*);
+    else                      r := __ojay_atomic_add64(cast(*s64) p, (cast(*s64) *delta).*);
+    return (cast(*T) *r).*;
 }
 
 // Stores `value` at `p` as one indivisible step; returns the old value.
-atomic_swap :: (p: *s64, value: s64) -> s64 {
-    v := value;
-    #asm { xchg qword ptr [p], v }
-    return v;
-}
-
-} else {
-
-// (The microcontrollers have no 64-bit atomic instructions: the runtime does
-// these with interrupts masked.)
-atomic_add :: (p: *s64, delta: s64) -> s64 { return __ojay_atomic_add64(p, delta); }
-atomic_swap :: (p: *s64, value: s64) -> s64 { return __ojay_atomic_swap64(p, value); }
-
+atomic_swap :: (p: *$T, value: T) -> T #modify { return atomic_kind(T, true), "atomic_swap needs an integer or pointer of 1, 2, 4 or 8 bytes"; } {
+    #if size_of(T) == 1       r := __ojay_atomic_swap8(cast(*u8) p, (cast(*u8) *value).*);
+    else #if size_of(T) == 2  r := __ojay_atomic_swap16(cast(*u16) p, (cast(*u16) *value).*);
+    else #if size_of(T) == 4  r := __ojay_atomic_swap32(cast(*u32) p, (cast(*u32) *value).*);
+    else                      r := __ojay_atomic_swap64(cast(*s64) p, (cast(*s64) *value).*);
+    return (cast(*T) *r).*;
 }
 
 // Stores `new` at `p` if it holds `old`, as one indivisible step; returns
 // whether it did.
-compare_and_swap :: (p: *s64, old: s64, new: s64) -> bool {
-    return __ojay_atomic_cas64(p, old, new) == old;
+compare_and_swap :: (p: *$T, old: T, new: T) -> bool #modify { return atomic_kind(T, true), "compare_and_swap needs an integer or pointer of 1, 2, 4 or 8 bytes"; } {
+    #if size_of(T) == 1       return __ojay_atomic_cas8(cast(*u8) p, (cast(*u8) *old).*, (cast(*u8) *new).*) == (cast(*u8) *old).*;
+    else #if size_of(T) == 2  return __ojay_atomic_cas16(cast(*u16) p, (cast(*u16) *old).*, (cast(*u16) *new).*) == (cast(*u16) *old).*;
+    else #if size_of(T) == 4  return __ojay_atomic_cas32(cast(*u32) p, (cast(*u32) *old).*, (cast(*u32) *new).*) == (cast(*u32) *old).*;
+    else                      return __ojay_atomic_cas64(cast(*s64) p, (cast(*s64) *old).*, (cast(*s64) *new).*) == (cast(*s64) *old).*;
 }
+
+#scope_file
+
+// Whether the atomics take T: an integer or enum (or a distinct type of one),
+// or with `pointers` also a pointer, of 1, 2, 4 or 8 bytes.
+atomic_kind :: (t: Type, pointers: bool) -> bool {
+    info := cast(*Type_Info) t;
+    while info.type == .VARIANT  info = (cast(*Type_Info_Variant) info).variant_of;
+    ok := info.type == .INTEGER || info.type == .ENUM || (pointers && info.type == .POINTER);
+    size := info.runtime_size;
+    return ok && (size == 1 || size == 2 || size == 4 || size == 8);
+}
+
+// The runtime's part (runtime/ojay_runtime.c).
+atomics_runtime :: #system_library "libc";  // (resolved against the runtime library at link time)
+__ojay_atomic_add8 :: (p: *u8, delta: u8) -> u8 #foreign atomics_runtime;
+__ojay_atomic_add16 :: (p: *u16, delta: u16) -> u16 #foreign atomics_runtime;
+__ojay_atomic_add32 :: (p: *u32, delta: u32) -> u32 #foreign atomics_runtime;
+__ojay_atomic_add64 :: (p: *s64, delta: s64) -> s64 #foreign atomics_runtime;
+__ojay_atomic_swap8 :: (p: *u8, value: u8) -> u8 #foreign atomics_runtime;
+__ojay_atomic_swap16 :: (p: *u16, value: u16) -> u16 #foreign atomics_runtime;
+__ojay_atomic_swap32 :: (p: *u32, value: u32) -> u32 #foreign atomics_runtime;
+__ojay_atomic_swap64 :: (p: *s64, value: s64) -> s64 #foreign atomics_runtime;
+__ojay_atomic_cas8 :: (p: *u8, expected: u8, desired: u8) -> u8 #foreign atomics_runtime;
+__ojay_atomic_cas16 :: (p: *u16, expected: u16, desired: u16) -> u16 #foreign atomics_runtime;
+__ojay_atomic_cas32 :: (p: *u32, expected: u32, desired: u32) -> u32 #foreign atomics_runtime;
+__ojay_atomic_cas64 :: (p: *s64, expected: s64, desired: s64) -> s64 #foreign atomics_runtime;
+
+#scope_export
 
 #if OS == .LINUX {
 
@@ -284,7 +315,6 @@ deadline_after :: (milliseconds: s32) -> Timespec {
 
 libc :: #system_library "libc";
 
-__ojay_atomic_cas64 :: (p: *s64, expected: s64, desired: s64) -> s64 #foreign libc;  // (the runtime)
 
 pthread_create :: (thread: *u64, attr: *void, start: (*void) -> *void #c_call, arg: *void) -> s32 #foreign libc;
 pthread_join :: (thread: u64, result: **void) -> s32 #foreign libc;
@@ -304,14 +334,11 @@ clock_gettime :: (clock: s32, t: *Timespec) -> s32 #foreign libc;
 
 } else {
 
-// The runtime's part (runtime/ojay_runtime.c): stack switching and atomics.
+// The runtime's part (runtime/ojay_runtime.c): stack switching.
 runtime :: #system_library "libc";  // (resolved against the runtime library at link time)
 
 __ojay_task_switch :: (save_sp: **void, new_sp: *void, new_limit: *void) #foreign runtime;
 __ojay_task_stack_init :: (stack_top: *u8, entry: (*void) #c_call, arg: *void) -> *void #foreign runtime;
-__ojay_atomic_add64 :: (p: *s64, delta: s64) -> s64 #foreign runtime;
-__ojay_atomic_swap64 :: (p: *s64, value: s64) -> s64 #foreign runtime;
-__ojay_atomic_cas64 :: (p: *s64, expected: s64, desired: s64) -> s64 #foreign runtime;
 
 // The lowest STACK_GUARD bytes of each thread's stack hold STACK_CANARY; the
 // stack may not reach them (the Cortex-M33 faults first: its stack limit

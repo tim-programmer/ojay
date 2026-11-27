@@ -1,0 +1,10 @@
+Ring has 8 members
+  SIZE: s64 (constant)
+  Element: Type (constant)
+  EMPTY: $T (constant)
+  items: [SIZE]T
+  make: ($T, ..$T) -> Ring(T, N) (constant)
+  count: s64
+  get: (*Ring(T, N), s64) -> $T (constant)
+  LIMIT: s64 (constant)
+instance: EMPTY u8

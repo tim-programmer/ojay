@@ -1161,8 +1161,12 @@ class Parser {
       if (x->kind != NK::Call) fail(x->loc, "#", d, " expects a call-like list of arguments: #", d, " f(name = value)");
       return ast_.make<DirectiveExpr>(loc, d, x);
     }
-    if (d == "procedure_of_call") {
-      fail(loc, "#", d, " is not supported yet");
+    if (d == "procedure_of_call") {  // `#procedure_of_call(f(x))`: the procedure that call would call
+      expect(Tok::LParen, "after #procedure_of_call");
+      Expr* x = parse_expr();
+      expect(Tok::RParen, "after #procedure_of_call's call");
+      if (x->kind != NK::Call) fail(x->loc, "#procedure_of_call expects a call: #procedure_of_call(f(x))");
+      return ast_.make<DirectiveExpr>(loc, d, x);
     }
     if (d == "modify" || d == "expand") fail(loc, "#", d, " must follow a procedure's parameter list");
     fail(loc, "unknown directive '#", d, "' in expression");

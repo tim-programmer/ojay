@@ -26,9 +26,12 @@ python3 tests/run_tests.py      # or: ctest --test-dir build
 ```
 
 ARM32 tests run on an attached FRDM-MCXN947 when one is connected, otherwise
-under `qemu-system-arm` if installed, otherwise they are only built
-(`--arm=board|board-flash|qemu|none` to choose; `board-flash` programs every
-test into flash, through OpenOCD). OpenOCD is needed for the board.
+under `qemu-system-arm` if installed (on `PATH`, in `~/.local/xpack/*/bin` or
+as `$OJAY_QEMU_ARM`), otherwise they are only built
+(`--arm=board|board-flash|board-uart|qemu|qemu-uart|none` to choose;
+`board-flash` programs every test into flash, through OpenOCD; `board-uart`
+and `qemu-uart` run them without semihosting, with the console on the UART).
+OpenOCD is needed for the board.
 RISC-V tests run on an attached ESP32-C6 (`--riscv=board|none|skip`). The
 RISC-V ilp32f / ilp32d tests (the generic RISC-V runtimes) run under
 `qemu-system-riscv32 -M virt` and link with `riscv-none-elf-gcc` (found on
@@ -125,7 +128,8 @@ Board linker scripts in `runtime/boards/`:
 |---------------------|---------------------------------------------------------------|
 | `mcxn947-flash.ld`  | NXP MCX N947 core 0: code in flash at 0x0, data in SRAM        |
 | `mcxn947-ram.ld`    | MCX N947: everything in SRAM, for loading with a debugger      |
-| `mps2-an505.ld`     | Arm MPS2+ AN505 (Cortex-M33), e.g. `qemu-system-arm -M mps2-an505` |
+| `mps2-an505.ld`     | Arm MPS2+ AN505 (Cortex-M33), e.g. `qemu-system-arm -M mps2-an505`, console through semihosting |
+| `mps2-an505-uart.ld` | The same with the console on UART0 (QEMU: `-serial stdio`)   |
 | `esp32c6.ld`        | ESP32-C6 HP core: code and data in SRAM (0x40800000-0x40860000), for loading with a debugger |
 | `esp32c6-app.ld`    | ESP32-C6: the same, plus what the ESP-IDF bootloader needs to boot it from flash |
 | `qemu-virt-riscv32.ld` | QEMU `virt` (`qemu-system-riscv32 -M virt -bios none`): code and data in DRAM at 0x80000000, for the ilp32f / ilp32d runtimes |
@@ -185,6 +189,13 @@ Serial/JTAG port.
     COM port (e.g. `/dev/serial/by-id/usb-NXP_Semiconductors_MCU-LINK_...-if02`).
     `\n` is sent as CR LF. A custom board script selects it with
     `__ojay_console_mcxn947 = 1;`.
+  * `mps2-an505-uart.ld` selects the MPS2+ AN505's UART0 (an Arm CMSDK APB
+    UART at its secure alias 0x50200000, 115200 baud from the 20 MHz
+    peripheral clock, receive interrupt IRQ 32), which QEMU's `mps2-an505`
+    connects to its first `-serial`; a custom board script selects it with
+    `__ojay_console_mps2 = 1;`. Everything below applies to it as to the MCX
+    N947's UART. (`mps2-an505.ld` has no console: it uses semihosting, which
+    QEMU provides without a debugger.)
   * A program can provide its own console by defining
     `__ojay_console_write(data: *u8, count: s64)`, for example
     `console :: (data: *u8, count: s64) #c_call #program_export "__ojay_console_write" { ... }`.
@@ -198,20 +209,22 @@ Serial/JTAG port.
     streams unmarked. A program's own console gets both streams through
     `__ojay_console_write`, unless it also defines
     `__ojay_console_write_error(data: *u8, count: s64)` for stderr. Without
-    semihosting the program ends in a `wfi` loop with r0 = 0xE417C0DE and
-    r1 = its exit status.
+    semihosting the program ends in a `wfi` loop at the global label
+    `__ojay_exited`, with r0 = 0xE417C0DE and r1 = its exit status, where a
+    debugger can read them.
   * Console input (the Console module) comes from the UART's receiver, or
     from the program's `__ojay_console_read(data: *u8, count: s64) -> s64`
     when it defines one. The UART's receive interrupt (LP_FLEXCOMM4, IRQ
-    39; enabled when the UART is set up at startup) moves every byte into a
+    39, or the AN505's UART0 RX, IRQ 32; enabled when the UART is set up at
+    startup) moves every byte into a
     512-byte ring buffer as it arrives, so input that comes while the
     program is busy is kept (beyond 512 unread bytes the newest are
     dropped); a read sleeps (`wfi`) until there is some. A terminal's Enter
     (CR or CR LF) arrives as `\n`, and Ctrl-D ends the input (reads then
     return 0).
   * The runtime's vector table holds the core exceptions and the device
-    interrupts up to IRQ 39 (the others go to a handler that reports an
-    unexpected interrupt); the reset handler points VTOR at it.
+    interrupts up to IRQ 39 (those it does not use go to a handler that
+    reports an unexpected interrupt); the reset handler points VTOR at it.
 * Cortex-M semihosting: a semihosting call halts the core whenever halting
   debug is enabled (DHCSR.C_DEBUGEN), even when the debugger that enabled it
   has gone, and that bit survives resets until a power cycle (LinkServer
@@ -287,6 +300,22 @@ These are development tools, separate from the compiler:
 * A real cold boot from flash: `tools/run_mcxn947.py --program-only
   hello.elf`, or `LinkServer flash MCXN947:FRDM-MCXN947 load hello.elf`; the
   program then prints on the virtual COM port.
+
+### Running under QEMU (MPS2+ AN505)
+
+Images linked with `mps2-an505.ld` run under `qemu-system-arm -M mps2-an505
+-nographic -semihosting-config enable=on,target=native -kernel image.elf`
+(arguments as `,arg=...` in the semihosting options); QEMU's semihosting
+carries the console, the arguments, files and the exit status.
+
+Images linked with `mps2-an505-uart.ld` run as on the board without a
+debugger: `tools/run_mps2.py image.elf` starts QEMU with UART0 on its pipes,
+sends its own standard input to the UART (then Ctrl-D), writes the program's
+output to stdout and what it marked as stderr to stderr, and returns the
+exit status, which it reads through QEMU's gdbstub (a breakpoint at
+`__ojay_exited`, then r0/r1). `tests/run_tests.py --arm=qemu-uart` runs the
+tests that way. QEMU is `qemu-system-arm` on `PATH`, in
+`~/.local/xpack/*/bin` (xPack QEMU Arm) or `$OJAY_QEMU_ARM`.
 
 ### Register definitions from SVD files and CMSIS headers
 
@@ -453,7 +482,7 @@ Implemented:
   literals `T.{...}` / `.{...}`, array literals `T.[...]` / `.[...]`, inferred
   enum members `.NAME`, `size_of`, `type_of`, `#char`, `#string`, `#file`,
   `#line`, `#if`, `#assert` (`#assert cond, "message";`), `#load`, `#location(x)` and `#caller_location`
-  (see *Metaprogramming* below), `#procedure_name()` (the enclosing
+  (see *Metaprogramming* below), `#procedure_of_call(f(x))` (the procedure a call would call; see *Metaprogramming*), `#procedure_name()` (the enclosing
   procedure's name; in a polymorphic instance the template's), `#exists(name)`
   / `#exists(Module.name)` (whether the name is visible there, a constant
   `bool` for `#if`), `is_constant(x)` (whether `x` is a compile-time constant;
@@ -620,8 +649,11 @@ Implemented:
     `thread_start`, `thread_is_done` (waiting up to some milliseconds, -1:
     until done), `thread_deinit`, `thread_yield`; `Mutex` (`init`, `lock`,
     `unlock`, `destroy`), `Semaphore` (`init`, `signal`, `wait_for` with a
-    timeout, `destroy`); `atomic_add`, `atomic_swap` and `compare_and_swap`
-    on an `s64`. A program that imports it has a current context per thread:
+    timeout, `destroy`); `atomic_add` (integers), `atomic_swap` and
+    `compare_and_swap` (integers and pointers), polymorphic over values of
+    1, 2, 4 and 8 bytes: integers, enums and distinct types of them
+    (`#modify` rejects other types). The runtime does them with the target's
+    atomic instructions (x86 `lock`, Arm LDREX/STREX, RISC-V LR/SC and AMOs). A program that imports it has a current context per thread:
     each thread runs in a copy of the context `thread_init` was called in,
     with its own temporary storage and `context.thread_index` (the main
     thread's is 0).
@@ -642,7 +674,8 @@ Implemented:
       a wait with a timeout gives up (false) as soon as a whole round of the
       other threads changed nothing and they are all waiting too, and
       without one that is a deadlock, which stops the program. 64-bit
-      atomics mask interrupts (these cores have no 64-bit exclusive access);
+      atomics mask interrupts (these cores have no 64-bit exclusive access;
+      the narrower ones are lock-free);
       `signal` may be called from an interrupt handler.
   * Compiler (all Jai, `src/modules/Compiler.jai`; compile time only):
     `Code_Node` and its node types, `compiler_get_nodes`, `compiler_get_code`,
@@ -987,8 +1020,8 @@ buffer: [#run compute_size()]u8;        // anywhere a constant is needed
   that only `#run` needs are not compiled into the object file.
 * Errors: calling a `#foreign` procedure, `volatile_load` / `volatile_store`,
   dereferencing a fixed address (memory-mapped registers do not exist at
-  compile time), a result that contains a pointer, an array view or dynamic
-  array, an `Any`, a union or a procedure value, and run-time errors
+  compile time), a result with a `*void` that points outside the `#run`
+  code's heap, and run-time errors
   (division by zero, out-of-range shifts and float-to-int conversions,
   failed bounds checks, failed `assert`, `exit`, invalid memory accesses).
   The message shows the `#run` site and the call stack of the evaluation.
@@ -1027,7 +1060,7 @@ reset_temporary_storage();
 * `Context` has `allocator`, `logger` / `logger_data` (the default logger
   writes the message to stdout, or stderr for `Log_Flags.ERROR`, adding a
   newline), `log_source_identifier`, `temporary_storage`, `thread_index`
-  (always 0), `user_index` and `user_data`, plus the members added with
+  (0 unless the Thread module gives a thread its own), `user_index` and `user_data`, plus the members added with
   `#add_context name: T = default;` (at top level, in any module).
 * `context` is the running procedure's context. Assigning to it or its
   members (`context.allocator = a;`) changes that context, which is the
@@ -1170,8 +1203,13 @@ for e.names  print("% = %\n", it, e.values[it_index]);
   are built around it, and other patterns (`[N] T` with a value parameter
   `N`, `Box(T)`) are one variable named as written; members without a
   written type (`x := N;`), and those that do not use the parameters, have
-  the instance's types; offsets are -1, as they depend on the parameters,
-  and constants are not listed), `specified_parameters` (members: each parameter's name, type,
+  the instance's types; offsets are -1, as they depend on the parameters;
+  the struct's constants are listed as in an instance, flag `CONSTANT`,
+  with typed constants (`EMPTY : T : 0;`) and procedures (`make :: (x: T)
+  -> Ring(T, N)`, from their parameter and return types) described the same
+  way, untyped ones with the instance's type and type constants as `Type`;
+  a constant that uses the parameters (`SIZE :: N * 2;`) counts as one, so
+  `items: [SIZE] T` is the variable `[SIZE]T`), `specified_parameters` (members: each parameter's name, type,
   `Type` for a type parameter, and its value's offset in
   `constant_storage`) and `constant_storage` (the values), for structs and
   unions; notes are written `x: int @Min1 @Max10;` (members) and `S ::
@@ -1295,6 +1333,14 @@ add :: (a: $T, b: T) -> T #modify { if T == s16  T = s64; return true; } { retur
   ... } { total: T; }`): it runs for each new set of parameters, can reject
   them (an error at the use), and `T = s64;` makes `Acc(u8)` the same type
   as `Acc(s64)`.
+* `#procedure_of_call(f(args))` is the procedure the call would call, as a
+  constant procedure value, without calling it: the overload it picks, or
+  the polymorphic instance it makes (with its compile-time arguments baked
+  in, so `#procedure_of_call(scaled(3, 0))` of `scaled :: ($K: int, x: int)`
+  is a `(s64) -> s64`). The arguments are typechecked but not evaluated;
+  default arguments are not part of the value. It works in `#run` code too
+  (`#run #procedure_of_call(square(2))(12)`). Macros, built-ins and
+  procedure values are errors.
 * Source locations: `Source_Code_Location` (`fully_pathed_filename`,
   `line_number`, `character_number`) is visible everywhere.
   `#location(x)` is a constant for where `x` is declared: a procedure (the
@@ -1406,8 +1452,7 @@ add :: (a: $T, b: T) -> T #modify { if T == s16  T = s64; return true; } { retur
   `compiler_create_workspace`), the declarations of imported modules are not
   reported, and there are no messages for the phases after typechecking
   (code is generated after the loop ends). `#run,host` is not supported.
-* Differences from Jai: `assert` is a built-in rather than a macro, and
-  takes no format arguments; the embedded modules report names rather than
+* Differences from Jai: `assert` is a built-in rather than a macro; the embedded modules report names rather than
   paths. A string inserted inside a macro
   resolves names in the macro's scope (the insertion point), while inserted
   `Code` follows the rules above.
@@ -1418,7 +1463,7 @@ add :: (a: $T, b: T) -> T #modify { if T == s16  T = s64; return true; } { retur
 src/        compiler: lexer, parser, sema (types/checking), interp (#run), codegen (LLVM),
             abi (C calling conventions), driver
 runtime/    C runtime (printing, allocation, startup) and board linker scripts
-tools/      development tools: running images on the MCX N947 and ESP32-C6,
+tools/      development tools: running images on the MCX N947, the ESP32-C6 and QEMU mps2-an505,
             converting SVD files / CMSIS headers to Jai, checking the C ABI against clang
 tests/      run tests (programs + expected output, optionally a C file linked in) and error tests
 examples/   sample programs
