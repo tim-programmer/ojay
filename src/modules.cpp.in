@@ -4,6 +4,7 @@ namespace ojay {
 extern const char* const kBasicSource;
 extern const char* const kMathSource;
 extern const char* const kCoreSource;
+extern const char* const kScalarSource;
 extern const char* const kHashTableSource;
 extern const char* const kStringSource;
 extern const char* const kRandomSource;
@@ -15,6 +16,7 @@ extern const char* const kProgramPrintSource;
 const char* const kBasicSource = R"OJAY_MODULE(@OJAY_BASIC@)OJAY_MODULE";
 const char* const kMathSource = R"OJAY_MODULE(@OJAY_MATH@)OJAY_MODULE";
 const char* const kCoreSource = R"OJAY_MODULE(@OJAY_CORE@)OJAY_MODULE";
+const char* const kScalarSource = R"OJAY_MODULE(@OJAY_SCALAR@)OJAY_MODULE";  // min, max, abs
 // Modules written entirely in Jai, loaded like a module file when imported.
 const char* const kHashTableSource = R"OJAY_MODULE(@OJAY_HASH_TABLE@)OJAY_MODULE";
 const char* const kStringSource = R"OJAY_MODULE(@OJAY_STRING@)OJAY_MODULE";

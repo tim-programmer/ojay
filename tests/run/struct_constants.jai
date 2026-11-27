@@ -34,7 +34,7 @@ Inserted :: struct {
     #insert #code { AREA :: WIDTH * HEIGHT; cells: [AREA] u8; };
 }
 
-flag_names :: (f: Type_Info_Struct_Member_Flags) -> string {
+flag_names :: (f: Type_Info_Struct_Member.Flags) -> string {
     if f & .CONSTANT  return "C";
     return "";
 }

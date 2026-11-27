@@ -89,6 +89,7 @@ struct Program {
   };
   std::vector<Warning> warnings;  // printed by the driver (also when an error follows)
   ProcLit* main_proc = nullptr;
+  Symbol* command_line_arguments = nullptr;  // the Preload's __command_line_arguments, when used: main fills it in
   // The context (Preload): set once the program uses it, or anything else of
   // the Preload (Allocator, temporary_allocator, ...). Programs that never do
   // keep calling the runtime's allocator directly.
@@ -110,6 +111,8 @@ struct Program {
     Type* enum_ = nullptr;      // Type_Info_Enum
     Type* procedure = nullptr;  // Type_Info_Procedure
     Type* variant = nullptr;    // Type_Info_Variant (distinct types)
+    Type* overload_set = nullptr;  // Type_Info_Overload_Set
+    Type* poly_var = nullptr;      // Type_Info_Polymorphic_Variable
   } type_info;
   // Storage for symbols and scopes (they are referenced from the AST).
   std::vector<std::unique_ptr<Scope>> scopes;

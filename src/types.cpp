@@ -1,3 +1,4 @@
+#include <cctype>
 #include "types.h"
 
 #include <algorithm>
@@ -109,6 +110,21 @@ Type* TypeTable::proc(const std::vector<Type*>& params, const std::vector<Type*>
   t->variadic = vararg >= 0;
   t->vararg = vararg;
   procs_[key] = t;
+  return t;
+}
+
+Type* TypeTable::overload_set(const std::vector<Type*>& procs) {
+  Type*& t = overload_sets_[procs];
+  if (!t) {
+    t = make(TypeKind::OverloadSet, "overload set", 0, 1);
+    t->elems = procs;
+  }
+  return t;
+}
+
+Type* TypeTable::poly_var(const std::string& name) {
+  Type*& t = poly_vars_[name];
+  if (!t) t = make(TypeKind::PolyVar, name, 0, 1);
   return t;
 }
 
@@ -239,6 +255,15 @@ std::string type_name(const Type* t) {
       if (t->c_call) s += " #c_call";
       return s;
     }
+    case TypeKind::OverloadSet: {
+      std::string s = "overloads of (";
+      for (size_t i = 0; i < t->elems.size(); ++i) s += (i ? ", " : "") + type_name(t->elems[i]);
+      return s + ")";
+    }
+    case TypeKind::PolyVar:  // `$T`, or a pattern (`[N] $T`) as written
+      for (char c : t->name)
+        if (!(std::isalnum((unsigned char)c) || c == '_')) return t->name;
+      return "$" + t->name;
     case TypeKind::Tuple: {
       std::string s = "(";
       for (size_t i = 0; i < t->elems.size(); ++i) {

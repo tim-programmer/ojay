@@ -95,6 +95,7 @@ class Cloner {
         auto* n = ast_.make<EnumDef>(e->loc);
         n->base_type = expr(en->base_type);
         n->is_flags = en->is_flags;
+        n->notes = en->notes;
         for (auto& m : en->members) n->members.push_back({m.name, expr(m.value), m.loc});
         return n;
       }

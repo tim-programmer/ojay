@@ -1523,9 +1523,11 @@ class Parser {
   EnumDef* parse_enum() {
     auto* e = ast_.make<EnumDef>(cur().loc);
     e->is_flags = at(Tok::KwEnumFlags);
+    size_t header = p_;
     advance();
     if (!at(Tok::LBrace)) e->base_type = parse_type();
     while (at(Tok::Directive)) advance();  // #specified etc.
+    e->notes = notes_since(header);  // `enum u8 @note {`
     expect(Tok::LBrace, "to begin enum body");
     while (!at(Tok::RBrace)) {
       if (accept(Tok::Semi)) continue;

@@ -484,6 +484,8 @@ class Machine {
       case TypeKind::Enum: g = 11; st = ti.enum_; break;
       case TypeKind::TypeT: g = 13; break;
       case TypeKind::Code: g = 14; break;
+      case TypeKind::OverloadSet: g = 9; st = ti.overload_set; break;
+      case TypeKind::PolyVar: g = 12; st = ti.poly_var; break;
       default: break;
     }
     if (tag) *tag = g;
@@ -505,7 +507,10 @@ class Machine {
       store_u(typeinfo_.data() + off + ti_offset(st, name) + 8, ps_, data);
     };
     put("type", 4, (u64)tag);
-    put("runtime_size", 8, (t->kind == TypeKind::Void || t->kind == TypeKind::Tuple) ? 0 : (u64)sz(t));
+    put("runtime_size", 8, (t->kind == TypeKind::Void || t->kind == TypeKind::Tuple || t->kind == TypeKind::OverloadSet ||
+                            t->kind == TypeKind::PolyVar)
+                               ? 0
+                               : (u64)sz(t));
     if (t->distinct_of) {  // Type_Info_Variant
       std::string name = type_name(t);
       u64 name_str = intern(name, loc);
@@ -545,6 +550,10 @@ class Machine {
         }
         put_view("names", n, names);
         put_view("values", n, values);
+        if (!t->struct_notes.empty()) {
+          auto [nn, na] = ti_strings(t->struct_notes, loc);
+          put_view("notes", nn, na);
+        }
         break;
       }
       case TypeKind::Struct: {
@@ -635,6 +644,19 @@ class Machine {
         put_view("argument_types", na, args);
         put_view("return_types", nr, rets);
         put("procedure_flags", 4, (t->c_call ? 1 : 0) | (t->variadic ? 2 : 0));
+        break;
+      }
+      case TypeKind::OverloadSet: {
+        int64_t n = (int64_t)t->elems.size();
+        u64 es = ti_array(n, ps_, ps_, loc);
+        for (int64_t i = 0; i < n; ++i) store_u(at(es + (u64)(i * ps_), ps_, loc), ps_, in_.type_id(t->elems[(size_t)i]));
+        put_view("entries", n, es);
+        break;
+      }
+      case TypeKind::PolyVar: {
+        u64 s = intern(t->name, loc);
+        put("name", 8, t->name.size());
+        store_u(typeinfo_.data() + off + ti_offset(st, "name") + 8, ps_, s);
         break;
       }
       default:
@@ -3183,21 +3205,6 @@ class Machine {
         if (n < 0) err(loc, "memset with a negative size (", n, ")");
         if (n) std::memset(at(dst, n, loc), (int)(v & 0xff), (size_t)n);
         return Val();
-      }
-      case Builtin::Min:
-      case Builtin::Max: {
-        Val x = eval(a[0]);
-        Val y = eval(a[1]);
-        bool lt = compare(BinOp::Lt, x, y, c->type, loc).data()[0] != 0;
-        return c->builtin == Builtin::Min ? (lt ? x : y) : (lt ? y : x);
-      }
-      case Builtin::Abs: {
-        Val x = eval(a[0]);
-        Type* t = conc(c->type);
-        if (t->kind == TypeKind::Float) return make_float(t, std::fabs(get_float(x, t)));
-        if (!t->is_signed) return x;
-        i64 v = (i64)get_int(x, t);
-        return v < 0 ? make_int(t, 0 - (u64)v) : x;
       }
       case Builtin::ToCString: {
         std::string s = read_string(eval(a[0]), loc);

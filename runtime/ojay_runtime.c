@@ -143,6 +143,16 @@ typedef struct {
 } OTypeInfoProcedure;
 
 typedef struct {
+  OTypeInfo info;
+  OTypeInfoList entries; /* the procedures' Type_Info_Procedure */
+} OTypeInfoOverloadSet;
+
+typedef struct {
+  OTypeInfo info;
+  OString name;
+} OTypeInfoPolyVar;
+
+typedef struct {
   const OTypeInfo *type;
   const void *value;
 } OAny;
@@ -1080,6 +1090,27 @@ static void print_type_name(Out *o, const OTypeInfo *t, int depth) {
     case TI_ANY: out_cstr(o, "Any"); return;
     case TI_TYPE: out_cstr(o, "Type"); return;
     case TI_CODE: out_cstr(o, "Code"); return;
+    case TI_POLYMORPHIC_VARIABLE: {
+      const OTypeInfoPolyVar *v = (const OTypeInfoPolyVar *)t;
+      int word = 1; /* `$T`; a pattern (`[N] $T`) as written */
+      for (int64_t i = 0; i < v->name.count; ++i) {
+        uint8_t c = v->name.data[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')) word = 0;
+      }
+      if (word) out_cstr(o, "$");
+      out_bytes(o, v->name.data, v->name.count);
+      return;
+    }
+    case TI_OVERLOAD_SET: {
+      const OTypeInfoOverloadSet *s = (const OTypeInfoOverloadSet *)t;
+      out_cstr(o, "overloads of (");
+      for (int64_t i = 0; i < s->entries.count; ++i) {
+        if (i) out_cstr(o, ", ");
+        print_type_name(o, s->entries.data[i], depth + 1);
+      }
+      out_cstr(o, ")");
+      return;
+    }
     case TI_POINTER:
       out_cstr(o, "*");
       print_type_name(o, ((const OTypeInfoPointer *)t)->pointer_to, depth + 1);

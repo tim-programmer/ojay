@@ -4,17 +4,14 @@ What is implemented is documented in `README.md`; this file lists only what is n
 
 ## Language
 
-- [ ] Smaller directives and intrinsics: `#bytes`; `#asm` operands declared inline (Jai's
-      `mov x:, 5`)
 - [ ] Metaprogramming: `#insert (...)` options other than `remove`
 - [ ] Compiler integration: `#procedure_of_call`, `#run,host`; typechecked `Code_Node`s (`type`,
       `resolved_declaration`) and node types for the remaining syntax (struct and array literals,
       switches, directives, ...); the message loop's other workspaces (`compiler_create_workspace`),
       messages for imported modules (`.IMPORT`, `.FILE`) and for the phases after typechecking
-- [ ] Runtime type info: notes on enums,
-      the enums nested inside the structs as in Jai, `Type_Info_Overload_Set` and
-      `Type_Info_Polymorphic_Variable`
-- [ ] The other `Allocator_Mode`s (`STARTUP`, `CAPS`, ...)
+- [ ] Runtime type info: notes on enum members; Type_Info for polymorphic structs' members
+      (`polymorph_source_struct` has none)
+- [ ] Allocators: `CREATE_HEAP` / `DESTROY_HEAP` for the default heap (separate heaps)
 - [ ] Threads: preemptive scheduling on bare metal (an RTOS; the scheduler is cooperative), wait
       timeouts measured against a clock there, atomics on other integer types than `s64`
 
@@ -27,8 +24,6 @@ What is implemented is documented in `README.md`; this file lists only what is n
 ## Runtime and modules
 
 - [ ] More modules: `POSIX`, `Compiler`; `File` on bare metal without a debugger (flash storage)
-- [ ] Basic and Math: moving `min` / `max` / `abs` from built-ins to Jai
-- [ ] Command-line arguments: Jai's `__command_line_arguments` global (`get_command_line_arguments()` works)
 - [ ] Cortex-M console: a UART for the MPS2 / QEMU board, separate stdout and stderr; console
       input with interrupts (it is polled, so the UART FIFO can overflow while the program does
       something else)

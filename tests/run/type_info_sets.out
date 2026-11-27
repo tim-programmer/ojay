@@ -1,0 +1,13 @@
+an overload set of 3:
+  (s64) -> s64
+  (float32) -> float32
+  (string, $T) -> $T
+a procedure ($T, []$T, *$T) -> $T: (var T) []$T *$T
+a procedure (s64, [N]$T, ..$R): s64 (var [N]$T) []$R
+a procedure (($T) -> $R, $T) -> $R: ($T) -> $R (var T)
+same: true
+[Palette, Exported] 0
+RESIZABLE true
+N true
+IS_C_CALL | HAS_VARARGS
+true

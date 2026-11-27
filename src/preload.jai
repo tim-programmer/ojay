@@ -5,15 +5,42 @@
 // __default_context and temporary_allocator.
 
 Allocator_Mode :: enum {
-    ALLOCATE;
-    RESIZE;
-    FREE;
-    FREE_ALL;
+    ALLOCATE      :: 0;
+    RESIZE        :: 1;
+    FREE          :: 2;
+    // Jai's notifications and queries. The compiler and the runtime never
+    // send the notifications (STARTUP .. THREAD_STOP): an allocator that
+    // needs them is told by the program. An allocator returns null for a
+    // mode it does not handle.
+    STARTUP       :: 3;
+    SHUTDOWN      :: 4;
+    THREAD_START  :: 5;
+    THREAD_STOP   :: 6;
+    CREATE_HEAP   :: 7;   // a new, separate heap: returns its allocator data
+    DESTROY_HEAP  :: 8;   // the heap whose data is allocator_data
+    IS_THIS_YOURS :: 9;   // whether old_memory came from this allocator: cast(*void) 1 if so
+    CAPS          :: 10;  // the Allocator_Caps, cast to *void; when old_memory is not null, it is a
+                          // *string that gets the allocator's name
+    FREE_ALL      :: 11;  // frees everything allocated so far (the temporary allocator)
     // ojay extension: `size` bytes aligned to `old_size` (a power of two),
     // for New / NewArray / dynamic arrays of #align types. An allocator that
     // returns null for it (as for any mode it does not handle) is asked with
     // ALLOCATE instead, and that block's alignment is checked.
-    ALLOCATE_ALIGNED;
+    ALLOCATE_ALIGNED :: 12;
+}
+
+// What an allocator answers to CAPS.
+Allocator_Caps :: enum_flags u64 {
+    NONE             :: 0;
+    MULTIPLE_THREADS :: 0x1;   // may be used by several threads at once
+    FREE             :: 0x2;   // FREE gives the memory back
+    ACTUALLY_RESIZE  :: 0x4;   // RESIZE can grow a block in place
+    IS_THIS_YOURS    :: 0x8;   // answers IS_THIS_YOURS
+    CREATE_HEAP      :: 0x10;  // answers CREATE_HEAP and DESTROY_HEAP
+    HINT_I_AM_A_FAST_BUMP_ALLOCATOR       :: 0x100;
+    HINT_I_AM_A_GENERAL_HEAP_ALLOCATOR    :: 0x200;
+    HINT_I_AM_PER_FRAME_TEMPORARY_STORAGE :: 0x400;
+    HINT_I_AM_DEBUGGING                   :: 0x800;
 }
 
 Allocator_Proc :: #type (mode: Allocator_Mode, size: s64, old_size: s64, old_memory: *void, allocator_data: *void) -> *void;
@@ -47,6 +74,11 @@ Log_Info :: struct {
 }
 
 Logger :: #type (message: string, data: *void, info: Log_Info);
+
+// Jai's `__command_line_arguments`: the program's arguments as C strings (the
+// program name first), filled in by the C main the compiler makes; empty on
+// bare metal without semihosting, under #run and in a program without main.
+__command_line_arguments: [] *u8;
 
 // Temporary storage: memory handed out by temporary_allocator (and tprint) in
 // pages; reset_temporary_storage() frees it all at once.
@@ -84,8 +116,20 @@ default_allocator_proc :: (mode: Allocator_Mode, size: s64, old_size: s64, old_m
         case .ALLOCATE_ALIGNED; return __ojay_raw_alloc_aligned(size, old_size);
         case .RESIZE;   return __ojay_raw_realloc(old_memory, size, old_size);
         case .FREE;     __ojay_raw_free(old_memory);
+        case .CAPS;
+            if old_memory { (cast(*string) old_memory).* = "default heap"; }
+            return cast(*void) cast(u64) (Allocator_Caps.MULTIPLE_THREADS | .FREE | .ACTUALLY_RESIZE | .HINT_I_AM_A_GENERAL_HEAP_ALLOCATOR);
     }
     return null;
+}
+
+// What `a` (or context.allocator, when its proc is null) can do, and its name.
+get_capabilities :: (a: Allocator) -> Allocator_Caps, string {
+    allocator := a;
+    if !allocator.proc  allocator = context.allocator;
+    name: string;
+    caps := cast(Allocator_Caps) cast(u64) allocator.proc(.CAPS, 0, 0, *name, allocator.data);
+    return caps, name;
 }
 
 temporary_allocator_proc :: (mode: Allocator_Mode, size: s64, old_size: s64, old_memory: *void, allocator_data: *void) -> *void {
@@ -114,6 +158,17 @@ temporary_allocator_proc :: (mode: Allocator_Mode, size: s64, old_size: s64, old
             return result;
         case .FREE_ALL;
             __reset_temporary_storage(ts);
+        case .IS_THIS_YOURS;
+            page := ts.page;
+            while page {
+                start := cast(*u8) page + size_of(Temporary_Storage_Page);
+                if cast(*u8) old_memory >= start && cast(*u8) old_memory < start + page.size  return cast(*void) 1;
+                page = page.next;
+            }
+        case .CAPS;
+            if old_memory { (cast(*string) old_memory).* = "temporary storage"; }
+            return cast(*void) cast(u64) (Allocator_Caps.IS_THIS_YOURS | .ACTUALLY_RESIZE | .HINT_I_AM_A_FAST_BUMP_ALLOCATOR |
+                                .HINT_I_AM_PER_FRAME_TEMPORARY_STORAGE);
     }
     return null;  // FREE: temporary memory is only freed all at once
 }

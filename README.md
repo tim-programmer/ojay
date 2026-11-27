@@ -454,13 +454,22 @@ Implemented:
   `push_allocator`, and an allocator for each dynamic array
 * Built-in modules: `Basic` (`print`, `sprint`/`tprint`, `write_string`,
   `alloc`, `free`, `realloc`, `New`, `NewArray`, `array_add`, `array_reserve`, `array_free`,
-  `array_reset`, `assert`, `exit`, `memcpy`, `memset`, `min`, `max`,
+  `array_reset`, `assert`, `exit`, `memcpy`, `memset`,
   `to_c_string`, `get_command_line_arguments`, integer limits) and `Math` (`sqrt`, `sin`, `cos`, `tan`,
-  `atan2`, `pow`, `floor`, `ceil`, `round`, `exp`, `log`, `abs`, `PI`, `TAU`).
+  `atan2`, `pow`, `floor`, `ceil`, `round`, `exp`, `log`, `PI`, `TAU`).
   These are built into the compiler. Both modules also have a part written
   in Jai (`src/modules/Basic.jai`, `src/modules/Math.jai`, compiled into the
   compiler like the Preload; only what a program uses is checked and
   compiled, so the others cost nothing):
+  * Basic and Math: `min` and `max` (`(a: $T, b: T) -> T`), and in Math
+    `abs` (`(x: $T) -> T`), polymorphic `inline` procedures for integers
+    and floats (and distinct types of them; `#modify` rejects other types).
+    In `min(3, x)` the constant takes `x`'s type (a typed argument for a
+    plain `T` binds `T` when `$T` was given only an untyped constant);
+    `min(1, 2.5)` is a `float32`. They are one declaration each
+    (`src/scalar.jai`) that both modules offer, so importing both does not
+    make the calls ambiguous, and a program's own overloads (`max` of two
+    vectors) sit beside them.
   * Basic: polymorphic array procedures (`array_resize`, `array_copy`,
     `array_find`, `array_add_if_unique`, `array_insert_at`,
     `array_ordered_remove_by_index` / `_by_value`,
@@ -602,7 +611,10 @@ Implemented:
   split at spaces, `"double quotes"` group words; `tools/run_mcxn947.py
   --arg=x`, `tools/run_esp32c6.py --arg=x`, QEMU's `-semihosting-config
   ...,arg=x`), and an empty array without semihosting; `#run` code gets an
-  empty array.
+  empty array. Jai's `__command_line_arguments: [] *u8` (in the Preload,
+  visible without imports) has the same arguments as C strings; the `main`
+  the compiler makes fills it in from `argc` / `argv`, so it is empty under
+  `#run` and in an object without `main`.
 
 What is not implemented yet is listed in [`TODO.md`](TODO.md).
 
@@ -648,7 +660,7 @@ Handle  :: #type,distinct u32;                          // a type of its own
   type `void`. Unions cannot have void members.
 * `x: T #align N;` (after the type, or after `= value`): the member's offset
   is a multiple of N, a power-of-two constant, and the struct's alignment is
-  at least N; it sets `Struct_Textual_Flags.ALIGNED`. Locals, globals,
+  at least N; it sets `Type_Info_Struct.Textual_Flags.ALIGNED`. Locals, globals,
   temporaries and struct members of such a type get that alignment. `New` and
   `NewArray` of a type aligned more than the heap guarantees (8 bytes on
   32-bit targets, 16 on x86-64) ask the runtime's heap for an aligned block,
@@ -743,6 +755,16 @@ SHIFT :: 2;
   `eax`, `r8`, `xmm1`); on ARM `r0` .. `r12`, `lr`, `s0` .. `s31`; on RISC-V
   the ABI names (`a0`, `t1`, ...) or `x5` .. `x31`. The stack and frame
   pointers cannot be pinned.
+* A register can also be declared where it is first used, as in Jai:
+  `mov t:, x` declares `t` a general register, and `movss v: vec, x`,
+  `udiv q: gpr === r3, a, b` give the kind and a fixed register. Later
+  instructions of the block use it by name. (A name followed by a colon
+  counts as a declaration only before a `,`, the end of the instruction,
+  `gpr` / `vec` or `===`, so `fs:[...]`, `fs:0x28` and `#:lower16:` stay as
+  written.)
+* `#bytes 0x0f, 0x0b` puts the bytes themselves into the code (an assembler
+  `.byte` directive), for instructions the assembler does not know; the
+  bytes are integers or named integer constants.
 * Every block is volatile and clobbers memory (and the flags), so the
   compiler neither removes nor moves it, and memory is reread after it. The
   registers named in the block (other than its operands; not the stack or
@@ -958,12 +980,32 @@ reset_temporary_storage();
   `Allocator_Proc :: #type (mode: Allocator_Mode, size: s64, old_size: s64,
   old_memory: *void, allocator_data: *void) -> *void`, with modes
   `ALLOCATE`, `RESIZE` (move to a block of `size` bytes, keeping `old_size`
-  bytes; `old_memory` may be null), `FREE`, `FREE_ALL` and (an ojay
-  extension) `ALLOCATE_ALIGNED` (see *Struct layout*). An allocator returns
-  null for a mode it does not handle; one that switches on the mode with
-  `#complete` must list `ALLOCATE_ALIGNED` too.
+  bytes; `old_memory` may be null), `FREE`, Jai's `STARTUP`, `SHUTDOWN`,
+  `THREAD_START`, `THREAD_STOP`, `CREATE_HEAP`, `DESTROY_HEAP`,
+  `IS_THIS_YOURS` (whether `old_memory` came from the allocator: non-null
+  if so) and `CAPS`, then `FREE_ALL` and (an ojay extension)
+  `ALLOCATE_ALIGNED` (see *Struct layout*). An allocator returns null for a
+  mode it does not handle; one that switches on the mode with `#complete`
+  must list them all.
   `default_allocator_proc` is the runtime's heap. An allocator whose `proc`
   is null means `context.allocator`.
+* `CAPS` returns the allocator's `Allocator_Caps` (`enum_flags u64`:
+  `MULTIPLE_THREADS`, `FREE`, `ACTUALLY_RESIZE`, `IS_THIS_YOURS`,
+  `CREATE_HEAP`, `HINT_I_AM_A_FAST_BUMP_ALLOCATOR`,
+  `HINT_I_AM_A_GENERAL_HEAP_ALLOCATOR`,
+  `HINT_I_AM_PER_FRAME_TEMPORARY_STORAGE`, `HINT_I_AM_DEBUGGING`) cast to
+  `*void`, and stores its name in `(cast(*string) old_memory).*` when
+  `old_memory` is not null. `get_capabilities(a) -> Allocator_Caps, string`
+  asks for both (`a` with a null proc: `context.allocator`). The default
+  heap answers `CAPS` (`"default heap"`: `MULTIPLE_THREADS` (the Thread
+  module's threads; not interrupt handlers on bare metal), `FREE`,
+  `ACTUALLY_RESIZE`, `HINT_I_AM_A_GENERAL_HEAP_ALLOCATOR`); the temporary
+  allocator answers `CAPS` (`"temporary storage"`) and `IS_THIS_YOURS`
+  (whether the pointer is in one of its pages). Neither creates heaps.
+  Nothing in the compiler or runtime sends `STARTUP` .. `THREAD_STOP`: a
+  program sends them to the allocators that need them. The flag values
+  and the order of the modes after `FREE` are ojay's, as Jai does not
+  publish them.
 * A dynamic array (`[..]T`) has an `allocator` member, as in Jai: it takes
   `context.allocator` when it first grows and keeps it, so `array_add`,
   `array_free` and `array_reset` use the allocator its memory came from.
@@ -1025,16 +1067,18 @@ for e.names  print("% = %\n", it, e.values[it_index]);
   Members of a `Type` value are those of its `Type_Info`
   (`value.type.runtime_size`). `type_info(T)` returns the struct for T's
   kind: `*Type_Info_Integer`, `_Float`, `_Pointer`, `_Array`, `_Struct`,
-  `_Enum`, `_Procedure`, `_Variant` (distinct types), or `*Type_Info` for the
-  others.
+  `_Enum`, `_Procedure`, `_Variant` (distinct types), `_Overload_Set`,
+  `_Polymorphic_Variable`, or `*Type_Info` for the others.
 * `Type_Info` has `type` (a `Type_Info_Tag`: `INTEGER`, `FLOAT`, `BOOL`,
-  `STRING`, `POINTER`, `PROCEDURE`, `VOID`, `STRUCT`, `ARRAY`, `ANY`, `ENUM`,
-  `TYPE`, `CODE`, `VARIANT`) and `runtime_size`. The others start with
+  `STRING`, `POINTER`, `PROCEDURE`, `VOID`, `STRUCT`, `ARRAY`,
+  `OVERLOAD_SET`, `ANY`, `ENUM`, `POLYMORPHIC_VARIABLE`, `TYPE`, `CODE`,
+  `VARIANT`) and `runtime_size`. The others start with
   `using info: Type_Info` and add: `signed` (integers); `pointer_to`;
-  `element_type`, `array_type` (`FIXED`, `VIEW`, `RESIZABLE`) and
+  `element_type`, `array_type` (an enum of its own: `FIXED`, `VIEW`, `RESIZABLE`) and
   `array_count` (-1 unless fixed); `name`, `members`
-  (`Type_Info_Struct_Member`: `name`, `type`, `offset_in_bytes`, `flags`,
-  `notes`), `textual_flags` (`.UNION`, `.ALIGNED` when a member has
+  (`Type_Info_Struct_Member`: `name`, `type`, `offset_in_bytes`, `flags`
+  (`Type_Info_Struct_Member.Flags`), `notes`), `textual_flags`
+  (`Type_Info_Struct.Textual_Flags`: `.UNION`, `.ALIGNED` when a member has
   `#align`), `initializer` (a procedure that sets a value to the struct's
   defaults, null when those are all zeros), `notes`, and for an instance of
   a polymorphic struct `polymorph_source_struct` (a `Type_Info_Struct` with
@@ -1048,23 +1092,35 @@ for e.names  print("% = %\n", it, e.values[it_index]);
   (`Type` for a type constant, the procedure type for a procedure; untyped
   numbers as `s64` / `float32`; polymorphic procedures and structs are not
   listed), and members that overlap (`#place`) have the same offsets; `name`,
-  `internal_type`, `enum_type_flags` (`.FLAGS`), `names` and `values` for
-  enums; `argument_types`, `return_types` and `procedure_flags`
-  (`IS_C_CALL`, `HAS_VARARGS`) for procedure types; `name` and `variant_of`
-  (the base type's Type_Info) and `variant_flags` (`.ISA` for `#type,isa`)
+  `internal_type`, `enum_type_flags` (`Type_Info_Enum.Enum_Type_Flags`:
+  `.FLAGS`), `names`, `values` and `notes` (`E :: enum u8 @Palette { ... }`)
+  for enums; `argument_types`, `return_types` and `procedure_flags`
+  (`Type_Info_Procedure.Flags`: `IS_C_CALL`, `HAS_VARARGS`) for procedure
+  types; `name` and `variant_of` (the base type's Type_Info) and
+  `variant_flags` (`Type_Info_Variant.Flags`: `.ISA` for `#type,isa`)
   for distinct types (`Type_Info_Variant`, tag
   `VARIANT`, with the base's `runtime_size`). Generic code follows
   `variant_of` to reach the base's kind; `print` does, and prints the name as
-  the type. The declarations are in `src/core.jai`.
+  the type. The declarations are in `src/core.jai`; as in Jai, the enums of
+  the members are declared inside the structs.
+* `type_of(f)` where `f` names several procedures is an overload set
+  (`Type_Info_Overload_Set`: `entries`, the procedures' types in
+  declaration order, polymorphic ones included). For a polymorphic
+  procedure it is the procedure's type, with its type variables as
+  `Type_Info_Polymorphic_Variable` (`name`): `g :: (x: $T, ys: [] T) -> T`
+  has type `($T, []$T) -> $T`. A pattern not made of the variables with
+  pointers, arrays and procedure types (`Table($K, $V)`, `[N] $T` with a
+  compile-time `$N`) is one variable, named as written. These types only
+  describe: no variable or parameter can have one, and their
+  `runtime_size` is 0. (A call or an assignment to a procedure type still
+  picks one procedure, as before.)
 * `print` reads the same tables, so they are one copy per type in
   read-only data.
 * Under `#run` the same structs are laid out in compile-time memory when
   first accessed, for the target's pointer size. Reading past the end of
   the actual `Type_Info_*` struct (a `Type_Info` cast to the wrong kind) is
   an error.
-* Differences from Jai: the enums Jai nests inside the structs are
-  top-level (`Type_Info_Array_Type`, `Type_Info_Struct_Member_Flags`,
-  `Enum_Type_Flags`, `Type_Info_Procedure_Flags`); a distinct type is a
+* Differences from Jai: a distinct type is a
   `Type_Info_Variant` with `name` and `variant_of` (as Jai code uses them)
   and ojay's own `variant_flags`: Jai's full declaration is not public, so
   any further members it has are not reproduced; `ANONYMOUS` (0x100) marks

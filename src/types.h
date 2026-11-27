@@ -40,6 +40,9 @@ enum class TypeKind {
   Null,          // the type of `null` before it is converted to a pointer
   Tuple,         // multiple return values
   Code,          // `Code`: a piece of unchecked syntax (#code), a compile-time value
+  // Only described by Type values (type_of), never the type of a value:
+  OverloadSet,   // the name of overloaded procedures: `elems` are their types
+  PolyVar,       // `$T` in the type of a polymorphic procedure: `name` is T (or the pattern)
 };
 
 enum class ArrayKind { Fixed, View, Dynamic };
@@ -94,7 +97,7 @@ struct Type {
 
   // Struct
   std::vector<StructField> fields;
-  std::vector<std::string> struct_notes;  // Struct: `struct @note { ... }`
+  std::vector<std::string> struct_notes;  // Struct, Enum: `struct @note { ... }`, `enum @note { ... }`
   bool is_union = false;
   bool has_place = false;    // some member follows a `#place`: members may overlap
   bool has_align = false;    // some member has `#align` (Struct_Textual_Flags.ALIGNED)
@@ -193,6 +196,8 @@ class TypeTable {
   Type* array_of(Type* elem, ArrayKind kind, int64_t count = 0);
   Type* proc(const std::vector<Type*>& params, const std::vector<Type*>& returns, bool c_call, int vararg);
   Type* tuple(const std::vector<Type*>& elems);
+  Type* overload_set(const std::vector<Type*>& procs);
+  Type* poly_var(const std::string& name);
   Type* new_struct(const std::string& name);
   Type* new_enum(const std::string& name, Type* base, bool flags);
   // A distinct type: a copy of base's description under a new identity. A
@@ -214,6 +219,8 @@ class TypeTable {
   std::map<std::tuple<Type*, int, int64_t>, Type*> arrays_;
   std::map<std::tuple<std::vector<Type*>, std::vector<Type*>, bool, int>, Type*> procs_;
   std::map<std::vector<Type*>, Type*> tuples_;
+  std::map<std::vector<Type*>, Type*> overload_sets_;
+  std::map<std::string, Type*> poly_vars_;
 
   Type* make(TypeKind k, const std::string& name, int64_t size, int64_t align);
 };

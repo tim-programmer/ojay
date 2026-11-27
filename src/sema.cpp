@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <map>
 #include <memory>
@@ -22,6 +23,7 @@ extern const char* const kPreloadSource;  // preload.jai (generated preload.cpp)
 extern const char* const kBasicSource;    // modules/Basic.jai (generated modules.cpp)
 extern const char* const kMathSource;     // modules/Math.jai
 extern const char* const kCoreSource; // core.jai
+extern const char* const kScalarSource;   // scalar.jai: min, max, abs
 
 namespace {
 
@@ -118,6 +120,7 @@ class Checker : public InterpHost {
     universe_ = new_scope(nullptr, nullptr);
     setup_universe();
     setup_type_info();
+    setup_scalar();
     setup_preload();
     for (auto& m : prog_.modules) {
       m.scope = new_scope(universe_, nullptr);
@@ -189,6 +192,8 @@ class Checker : public InterpHost {
         fail(m->loc, "'main' must take no arguments and return nothing: main :: () { ... }");
       prog_.main_proc = m->proc;
     }
+    if (Symbol* a = preload_->syms.at("__command_line_arguments"); a->state == Symbol::State::Resolved)
+      prog_.command_line_arguments = a;
   }
 
  private:
@@ -222,6 +227,7 @@ class Checker : public InterpHost {
   bool lambda_hint_results_ = true;  // ... including its results (else they are inferred)
   // The Preload (preload.jai): its declarations are resolved only when used.
   Scope* preload_ = nullptr;
+  Scope* scalar_ = nullptr;         // scalar.jai: min, max and abs, shared by Basic, Math and the Preload
   Scope* core_ = nullptr;           // core.jai: For_Flags, Type_Info and the Type_Info_* structs
   Type* for_flags_t_ = nullptr;     // For_Flags
   Type* source_loc_t_ = nullptr;    // Source_Code_Location
@@ -771,6 +777,23 @@ class Checker : public InterpHost {
 
   Symbol* preload_sym(const char* name) { return preload_->syms.at(name); }
 
+  // min, max and abs (scalar.jai), in a scope of their own. The modules that
+  // offer them get the same symbols (add_module_builtins), so importing
+  // several of those modules does not make the calls ambiguous.
+  void setup_scalar() {
+    scalar_ = new_scope(universe_, nullptr);
+    scalar_->is_module = true;
+    scalar_->imports.push_back(core_);
+    std::vector<Stmt*> stmts = parse_source_stmts(ast_, sm_, sm_.add("<Basic>", kScalarSource), true);
+    Scope* saved = scope_;
+    scope_ = scalar_;
+    lazy_collect_ = true;
+    collect(stmts, true);
+    lazy_collect_ = false;
+    scope_ = saved;
+  }
+  void share_scalar(Scope* sc, const char* name) { sc->syms[name] = scalar_->syms.at(name); }
+
   // ------------------------------------------------------------------ runtime type information
 
   // Type_Info and the Type_Info_* structs, visible in every module. They are
@@ -811,16 +834,26 @@ class Checker : public InterpHost {
     ti.enum_ = get("Type_Info_Enum");
     ti.procedure = get("Type_Info_Procedure");
     ti.variant = get("Type_Info_Variant");
+    ti.overload_set = get("Type_Info_Overload_Set");
+    ti.poly_var = get("Type_Info_Polymorphic_Variable");
     for_flags_t_ = get("For_Flags");
     source_loc_t_ = get("Source_Code_Location");
     scope_ = saved;
   }
 
+  // The types of overload sets and polymorphic type variables: Type values
+  // (type_of) describe them, but nothing has them.
+  static bool only_described(const Type* t) {
+    return t->kind == TypeKind::OverloadSet || t->kind == TypeKind::PolyVar;
+  }
+  static constexpr const char* only_described_why = " (only Type values describe it; nothing has it)";
+
   // Whether t is Type_Info or one of the Type_Info_* structs that start with one.
   bool is_type_info_struct(const Type* t) const {
     const auto& ti = prog_.type_info;
     return t == ti.info || t == ti.integer || t == ti.float_ || t == ti.pointer || t == ti.array ||
-           t == ti.struct_ || t == ti.enum_ || t == ti.procedure || t == ti.variant;
+           t == ti.struct_ || t == ti.enum_ || t == ti.procedure || t == ti.variant || t == ti.overload_set ||
+           t == ti.poly_var;
   }
   bool is_type_info_ptr(const Type* t) const { return t->is_pointer() && is_type_info_struct(t->elem); }
 
@@ -836,6 +869,8 @@ class Checker : public InterpHost {
       case TypeKind::Struct: return ti.struct_;
       case TypeKind::Enum: return ti.enum_;
       case TypeKind::Proc: return ti.procedure;
+      case TypeKind::OverloadSet: return ti.overload_set;
+      case TypeKind::PolyVar: return ti.poly_var;
       default: return ti.info;
     }
   }
@@ -977,8 +1012,8 @@ class Checker : public InterpHost {
       add_builtin(sc, "exit", Builtin::Exit);
       add_builtin(sc, "memcpy", Builtin::Memcpy);
       add_builtin(sc, "memset", Builtin::Memset);
-      add_builtin(sc, "min", Builtin::Min);
-      add_builtin(sc, "max", Builtin::Max);
+      share_scalar(sc, "min");
+      share_scalar(sc, "max");
       add_builtin(sc, "to_c_string", Builtin::ToCString);
       add_builtin(sc, "get_command_line_arguments", Builtin::CommandLineArguments);
       limits();
@@ -997,9 +1032,9 @@ class Checker : public InterpHost {
       add_builtin(sc, "round", Builtin::Round);
       add_builtin(sc, "exp", Builtin::Exp);
       add_builtin(sc, "log", Builtin::Log);
-      add_builtin(sc, "abs", Builtin::Abs);
-      add_builtin(sc, "min", Builtin::Min);
-      add_builtin(sc, "max", Builtin::Max);
+      share_scalar(sc, "abs");
+      share_scalar(sc, "min");
+      share_scalar(sc, "max");
       add_const(sc, "PI", T.untyped_float, ConstValue::of_float(3.14159265358979323846));
       add_const(sc, "TAU", T.untyped_float, ConstValue::of_float(6.28318530717958647692));
       add_const(sc, "FLOAT32_MAX", T.untyped_float, ConstValue::of_float(3.40282346638528859812e+38));
@@ -1490,6 +1525,7 @@ class Checker : public InterpHost {
       if (!declared) declared = v->type;
     }
     if (!declared) fail(s->loc, "global variable '", s->name, "' needs a type or a value");
+    if (only_described(declared)) fail(s->loc, "variable cannot have type ", type_name(declared), only_described_why);
     if (declared->kind == TypeKind::Void) fail(s->loc, "variable cannot have type void");
     complete_type(declared, s->loc);
     s->kind = SymKind::Var;
@@ -1615,6 +1651,7 @@ class Checker : public InterpHost {
       if (base->kind != TypeKind::Int) fail(ed->base_type->loc, "enum base type must be an integer type");
     }
     Type* t = T.new_enum(name.empty() ? "enum" : name, base, ed->is_flags);
+    t->struct_notes = ed->notes;
     ed->enum_type = t;
     i128 next = ed->is_flags ? 1 : 0;
     std::unordered_set<std::string> seen;
@@ -1683,6 +1720,7 @@ class Checker : public InterpHost {
         if (!t) t = d->values[0]->type;
       }
       if (t->kind == TypeKind::Void) fail(d->loc, "parameter cannot have type void");
+      if (only_described(t)) fail(d->loc, "parameter cannot have type ", type_name(t), only_described_why);
       d->declared_type = t;
       params.push_back(t);
     }
@@ -2337,6 +2375,7 @@ class Checker : public InterpHost {
     }
     for (size_t i = 0; i < d->names.size(); ++i) {
       if (types[i]->kind == TypeKind::Void) fail(d->loc, "variable cannot have type void");
+      if (only_described(types[i])) fail(d->loc, "variable cannot have type ", type_name(types[i]), only_described_why);
       if (types[i]->kind == TypeKind::TypeT && !d->values.empty() && d->values.size() == d->names.size() &&
           d->values[i]->is_const()) {
         // `T := int;` is legal (a runtime Type value) - keep it as a variable.
@@ -3473,11 +3512,13 @@ class Checker : public InterpHost {
     size_t i = 0;
     std::string cur;
     bool at_mnemonic = true;
+    bool in_bytes = false;  // a `#bytes` line: constants only
     auto finish = [&] {
       size_t b = cur.find_first_not_of(" \t\r"), e = cur.find_last_not_of(" \t\r");
       if (b != std::string::npos) out.push_back(cur.substr(b, e - b + 1));
       cur.clear();
       at_mnemonic = true;
+      in_bytes = false;
     };
     auto escape = [](char c) { return c == '$' ? std::string("$$") : std::string(1, c); };
     while (i < t.size()) {
@@ -3517,6 +3558,21 @@ class Checker : public InterpHost {
           continue;
         }
       }
+      // `#bytes 0x0f, 0x0b`: the bytes themselves (integers or named integer
+      // constants), as an assembler `.byte` directive.
+      if (c == '#' && at_mnemonic && cur.find_first_not_of(" \t\r") == std::string::npos &&
+          t.compare(i, 6, "#bytes") == 0 &&
+          (i + 6 >= t.size() || !(std::isalnum((unsigned char)t[i + 6]) || t[i + 6] == '_'))) {
+        size_t e = t.find_first_of(";\n", i);
+        std::string rest = t.substr(i + 6, (e == std::string::npos ? t.size() : e) - i - 6);
+        if (size_t cmt = rest.find("//"); cmt != std::string::npos) rest.resize(cmt);
+        if (rest.find_first_not_of(" \t\r") == std::string::npos) fail(loc, "#bytes needs at least one byte");
+        cur = ".byte ";
+        at_mnemonic = false;
+        in_bytes = true;
+        i += 6;
+        continue;
+      }
       if (std::isalpha((unsigned char)c) || c == '_') {
         size_t e = i;
         while (e < t.size() && (std::isalnum((unsigned char)t[e]) || t[e] == '_')) ++e;
@@ -3534,6 +3590,57 @@ class Checker : public InterpHost {
           if (!after_dot && !label) at_mnemonic = false;
           i = e;
           continue;
+        }
+        // `mov x:, 5`: a register declared where it is first used (Jai's
+        // inline declaration): `x:` is a gpr, `x: vec` a vector one, and
+        // `=== reg` may follow. (Not a segment override such as `fs:[...]`,
+        // nor `:lower16:` and the like.)
+        if (in_bytes && !(i > 0 && std::isalnum((unsigned char)t[i - 1]))) {  // (not the x of 0x0f)
+          Found f = find(word, loc);
+          if (!f.sym || f.sym->kind != SymKind::Const) fail(loc, "#bytes: '", word, "' is not a named integer constant");
+          resolve(f.sym);
+          if (f.sym->cv.kind != ConstValue::Int) fail(loc, "#bytes: constant '", word, "' is not an integer");
+          cur += i128_str(f.sym->cv.i);
+          i = e;
+          continue;
+        }
+        if (in_bytes) {
+          cur += word;
+          i = e;
+          continue;
+        }
+        if (e < t.size() && t[e] == ':' && t.compare(e, 2, "::") != 0 && !(i > 0 && t[i - 1] == ':')) {
+          size_t k = t.find_first_not_of(" \t\r", e + 1);
+          auto word_at = [&](size_t p, const char* w) {
+            size_t n = std::strlen(w);
+            return t.compare(p, n, w) == 0 &&
+                   (p + n >= t.size() || !(std::isalnum((unsigned char)t[p + n]) || t[p + n] == '_'));
+          };
+          if (k == std::string::npos || std::strchr(",;\n/", t[k]) || word_at(k, "gpr") || word_at(k, "vec") ||
+              t.compare(k, 3, "===") == 0) {
+            AsmStmt::Operand op;
+            op.name = word;
+            size_t next = e + 1;
+            if (k != std::string::npos && (word_at(k, "gpr") || word_at(k, "vec"))) {
+              op.vec = t[k] == 'v';
+              next = k + 3;
+            }
+            size_t p = t.find_first_not_of(" \t", next);
+            if (p != std::string::npos && t.compare(p, 3, "===") == 0) {
+              size_t r = t.find_first_not_of(" \t", p + 3);
+              size_t re = r;
+              while (re != std::string::npos && re < t.size() && (std::isalnum((unsigned char)t[re]) || t[re] == '_')) ++re;
+              if (r == std::string::npos || re == r) fail(loc, "#asm: expected a register after '===' for '", word, "'");
+              op.pin = t.substr(r, re - r);
+              next = re;
+            }
+            if (declared.count(word)) fail(loc, "#asm: register '", word, "' is declared twice");
+            declared[word] = a->operands.size();
+            cur += "${" + std::to_string(a->operands.size()) + "}";
+            a->operands.push_back(op);
+            i = next;
+            continue;
+          }
         }
         if (auto d = declared.find(word); d != declared.end()) {  // a register declared in the block
           cur += "${" + std::to_string(d->second) + "}";
@@ -4824,6 +4931,86 @@ class Checker : public InterpHost {
     return b;
   }
 
+  // `type_of(f)` where f names several procedures (an overload set) or a
+  // polymorphic one; null for anything else. A polymorphic procedure's type
+  // has its type variables as Polymorphic_Variable types: `(x: $T) -> T` is
+  // `($T) -> $T`; a pattern that is not built from them with pointers,
+  // arrays and procedure types (`Table($K, $V)`, `[$N] T`) is one variable
+  // named after the pattern.
+  Type* described_proc_type(Expr* e) {
+    if (e->kind != NK::Ident || static_cast<Ident*>(e)->backtick) return nullptr;
+    auto* id = static_cast<Ident*>(e);
+    Found f = find(id->name, id->loc);
+    if (!f.sym || f.via || f.enum_type || !is_proc_decl(f.sym->decl, f.sym->decl_index)) return nullptr;
+    std::vector<Symbol*> cands;
+    Builtin fallback = Builtin::None;
+    gather_procs(id->name, cands, fallback);
+    proc_distance_.clear();
+    if (cands.empty()) return nullptr;
+    for (Symbol* s : cands) resolve(s);
+    if (cands.size() == 1) return cands[0]->kind == SymKind::PolyProc ? poly_proc_type(cands[0]) : nullptr;
+    std::vector<Type*> types;
+    for (Symbol* s : cands) {
+      if (s->kind == SymKind::PolyProc) types.push_back(poly_proc_type(s));
+      else if (s->kind == SymKind::Proc) types.push_back(s->type);
+    }
+    return T.overload_set(types);
+  }
+
+  Type* poly_proc_type(Symbol* tmpl) {
+    ProcLit* p = tmpl->proc;
+    Bindings b = poly_vars(p);
+    std::unordered_set<std::string> values;  // compile-time values ($N: int)
+    for (Decl* d : p->params)
+      if (d->is_baked || d->auto_bake) values.insert(d->names[0].name);
+    for (PolyBinding& x : b) {
+      if (values.count(x.name)) continue;
+      x.bound = true;
+      x.type = T.poly_var(x.name);
+    }
+    // Whether pattern e can be resolved with the variables as types.
+    std::function<bool(Expr*)> plain = [&](Expr* e) -> bool {
+      if (!e) return true;
+      switch (e->kind) {
+        case NK::Ident: return !values.count(static_cast<Ident*>(e)->name);
+        case NK::PtrType: return plain(static_cast<PtrType*>(e)->elem);
+        case NK::ArrType: {
+          auto* a = static_cast<ArrType*>(e);
+          return plain(a->elem) && (!a->count || (!find_poly(a->count) && std::none_of(values.begin(), values.end(),
+                                                    [&](const std::string& v) { return mentions(a->count, v); })));
+        }
+        case NK::ProcType: {
+          auto* pt = static_cast<ProcTypeExpr*>(e);
+          for (Expr* x : pt->params) if (!plain(x)) return false;
+          for (Expr* x : pt->returns) if (!plain(x)) return false;
+          return true;
+        }
+        default: {
+          bool any = false;
+          for (const PolyBinding& x : b) any |= mentions(e, x.name);
+          return !any;  // (a struct pattern: Table($K, $V))
+        }
+      }
+    };
+    auto described = [&](Expr* e) -> Type* {
+      if (!plain(e)) return T.poly_var(pattern_str(e));
+      return param_type_in(tmpl, b, e);
+    };
+    std::vector<Type*> params, returns;
+    int vararg = -1;
+    for (Decl* d : p->params) {
+      // (A parameter without a type, `$N := 10`, is its name.)
+      Type* t = d->type_expr ? described(d->type_expr) : T.poly_var(d->names[0].name);
+      if (d->is_vararg) {
+        vararg = (int)params.size();
+        t = T.array_of(t, ArrayKind::View);
+      }
+      params.push_back(t);
+    }
+    for (auto& r : p->returns) returns.push_back(described(r.type_expr));
+    return T.proc(params, returns, p->c_call, vararg);
+  }
+
   // Binds compile-time parameter `x` (declared with type `pt`) to argument `a`.
   void bind_param(PolyBinding& x, Expr*& a, Type* pt, const std::string& owner) {
     check_rv(a, pt == T.type_t ? nullptr : pt);
@@ -5038,6 +5225,18 @@ class Checker : public InterpHost {
         int k = pat->kind == NK::Ident ? binding_index(b, static_cast<Ident*>(pat)->name) : -1;
         if (k >= 0) untyped.push_back({k, a->type});
         return;
+      }
+      // `min(3, x)` for `(a: $T, b: T)`: when `$T` was only given an untyped
+      // constant, a typed argument for a later plain `T` binds it (the
+      // constant then takes that type).
+      if (pat->kind == NK::Ident && !static_cast<Ident*>(pat)->poly) {
+        int k = binding_index(b, static_cast<Ident*>(pat)->name);
+        if (k >= 0 && !b[k].bound && !b[k].is_value &&
+            std::any_of(untyped.begin(), untyped.end(), [&](auto& u) { return u.first == k; })) {
+          b[k].bound = true;
+          b[k].type = a->type;
+          return;
+        }
       }
       match_type(tmpl, pat, a->type, a, pname, b);
     };
@@ -6598,7 +6797,8 @@ class Checker : public InterpHost {
       }
       case Builtin::TypeOf: {
         auto& a = positional(c, 1, 1, "type_of");
-        Type* t = check_value(a[0], nullptr);
+        Type* t = described_proc_type(a[0]);  // an overloaded or polymorphic procedure's name
+        if (!t) t = check_value(a[0], nullptr);
         c->type_arg = t;
         c->cv = ConstValue::of_type(t);
         return T.type_t;
@@ -6892,16 +7092,6 @@ class Checker : public InterpHost {
         check_value(a[1], T.u8);
         check_value(a[2], T.s64);
         return T.void_t;
-      }
-      case Builtin::Min:
-      case Builtin::Max: {
-        auto& a = positional(c, 2, 2, c->builtin == Builtin::Min ? "min" : "max");
-        Type* t = check_numeric_args(c, a, false, c->builtin == Builtin::Min ? "min" : "max");
-        return t;
-      }
-      case Builtin::Abs: {
-        auto& a = positional(c, 1, 1, "abs");
-        return check_numeric_args(c, a, false, "abs");
       }
       case Builtin::ToCString: {
         require_context(c->loc, "'to_c_string'");

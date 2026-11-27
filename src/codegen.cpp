@@ -32,7 +32,8 @@ namespace {
 enum TiTag : int64_t {
   TI_VARIANT = 15,
   TI_INTEGER = 0, TI_FLOAT = 1, TI_BOOL = 2, TI_STRING = 3, TI_POINTER = 4, TI_PROCEDURE = 5, TI_VOID = 6,
-  TI_STRUCT = 7, TI_ARRAY = 8, TI_ANY = 10, TI_ENUM = 11, TI_TYPE = 13, TI_CODE = 14,
+  TI_STRUCT = 7, TI_ARRAY = 8, TI_OVERLOAD_SET = 9, TI_ANY = 10, TI_ENUM = 11, TI_POLYMORPHIC_VARIABLE = 12,
+  TI_TYPE = 13, TI_CODE = 14,
 };
 
 struct CgScope {
@@ -161,6 +162,7 @@ class CodeGen {
         break;
       case TypeKind::Any: r = llvm::StructType::get(ctx_, {ptr_, ptr_}); break;
       case TypeKind::Code: r = i64_; break;  // the compiler's id of the syntax tree
+      case TypeKind::OverloadSet: case TypeKind::PolyVar: r = llvm::StructType::get(ctx_, {}); break;  // (no values)
       case TypeKind::Enum: r = lt(t->elem); break;
       case TypeKind::UntypedInt: r = i64_; break;
       case TypeKind::UntypedFloat: r = llvm::Type::getFloatTy(ctx_); break;
@@ -898,6 +900,8 @@ class CodeGen {
       case TypeKind::Enum: tag = TI_ENUM; st = ti.enum_; break;
       case TypeKind::TypeT: tag = TI_TYPE; break;
       case TypeKind::Code: tag = TI_CODE; break;
+      case TypeKind::OverloadSet: tag = TI_OVERLOAD_SET; st = ti.overload_set; break;
+      case TypeKind::PolyVar: tag = TI_POLYMORPHIC_VARIABLE; st = ti.poly_var; break;
       default: tag = TI_VOID; break;
     }
     std::string name = type_name(t);
@@ -905,7 +909,10 @@ class CodeGen {
     auto* gv = new llvm::GlobalVariable(*mod_, lt(st), true, llvm::GlobalValue::PrivateLinkage, nullptr,
                                         "__type_info." + name);
     t->type_info = gv;
-    int64_t size = (t->kind == TypeKind::Void || t->kind == TypeKind::Tuple) ? 0 : (int64_t)size_of(t);
+    int64_t size = (t->kind == TypeKind::Void || t->kind == TypeKind::Tuple || t->kind == TypeKind::OverloadSet ||
+                    t->kind == TypeKind::PolyVar)
+                       ? 0
+                       : (int64_t)size_of(t);
     TiFields v;
     v["type"] = llvm::ConstantInt::get(i64_, tag);
     v["runtime_size"] = llvm::ConstantInt::get(i64_, size);
@@ -936,6 +943,11 @@ class CodeGen {
         }
         v["names"] = ti_view(lt(T.string_t), names, "__type_info_names." + name);
         v["values"] = ti_view(i64_, values, "__type_info_values." + name);
+        if (!t->struct_notes.empty()) {
+          std::vector<llvm::Constant*> ns;
+          for (auto& n : t->struct_notes) ns.push_back(string_const(n));
+          v["notes"] = ti_view(lt(T.string_t), ns, "__type_info_enum_notes." + name);
+        }
         break;
       }
       case TypeKind::Struct: {
@@ -1018,6 +1030,15 @@ class CodeGen {
         v["procedure_flags"] = i32c((t->c_call ? 1 : 0) | (t->variadic ? 2 : 0));
         break;
       }
+      case TypeKind::OverloadSet: {
+        std::vector<llvm::Constant*> es;
+        for (Type* p : t->elems) es.push_back(type_info(p));
+        v["entries"] = ti_view(ptr_, es, "__type_info_entries." + name);
+        break;
+      }
+      case TypeKind::PolyVar:
+        v["name"] = string_const(t->name);
+        break;
       default:
         break;
     }
@@ -1121,6 +1142,11 @@ class CodeGen {
     auto* bb = llvm::BasicBlock::Create(ctx_, "entry", f);
     b_.SetInsertPoint(bb);
     b_.CreateCall(rt_init_, {f->getArg(0), f->getArg(1)});
+    if (Symbol* g = prog_.command_line_arguments; g && g->llvm_value) {  // __command_line_arguments = {argc, argv}
+      llvm::Type* view = lt(g->type);
+      b_.CreateStore(b_.CreateSExt(f->getArg(0), i64_), b_.CreateStructGEP(view, g->llvm_value, 0));
+      b_.CreateStore(f->getArg(1), b_.CreateStructGEP(view, g->llvm_value, 1));
+    }
     b_.CreateCall(prog_.main_proc->llvm_fn->getFunctionType(), prog_.main_proc->llvm_fn, {});
     b_.CreateRet(llvm::ConstantInt::get(i32_, 0));
   }
@@ -2591,19 +2617,6 @@ class CodeGen {
       case Builtin::Memset:
         b_.CreateMemSet(rvalue(a[0]), rvalue(a[1]), rvalue(a[2]), llvm::MaybeAlign(1));
         return nullptr;
-      case Builtin::Min:
-      case Builtin::Max: {
-        llvm::Value* x = rvalue(a[0]);
-        llvm::Value* y = rvalue(a[1]);
-        llvm::Value* lt_ = compare(BinOp::Lt, x, y, c->type);
-        return c->builtin == Builtin::Min ? b_.CreateSelect(lt_, x, y) : b_.CreateSelect(lt_, y, x);
-      }
-      case Builtin::Abs: {
-        llvm::Value* x = rvalue(a[0]);
-        if (c->type->kind == TypeKind::Float) return emit_math1(llvm::Intrinsic::fabs, x);
-        if (!c->type->is_signed) return x;
-        return b_.CreateSelect(b_.CreateICmpSLT(x, llvm::ConstantInt::get(x->getType(), 0)), b_.CreateNeg(x), x);
-      }
       case Builtin::ToCString: {
         llvm::Value* len;
         llvm::Value* data = string_parts(a[0], &len);

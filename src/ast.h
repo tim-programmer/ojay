@@ -169,7 +169,7 @@ enum class Builtin {
   InitializerOf,  // initializer_of(T): resolved_args[0] is the procedure (absent: null, T is all zero)
   // Basic
   Print, Sprint, WriteString, Alloc, Free, Realloc, New, NewArray, ArrayAdd, ArrayReserve, ArrayFree, ArrayReset,
-  Assert, Exit, Memcpy, Memset, Min, Max, Abs, ToCString, CommandLineArguments,
+  Assert, Exit, Memcpy, Memset, ToCString, CommandLineArguments,
   // Preload internals: the runtime's own heap, bypassing the context's allocator
   RawAlloc, RawFree, RawRealloc, RawAllocAligned,
   // Math
@@ -311,6 +311,7 @@ struct EnumDef : Expr {
   Expr* base_type = nullptr;
   std::vector<EnumMemberDef> members;
   bool is_flags = false;
+  std::vector<std::string> notes;  // `enum @note { ... }`
   Type* enum_type = nullptr;
   explicit EnumDef(SourceLoc l) : Expr(NK::EnumDef, l) {}
 };

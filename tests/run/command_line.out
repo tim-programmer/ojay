@@ -5,3 +5,8 @@ program name ends in .exe: true
 [3] '3' (1 bytes)
 [4] '' (0 bytes)
 same array: true
+global count: 5
+[1] 'one' same text: true
+[2] 'two words' same text: true
+[3] '3' same text: true
+[4] '' same text: true
