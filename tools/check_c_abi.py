@@ -12,6 +12,15 @@ flattened scalar contents, so clang's `%struct.F3` and ojay's `%F3` match.
 
     tools/check_c_abi.py [--build-dir build] [-v]
 
+It also checks the interface between compiled programs and each runtime
+library: the runtime (runtime/ojay_runtime.c) is compiled with clang for each
+library's target and flags (as CMakeLists.txt builds it), a program that uses
+the runtime's entry points (printing, allocation, separate heaps, arrays,
+console input, arguments, assert, threads, the File module) is compiled with
+the matching ojay compiler and ABI, and every `__ojay_*` function the program
+declares must have the signature the runtime defines it with. That covers the
+RISC-V ilp32f / ilp32d libraries, whose floating-point ABI differs.
+
 This is a development check, separate from the compilers; the run tests
 (tests/run/c_abi*.jai with their .c files) check the same lowering by
 executing it.
@@ -38,6 +47,61 @@ TARGETS = {
                      ["--features", "+m,+a,+c,+f,+d", "--abi", "ilp32d"]),
     "aarch64": ("ojay-x86_64", ["--target=aarch64-unknown-linux-gnu"], ["--target", "aarch64-unknown-linux-gnu"]),
 }
+
+# The runtime libraries (CMakeLists.txt: ojay_add_runtime): library, ojay
+# target (above), clang flags.
+RT_COMMON = ["-std=c11", "-O0", "-ffreestanding", "-fno-stack-protector"]  # (-O0: no inferred attributes)
+RUNTIMES = [
+    ("x86_64_hosted", "x86_64", ["--target=x86_64-pc-linux-gnu", "-fPIC", "-DOJAY_PLATFORM_LINUX_HOSTED"]),
+    ("x86_64_freestanding", "x86_64", ["--target=x86_64-pc-linux-gnu", "-fno-pic",
+                                       "-DOJAY_PLATFORM_LINUX_FREESTANDING"]),
+    ("arm32_baremetal", "arm32", ["--target=thumbv8m.main-none-eabihf", "-mcpu=cortex-m33", "-mfloat-abi=hard",
+                                  "-mfpu=fpv5-sp-d16", "-fshort-enums", "-DOJAY_PLATFORM_CORTEXM"]),
+    ("riscv32_esp32c6", "riscv", ["--target=riscv32-unknown-none-elf", "-march=rv32imac_zicsr_zifencei",
+                                  "-mabi=ilp32", "-DOJAY_PLATFORM_ESP32C6"]),
+    ("riscv32_ilp32f", "riscv-ilp32f", ["--target=riscv32-unknown-none-elf", "-march=rv32imafc_zicsr_zifencei",
+                                        "-mabi=ilp32f", "-DOJAY_PLATFORM_RISCV_GENERIC"]),
+    ("riscv32_ilp32d", "riscv-ilp32d", ["--target=riscv32-unknown-none-elf", "-march=rv32imafdc_zicsr_zifencei",
+                                        "-mabi=ilp32d", "-DOJAY_PLATFORM_RISCV_GENERIC"]),
+]
+
+# A program that reaches the runtime's entry points.
+RUNTIME_USER = r"""
+#import "Basic";
+#import "Console";
+#import "Thread";
+#import "File";
+Wide :: struct { v: [4] float32 #align 64; }
+worker :: (t: *Thread) -> s64 { thread_yield(); return 1; }
+main :: () {
+    x: float64 = 1.5;
+    print("% %\n", x, "s");
+    s := sprint("%", 3);
+    write_string(s, true);
+    p := alloc(10);
+    p = realloc(p, 20, 10);
+    free(p);
+    w := New(Wide);
+    a: [..] int;
+    array_add(*a, 1);
+    array_reserve(*a, 10);
+    c := to_c_string(s);
+    args := get_command_line_arguments();
+    heap := default_allocator_proc(.CREATE_HEAP, 0, 0, null, null);
+    q := alloc(8, Allocator.{default_allocator_proc, heap});
+    buffer: [16] u8;
+    n := console_read(buffer.data, buffer.count);
+    v: s64;
+    compare_and_swap(*v, 0, 1);
+    t: Thread;
+    thread_init(*t, worker);
+    thread_start(*t);
+    thread_is_done(*t, -1);
+    ok := file_exists("x");
+    assert(s == "3", "x is %", x);
+    if a[args.count] == 0  exit(2);
+}
+"""
 
 # (name, C members, Jai members). Each gets `T f_T(T x)` and a callback `g_T`.
 TYPES = [
@@ -312,9 +376,47 @@ def main():
                 print(f"MISMATCH [{target}] {mine}\n   ojay:  {g}\n   clang: {w}")
             elif args.verbose:
                 print(f"ok [{target}] {mine}: {g}")
-    shutil.rmtree(tmp, ignore_errors=True)
     print(f"{checked - failures} signatures match clang, {failures} differ")
-    return 1 if failures else 0
+
+    # The runtime libraries' entry points.
+    with open(os.path.join(tmp, "runtime_user.jai"), "w") as f:
+        f.write(RUNTIME_USER)
+    rt_src = os.path.join(REPO, "runtime", "ojay_runtime.c")
+    rt_failures = rt_checked = 0
+    for lib, target, cflags in RUNTIMES:
+        compiler, _, *ojay_flags = TARGETS[target]
+        ojay_flags = ojay_flags[0] if ojay_flags else []
+        r = subprocess.run([clang] + cflags + RT_COMMON + ["-S", "-emit-llvm", "-o", "-", rt_src],
+                           capture_output=True, text=True)
+        if r.returncode:
+            print(r.stderr)
+            return 2
+        # (Only the runtime's entry points: other functions have heads the parser does not take.)
+        ir = "\n".join(l for l in r.stdout.splitlines()
+                       if re.match(r"^define\b[^@]*@__ojay", l) or re.match(r"^%\S+ = type ", l))
+        defined = signatures(ir)
+        r = subprocess.run([os.path.join(args.build_dir, "bin", compiler)] + ojay_flags +
+                           ["--emit-llvm", "-o", "-", os.path.join(tmp, "runtime_user.jai")],
+                           capture_output=True, text=True)
+        if r.returncode:
+            print(r.stderr)
+            return 2
+        declared = re.findall(r"^declare\s.*?@(__ojay\w*)\(", r.stdout, re.M)
+        used = signatures(r.stdout)
+        for name in declared:
+            rt_checked += 1
+            g, w = used.get(name), defined.get(name)
+            if w is None:
+                rt_failures += 1
+                print(f"MISSING [{lib}] {name}: declared by the program, not defined by the runtime")
+            elif g != w:
+                rt_failures += 1
+                print(f"MISMATCH [{lib}] {name}\n   program: {g}\n   runtime: {w}")
+            elif args.verbose:
+                print(f"ok [{lib}] {name}: {g}")
+    shutil.rmtree(tmp, ignore_errors=True)
+    print(f"{rt_checked - rt_failures} runtime entry points match the runtime libraries, {rt_failures} differ")
+    return 1 if failures or rt_failures else 0
 
 
 if __name__ == "__main__":

@@ -38,7 +38,11 @@ main :: () {
     t := talloc(32);
     yours :: (a: Allocator, memory: *void) -> bool { return a.proc(.IS_THIS_YOURS, 0, 0, memory, a.data) != null; }
     print("temporary: % %\n", yours(temporary_allocator, t), yours(temporary_allocator, p));
-    print("heap creates heaps: %\n", default_allocator_proc(.CREATE_HEAP, 0, 0, null, null) != null);
+    heap := default_allocator_proc(.CREATE_HEAP, 0, 0, null, null);
+    print("heap creates heaps: %\n", heap != null);
+    caps, name = get_capabilities(.{default_allocator_proc, heap});
+    print("%: %\n", name, caps);
+    default_allocator_proc(.DESTROY_HEAP, 0, 0, null, heap);
     print("% %\n", cast(int) Allocator_Mode.IS_THIS_YOURS, cast(int) Allocator_Mode.CAPS);
     free(p);
     counter.proc(.SHUTDOWN, 0, 0, null, counter.data);

@@ -134,7 +134,7 @@ class CodeGen {
 
   // runtime functions
   llvm::FunctionCallee rt_print_, rt_sprint_, rt_write_, rt_alloc_, rt_free_, rt_realloc_, rt_bounds_,
-      rt_assert_, rt_streq_, rt_exit_, rt_args_, rt_array_reserve_, rt_init_, rt_cstring_, rt_alloc_aligned_;
+      rt_assert_, rt_streq_, rt_exit_, rt_args_, rt_array_reserve_, rt_init_, rt_cstring_, rt_alloc_aligned_, rt_heap_call_;
 
   // The context: a pointer to the current Context (the default context's global
   // initially), replaced by push_context. Only programs that use the context
@@ -517,6 +517,7 @@ class CodeGen {
     rt_write_ = rt("__ojay_write_string", void_, {ptr_, i64_, i32_});
     rt_alloc_ = rt("__ojay_alloc", ptr_, {i64_});
     rt_alloc_aligned_ = rt("__ojay_alloc_aligned", ptr_, {i64_, i64_});
+    rt_heap_call_ = rt("__ojay_heap_call", ptr_, {i64_, i64_, i64_, ptr_, ptr_});
     rt_free_ = rt("__ojay_free", void_, {ptr_});
     rt_realloc_ = rt("__ojay_realloc", ptr_, {ptr_, i64_, i64_});
     rt_bounds_ = rt("__ojay_bounds_fail", void_, {i64_, i64_, ptr_, i64_, i32_}, true);
@@ -575,6 +576,7 @@ class CodeGen {
           throw CompileError(cv.proc->loc, "internal error: procedure of a #run result has no code");
         return cv.proc->llvm_fn;
       case ConstValue::Pointer: {  // into a baked object: one (writable) global per object
+        if (!cv.elems) return type_info(cv.t);  // a Type_Info (`#run type_info(T)`)
         auto it = baked_objects_.find(cv.elems.get());
         llvm::GlobalVariable* gv;
         if (it != baked_objects_.end()) {
@@ -948,6 +950,19 @@ class CodeGen {
           for (auto& n : t->struct_notes) ns.push_back(string_const(n));
           v["notes"] = ti_view(lt(T.string_t), ns, "__type_info_enum_notes." + name);
         }
+        bool member_notes = false;
+        for (auto& m : t->members) member_notes |= !m.notes.empty();
+        if (member_notes) {
+          llvm::Type* view_t = llvm::StructType::get(ctx_, {i64_, ptr_});  // as ti_view makes them
+          std::vector<llvm::Constant*> per;
+          for (auto& m : t->members) {
+            std::vector<llvm::Constant*> ns;
+            for (auto& n : m.notes) ns.push_back(string_const(n));
+            per.push_back(ns.empty() ? llvm::Constant::getNullValue(view_t)
+                                     : ti_view(lt(T.string_t), ns, "__type_info_enum_notes." + name + "." + m.name));
+          }
+          v["member_notes"] = ti_view(view_t, per, "__type_info_enum_member_notes." + name);
+        }
         break;
       }
       case TypeKind::Struct: {
@@ -989,7 +1004,7 @@ class CodeGen {
           for (auto& n : t->struct_notes) ns.push_back(string_const(n));
           v["notes"] = ti_view(lt(T.string_t), ns, "__type_info_struct_notes." + name);
         }
-        if (!t->is_union) {
+        if (!t->is_union && !t->is_poly_source) {
           llvm::Constant* def = default_value(t);
           if (!def->isNullValue()) v["initializer"] = initializer_fn(t, def, name);
         }
@@ -1289,6 +1304,10 @@ class CodeGen {
       case NK::Break:
       case NK::Continue: {
         auto* bc = static_cast<BreakContinue*>(s);
+        if (bc->lowered) {  // `#insert (break = ...) body;`
+          emit_stmt(bc->lowered);
+          return;
+        }
         if (bc->leave) {  // `break x` of a for_expansion loop: leaves its expansion
           size_t e = expansion_scope(bc->leave);
           emit_defers_down_to(e);
@@ -2486,6 +2505,8 @@ class CodeGen {
         return b_.CreateCall(rt_alloc_, {rvalue(a[0])});
       case Builtin::RawAllocAligned:
         return b_.CreateCall(rt_alloc_aligned_, {rvalue(a[0]), rvalue(a[1])});
+      case Builtin::HeapCall:
+        return b_.CreateCall(rt_heap_call_, {rvalue(a[0]), rvalue(a[1]), rvalue(a[2]), rvalue(a[3]), rvalue(a[4])});
       case Builtin::RawFree:
         b_.CreateCall(rt_free_, {rvalue(a[0])});
         return nullptr;

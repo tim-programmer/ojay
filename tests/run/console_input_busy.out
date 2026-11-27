@@ -1,0 +1,6 @@
+ready
+1 (55): the first line of input, sent while the program is busy
+2 (58): a second line, 0123456789 0123456789 0123456789 0123456789
+3 (67): a third line, abcdefghijklmnopqrstuvwxyz ABCDEFGHIJKLMNOPQRSTUVWXYZ
+4 (17): and the last line
+4 lines

@@ -77,6 +77,21 @@ def find_riscv_gcc():
     return found[-1] if found else None
 
 
+def find_riscv_fpu_tools():
+    """A RISC-V GCC with ilp32f / ilp32d multilibs (riscv-none-elf-gcc, e.g.
+    xPack's, in PATH, ~/.local/xpack or $OJAY_RISCV_FPU_GCC) and
+    qemu-system-riscv32 (PATH, ~/.local/xpack or $OJAY_QEMU_RISCV32)."""
+    def find(env, name):
+        if os.environ.get(env):
+            return os.environ[env]
+        found = shutil.which(name)
+        if found:
+            return found
+        found = sorted(glob.glob(os.path.expanduser(f"~/.local/xpack/*/bin/{name}")))
+        return found[-1] if found else None
+    return find("OJAY_RISCV_FPU_GCC", "riscv-none-elf-gcc"), find("OJAY_QEMU_RISCV32", "qemu-system-riscv32")
+
+
 def esp_openocd_present():
     return bool(os.environ.get("OJAY_ESP_OPENOCD") or glob.glob(os.path.expanduser(
         "~/.espressif/tools/openocd-esp32/*/openocd-esp32/bin/openocd")))
@@ -117,7 +132,7 @@ class Config:
         self.cc = cc                    # C compiler + flags for a test's .c file (compile only)
 
 
-def make_configs(build_dir, arm_mode, riscv_mode):
+def make_configs(build_dir, arm_mode, riscv_mode, riscv_fpu_mode):
     lib = os.path.join(build_dir, "lib", "ojay")
     x64 = os.path.join(build_dir, "bin", "ojay-x86_64")
     arm = os.path.join(build_dir, "bin", "ojay-arm32")
@@ -192,6 +207,47 @@ def make_configs(build_dir, arm_mode, riscv_mode):
         configs_rv = [Config("riscv -O0", [rv], link_rv, rv_run, rv_cc + ["-O0"]),
                       Config("riscv -O2", [rv, "-O2"], link_rv, rv_run, rv_cc + ["-O2"])]
 
+    # RISC-V with an FPU (ilp32f / ilp32d): the generic RISC-V runtimes on
+    # QEMU's virt board. Without riscv-none-elf-gcc, ilp32f still links with
+    # the ESP toolchain's rv32imafc/ilp32f multilib (link only).
+    configs_fpu = []
+    fpu_where = "skipped"
+    if riscv_fpu_mode != "skip":
+        fpu_gcc, qemu_rv = find_riscv_fpu_tools()
+        if riscv_fpu_mode == "none":
+            qemu_rv = None
+        rv = os.path.join(build_dir, "bin", "ojay-riscv")
+        abis = [("ilp32f", "+m,+a,+c,+f", "rv32imafc_zicsr_zifencei"),
+                ("ilp32d", "+m,+a,+c,+f,+d", "rv32imafdc_zicsr_zifencei")]
+        notes = []
+        for abi, features, march in abis:
+            gcc = fpu_gcc or (rv_gcc if abi == "ilp32f" else None)
+            if not gcc:
+                notes.append(f"{abi}: no toolchain (riscv-none-elf-gcc) found; skipped")
+                continue
+            flags = ["-march=" + march, "-mabi=" + abi]
+
+            def link_fpu(obj, exe, gcc=gcc, flags=flags, abi=abi):
+                boards = os.path.join(lib, "boards")
+                return ([gcc] + flags +
+                        ["-nostdlib", "-nostartfiles", "-Wl,--gc-sections", "-L" + boards,
+                         "-T", os.path.join(boards, "qemu-virt-riscv32.ld"), obj,
+                         os.path.join(lib, f"libojayrt_riscv32_{abi}.a"),
+                         "-Wl,--start-group", "-lm", "-lc_nano", "-lgcc", "-Wl,--end-group", "-o", exe])
+
+            if qemu_rv and fpu_gcc:
+                runner = [qemu_rv, "-M", "virt", "-bios", "none", "-nographic", "-monitor", "none", "-serial", "none",
+                          "-semihosting-config", "enable=on,target=native", "-kernel"]
+                notes.append(f"{abi}: QEMU virt")
+            else:
+                runner = False
+                notes.append(f"{abi}: linked only, not executed")
+            compile_cmd = [rv, "--features", features, "--abi", abi]
+            cc = [gcc] + flags + ["-ffreestanding", "-c"]
+            configs_fpu += [Config(f"riscv {abi} -O0", compile_cmd, link_fpu, runner, cc + ["-O0"]),
+                            Config(f"riscv {abi} -O2", compile_cmd + ["-O2"], link_fpu, runner, cc + ["-O2"])]
+        fpu_where = ", ".join(notes)
+
     return [
         Config("x86_64 -O0", [x64], link_hosted, None, ["cc", "-c", "-O0"]),
         Config("x86_64 -O2", [x64, "-O2"], link_hosted, None, ["cc", "-c", "-O2"]),
@@ -201,7 +257,7 @@ def make_configs(build_dir, arm_mode, riscv_mode):
                ["arm-none-eabi-gcc"] + ARM_GCC_FLAGS + ["-c", "-O0"]),
         Config("arm32 -O2" + arm_suffix, [arm, "-O2"], arm_link, arm_run,
                ["arm-none-eabi-gcc"] + ARM_GCC_FLAGS + ["-c", "-O2"]),
-    ] + configs_rv, where, rv_where
+    ] + configs_rv + configs_fpu, where, rv_where, fpu_where
 
 
 def runner_cmd(runner, exe, args):
@@ -232,12 +288,15 @@ def main():
                     help="where to execute ARM32 tests (default: auto)")
     ap.add_argument("--riscv", choices=["auto", "board", "none", "skip"], default="auto",
                     help="where to execute RISC-V tests (default: auto)")
+    ap.add_argument("--riscv-fpu", choices=["auto", "none", "skip"], default="auto",
+                    help="RISC-V ilp32f / ilp32d tests: under QEMU when found (auto), linked only (none), or not at all")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args()
 
-    configs, where, rv_where = make_configs(args.build_dir, args.arm, args.riscv)
+    configs, where, rv_where, fpu_where = make_configs(args.build_dir, args.arm, args.riscv, args.riscv_fpu)
     print(f"ARM32 tests: {where}")
     print(f"RISC-V tests: {rv_where}")
+    print(f"RISC-V FPU tests: {fpu_where}")
     failures = []
     passed = 0
     not_run = 0

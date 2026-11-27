@@ -1,0 +1,10 @@
+Color (4 member notes):
+  RED = 0 @Primary @Warm
+  GREEN = 5 @Primary
+  ORANGE = 6
+  BLUE = 7 @Primary @Cool
+Plain (0 member notes):
+  A = 0
+  B = 1
+enum notes: [Palette]
+primary colors: 3

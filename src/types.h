@@ -75,6 +75,7 @@ struct StructConstant {
 struct EnumMember {
   std::string name;
   __int128 value = 0;
+  std::vector<std::string> notes = {};  // `RED @note;`
 };
 
 struct Type {
@@ -112,6 +113,8 @@ struct Type {
     std::shared_ptr<const ConstValue> value;  // (ConstValue is in ast.h)
   };
   Type* poly_source = nullptr;
+  bool is_poly_source = false;
+  bool poly_source_described = false;  // its members are filled in (from the first instance laid out)  // the polymorphic struct itself (a poly_source): member types may be PolyVars
   std::vector<PolyParam> poly_params;
   enum class LayoutState { None, InProgress, Done } layout_state = LayoutState::None;
   Decl* struct_decl = nullptr;  // for diagnostics

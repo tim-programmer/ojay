@@ -29,6 +29,12 @@ ARM32 tests run on an attached FRDM-MCXN947 when one is connected, otherwise
 under `qemu-system-arm` if installed, otherwise they are only built
 (`--arm=board|board-flash|qemu|none` to choose; `board-flash` programs every
 test into flash, through OpenOCD). OpenOCD is needed for the board.
+RISC-V tests run on an attached ESP32-C6 (`--riscv=board|none|skip`). The
+RISC-V ilp32f / ilp32d tests (the generic RISC-V runtimes) run under
+`qemu-system-riscv32 -M virt` and link with `riscv-none-elf-gcc` (found on
+`PATH` or in `~/.local/xpack/*/bin`, e.g. the xPack builds, or given as
+`$OJAY_QEMU_RISCV32` / `$OJAY_RISCV_FPU_GCC`); without QEMU they are only
+linked (`--riscv-fpu=auto|none|skip`).
 
 The build produces `build/bin/ojay-*`, plus the runtime libraries and board
 linker scripts in `build/lib/ojay/`.
@@ -93,6 +99,26 @@ riscv32-esp-elf-gcc -march=rv32imac_zicsr_zifencei -mabi=ilp32 \
     -Wl,--start-group -lm -lc_nano -lgcc -Wl,--end-group -o hello-esp32c6.elf
 ```
 
+RISC-V with an FPU, ilp32f or ilp32d (the generic RISC-V runtimes, e.g. on
+QEMU's `virt` board; any RISC-V GCC with matching multilibs, such as xPack's
+`riscv-none-elf-gcc`, supplies libgcc and newlib):
+
+```sh
+build/bin/ojay-riscv -O2 --features +m,+a,+c,+f --abi ilp32f hello.jai -o hello.rv32f.o
+riscv-none-elf-gcc -march=rv32imafc_zicsr_zifencei -mabi=ilp32f \
+    -nostdlib -nostartfiles -Wl,--gc-sections \
+    -L$OJAY/lib/ojay/boards -T qemu-virt-riscv32.ld \
+    hello.rv32f.o $OJAY/lib/ojay/libojayrt_riscv32_ilp32f.a \
+    -Wl,--start-group -lm -lc_nano -lgcc -Wl,--end-group -o hello-rv32f.elf
+qemu-system-riscv32 -M virt -bios none -nographic -monitor none -serial none \
+    -semihosting-config enable=on,target=native,arg=hello -kernel hello-rv32f.elf
+```
+
+For ilp32d: `--features +m,+a,+c,+f,+d --abi ilp32d`, `-march=rv32imafdc_zicsr_zifencei
+-mabi=ilp32d` and `libojayrt_riscv32_ilp32d.a`. Mixing objects of different
+float ABIs is a link error (the libraries' ELF flags say single- or
+double-float ABI).
+
 Board linker scripts in `runtime/boards/`:
 
 | Script              | Layout                                                        |
@@ -102,6 +128,7 @@ Board linker scripts in `runtime/boards/`:
 | `mps2-an505.ld`     | Arm MPS2+ AN505 (Cortex-M33), e.g. `qemu-system-arm -M mps2-an505` |
 | `esp32c6.ld`        | ESP32-C6 HP core: code and data in SRAM (0x40800000-0x40860000), for loading with a debugger |
 | `esp32c6-app.ld`    | ESP32-C6: the same, plus what the ESP-IDF bootloader needs to boot it from flash |
+| `qemu-virt-riscv32.ld` | QEMU `virt` (`qemu-system-riscv32 -M virt -bios none`): code and data in DRAM at 0x80000000, for the ilp32f / ilp32d runtimes |
 
 A custom board script defines the `CODE` and `RAM` memory regions and
 `STACK_SIZE`, then does `INCLUDE cortexm-sections.ld` (ARM) or
@@ -144,7 +171,9 @@ Serial/JTAG port.
   neighbours immediately, `realloc` grows into a free successor or shrinks
   in place, and blocks are 8-byte aligned with 8 bytes of overhead each (16
   and 16 on 64-bit). The freestanding x86-64 runtime uses the same allocator over
-  `mmap`ed chunks; hosted Linux uses libc's `malloc`.
+  `mmap`ed chunks; hosted Linux uses libc's `malloc`. Separate heaps
+  (`CREATE_HEAP`, see *The context and allocators*) are further instances
+  of this allocator on every platform, hosted Linux included.
 * Running out of memory stops the program with exit status 1 and a message
   on stderr giving the request and the heap's state (size, free bytes,
   largest free block). Freeing a pointer that is not an allocated block
@@ -160,13 +189,29 @@ Serial/JTAG port.
     `__ojay_console_write(data: *u8, count: s64)`, for example
     `console :: (data: *u8, count: s64) #c_call #program_export "__ojay_console_write" { ... }`.
     It replaces the built-in UART.
-  * Stdout and stderr share the console. Without semihosting the program
-    ends in a `wfi` loop with r0 = 0xE417C0DE and r1 = its exit status.
-  * Console input (the Console module) comes from the UART's receiver
-    (polled, with its FIFO), or from the program's
-    `__ojay_console_read(data: *u8, count: s64) -> s64` when it defines
-    one. A terminal's Enter (CR or CR LF) arrives as `\n`, and Ctrl-D ends
-    the input (reads then return 0).
+  * Stdout and stderr share the UART, and stderr is marked: what goes to
+    stderr is wrapped in the ANSI escapes `ESC[31m` ... `ESC[39m`, so a
+    terminal shows it in red and `tools/run_mcxn947.py --uart` splits it
+    back into its own stderr (other escapes a program prints stay in
+    stdout). The default color is restored before the program exits. A
+    custom board script that defines `__ojay_console_plain = 1;` sends both
+    streams unmarked. A program's own console gets both streams through
+    `__ojay_console_write`, unless it also defines
+    `__ojay_console_write_error(data: *u8, count: s64)` for stderr. Without
+    semihosting the program ends in a `wfi` loop with r0 = 0xE417C0DE and
+    r1 = its exit status.
+  * Console input (the Console module) comes from the UART's receiver, or
+    from the program's `__ojay_console_read(data: *u8, count: s64) -> s64`
+    when it defines one. The UART's receive interrupt (LP_FLEXCOMM4, IRQ
+    39; enabled when the UART is set up at startup) moves every byte into a
+    512-byte ring buffer as it arrives, so input that comes while the
+    program is busy is kept (beyond 512 unread bytes the newest are
+    dropped); a read sleeps (`wfi`) until there is some. A terminal's Enter
+    (CR or CR LF) arrives as `\n`, and Ctrl-D ends the input (reads then
+    return 0).
+  * The runtime's vector table holds the core exceptions and the device
+    interrupts up to IRQ 39 (the others go to a handler that reports an
+    unexpected interrupt); the reset handler points VTOR at it.
 * Cortex-M semihosting: a semihosting call halts the core whenever halting
   debug is enabled (DHCSR.C_DEBUGEN), even when the debugger that enabled it
   has gone, and that bit survives resets until a power cycle (LinkServer
@@ -186,6 +231,16 @@ Serial/JTAG port.
   chip's USB Serial/JTAG port (e.g. `/dev/ttyACM0`) instead, and console
   input comes from it too (as on the MCX N947's UART: CR becomes `\n`,
   Ctrl-D ends the input).
+* Generic RISC-V (`libojayrt_riscv32_ilp32f.a`, `libojayrt_riscv32_ilp32d.a`,
+  for cores with an FPU): startup turns the FPU on (`mstatus.FS`, `fcsr`
+  cleared), sets up the trap handler (faults are reported as on the
+  ESP32-C6) and the cooperative threads save the FP callee-saved registers.
+  Semihosting carries the console (`:tt`), the arguments and the exit
+  status, as under QEMU with `-semihosting-config enable=on`; without a
+  debugger output goes to the program's `__ojay_console_write` (and stderr
+  to `__ojay_console_write_error`) and input comes from its
+  `__ojay_console_read`, if it defines them. These libraries have no
+  chip-specific code (no watchdogs, no UART driver).
 
 ### Running on an ESP32-C6
 
@@ -217,12 +272,13 @@ These are development tools, separate from the compiler:
   it on its own (output on the virtual COM port). `--uart` starts the program
   without announcing semihosting, reads its output from the virtual COM port
   (`--vcom` to choose the device) and its exit status from r0/r1, i.e. runs
-  it as it runs without a debugger; the runner's standard input is sent to
-  the UART once the program has printed something, followed by Ctrl-D.
+  it as it runs without a debugger; what the program writes to stderr
+  (marked on the UART, see above) goes to the runner's stderr. The
+  runner's standard input is sent to the UART once the program has printed
+  something, a byte a millisecond, followed by Ctrl-D.
   With semihosting the program's console input is OpenOCD's standard input.
   `tests/run_tests.py --arm=board-uart`
-  runs the tests that way (the ones that write to stderr then differ, as the
-  UART carries both streams, and those that need semihosting skip that
+  runs the tests that way (those that need semihosting skip that
   configuration with `// SKIP: uart`).
 * OpenOCD runs in a new temporary directory (or `--dir`): a program's
   semihosting file calls (the File module) work there.
@@ -850,8 +906,9 @@ on_event :: (e: Event) -> s32 #c_call #program_export "app_on_event" { ... }  //
     fa0-fa7, and structs of one float, two floats, or a float and an
     integer (nested structs and arrays flattened) in FP and integer
     registers while enough are free, as the psABI's hardware floating-point
-    convention says. ojay's RISC-V runtime library is built for ilp32 (the
-    ESP32-C6), so such programs need a runtime built for their ABI.
+    convention says. Such programs link with the generic RISC-V runtimes
+    `libojayrt_riscv32_ilp32f.a` / `libojayrt_riscv32_ilp32d.a` (see
+    *Linking*); the ESP32-C6's runtime is ilp32.
   * AArch64 Linux (`--target aarch64-unknown-linux-gnu` with any ojay
     compiler; AAPCS64): homogeneous aggregates of 1-4 floats or doubles in
     v0-v7, other structs of up to 16 bytes in one or two x registers (as
@@ -864,7 +921,11 @@ on_event :: (e: Event) -> s32 #c_call #program_export "app_on_event" { ... }  //
   prototype is exactly the Jai signature.
 * The classification is in `src/abi.cpp`. `tools/check_c_abi.py` compiles
   the same prototypes with clang and with each ojay compiler and compares
-  the signatures (about 100 per target). `tests/run/c_abi.jai` with
+  the signatures (about 100 per target). It also compiles the runtime with
+  clang for each runtime library (the CMake flags, ilp32f / ilp32d
+  included) and checks that every `__ojay_*` entry point a program
+  compiled with the matching ojay compiler and ABI declares has the
+  runtime's signature. `tests/run/c_abi.jai` with
   `c_abi.c` runs both directions against GCC-compiled C.
 * On other targets (a `--target` triple not listed above) only scalars may
   cross the C boundary.
@@ -999,9 +1060,29 @@ reset_temporary_storage();
   asks for both (`a` with a null proc: `context.allocator`). The default
   heap answers `CAPS` (`"default heap"`: `MULTIPLE_THREADS` (the Thread
   module's threads; not interrupt handlers on bare metal), `FREE`,
-  `ACTUALLY_RESIZE`, `HINT_I_AM_A_GENERAL_HEAP_ALLOCATOR`); the temporary
-  allocator answers `CAPS` (`"temporary storage"`) and `IS_THIS_YOURS`
-  (whether the pointer is in one of its pages). Neither creates heaps.
+  `ACTUALLY_RESIZE`, `CREATE_HEAP`, `HINT_I_AM_A_GENERAL_HEAP_ALLOCATOR`;
+  a separate heap answers `"separate heap"` and also `IS_THIS_YOURS`); the
+  temporary allocator answers `CAPS` (`"temporary storage"`) and
+  `IS_THIS_YOURS` (whether the pointer is in one of its pages).
+* Separate heaps: `default_allocator_proc(.CREATE_HEAP, size, 0, region,
+  null)` returns the allocator data of a new heap, used as
+  `Allocator.{default_allocator_proc, heap}` (with `alloc`, `New`,
+  `push_allocator`, a dynamic array's allocator, ...), and
+  `default_allocator_proc(.DESTROY_HEAP, 0, 0, null, heap)` frees all of it
+  at once (its blocks need not be freed one by one). Without a region the
+  heap takes a first chunk of `size` bytes (0: 4 KB on bare metal, 64 KB on
+  Linux) from the default heap (on hosted Linux from `malloc`) and grows by
+  further chunks from there, each at least as big as the heap so far. With
+  `region` (a pointer to `size` bytes, e.g. a global array) the heap
+  lives in that memory only, its bookkeeping included (about 200 bytes on
+  32-bit targets, 600 on x86-64), and does not grow; a region too small for
+  that gives null. Each heap is an instance of the runtime's own allocator
+  (see *Bare-metal runtime behaviour*): `free` / `realloc` of a block that
+  is not this heap's stops the program, as does running out of memory (the
+  message gives the heap's state), and `IS_THIS_YOURS` tells whether a
+  pointer is an allocated block of the heap. A separate heap may be shared
+  by threads (on Linux it takes a lock). In `#run` code a separate heap is
+  a set of blocks of the compile-time heap (a given region is not used).
   Nothing in the compiler or runtime sends `STARTUP` .. `THREAD_STOP`: a
   program sends them to the allocators that need them. The flag values
   and the order of the modes after `FREE` are ojay's, as Jai does not
@@ -1081,9 +1162,16 @@ for e.names  print("% = %\n", it, e.values[it_index]);
   (`Type_Info_Struct.Textual_Flags`: `.UNION`, `.ALIGNED` when a member has
   `#align`), `initializer` (a procedure that sets a value to the struct's
   defaults, null when those are all zeros), `notes`, and for an instance of
-  a polymorphic struct `polymorph_source_struct` (a `Type_Info_Struct` with
-  the polymorphic struct's name and no members, the same for all its
-  instances), `specified_parameters` (members: each parameter's name, type,
+  a polymorphic struct `polymorph_source_struct` (a `Type_Info_Struct` for
+  the polymorphic struct itself, the same for all its instances: its name,
+  notes and members; a member type that uses the parameters is described as
+  `type_of` describes a polymorphic procedure, so `next: *T` is `*$T` with
+  `T` a `Type_Info_Polymorphic_Variable`, `[4] T`, `[] T` and `(T, int) -> *T`
+  are built around it, and other patterns (`[N] T` with a value parameter
+  `N`, `Box(T)`) are one variable named as written; members without a
+  written type (`x := N;`), and those that do not use the parameters, have
+  the instance's types; offsets are -1, as they depend on the parameters,
+  and constants are not listed), `specified_parameters` (members: each parameter's name, type,
   `Type` for a type parameter, and its value's offset in
   `constant_storage`) and `constant_storage` (the values), for structs and
   unions; notes are written `x: int @Min1 @Max10;` (members) and `S ::
@@ -1094,7 +1182,10 @@ for e.names  print("% = %\n", it, e.values[it_index]);
   listed), and members that overlap (`#place`) have the same offsets; `name`,
   `internal_type`, `enum_type_flags` (`Type_Info_Enum.Enum_Type_Flags`:
   `.FLAGS`), `names`, `values` and `notes` (`E :: enum u8 @Palette { ... }`)
-  for enums; `argument_types`, `return_types` and `procedure_flags`
+  for enums, and `member_notes` (an ojay addition: each member's notes,
+  `RED @Primary;` or `GREEN :: 5 @Primary;`, as a `[] string` per member
+  parallel to `names`; an empty array when no member has notes);
+  `argument_types`, `return_types` and `procedure_flags`
   (`Type_Info_Procedure.Flags`: `IS_C_CALL`, `HAS_VARARGS`) for procedure
   types; `name` and `variant_of` (the base type's Type_Info) and
   `variant_flags` (`Type_Info_Variant.Flags`: `.ISA` for `#type,isa`)
@@ -1117,7 +1208,9 @@ for e.names  print("% = %\n", it, e.values[it_index]);
 * `print` reads the same tables, so they are one copy per type in
   read-only data.
 * Under `#run` the same structs are laid out in compile-time memory when
-  first accessed, for the target's pointer size. Reading past the end of
+  first accessed, for the target's pointer size. A `#run` result that
+  points to a Type_Info (`info :: #run type_info(T);`) becomes a pointer to
+  the compiled program's Type_Info of that type. Reading past the end of
   the actual `Type_Info_*` struct (a `Type_Info` cast to the wrong kind) is
   an error.
 * Differences from Jai: a distinct type is a
@@ -1160,7 +1253,10 @@ add :: (a: $T, b: T) -> T #modify { if T == s16  T = s64; return true; } { retur
   declarations are known) and in struct bodies (members, also in polymorphic
   structs). Strings are parsed as source text; errors in them point into a
   file named `<inserted at file.jai:LINE>`, followed by the `#insert` site.
-  `#insert -> string { body }` is short for `#insert #run () -> string {
+  `#insert (remove = ..., break = ..., continue = ...) body;` (in a
+  `for_expansion`) gives the code that `remove it`, `break` and `continue`
+  of the loop in the inserted body run instead (see `for_expansion`
+  below). `#insert -> string { body }` is short for `#insert #run () -> string {
   body }();` (also `-> Code`); in a polymorphic procedure or struct the
   body sees the compile-time parameters (`for 1..N ...`).
 * `name :: (params) -> T #expand { ... }` is a macro: every call inlines a
@@ -1247,7 +1343,15 @@ add :: (a: $T, b: T) -> T #modify { if T == s16  T = s64; return true; } { retur
   macro's loop around the `#insert body;` of loop `x` (running the defers on
   the way). `remove it` in the body runs
   the `remove` code of the `#insert (remove = { ... }) body;` that inserted
-  it, in the macro's scope; without one it is an error.
+  it, in the macro's scope; without one it is an error. In the same way
+  `#insert (break = ..., continue = ...) body;` replaces a `break` or
+  `continue` of the loop in the body (not inside a loop of the body's own;
+  `break x` / `continue x` naming the loop's iterator too) with the given
+  code, checked and run in the macro's scope: `break = { found = i; break; }`,
+  `continue = skipped += 1` (the body goes on after it), `break = break
+  outer` (a loop of the macro). Each option's value is a block or one
+  statement without its `;`, the options are separated by commas and each
+  may be given once; any other name is an error.
 * `remove it` (or `remove x` for a named iterator) in a `for` over a dynamic
   array or view (a variable) removes the current element by moving the last
   one into its place, as in Jai: the count shrinks, and going forward the

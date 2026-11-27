@@ -109,16 +109,26 @@ Context :: struct {
     // #add_context members follow.
 }
 
-// The runtime's heap (malloc on hosted Linux, the runtime's own allocator on bare metal).
+// The runtime's heap (malloc on hosted Linux, the runtime's own allocator on
+// bare metal), and the separate heaps it makes: CREATE_HEAP returns the data
+// of a new heap (size: its first chunk's bytes, taken from the default heap,
+// 0 for a default; or old_memory: a region of `size` bytes to use, which does
+// not grow), so Allocator.{default_allocator_proc, heap} allocates there, and
+// DESTROY_HEAP (with that data) frees the whole heap at once.
 default_allocator_proc :: (mode: Allocator_Mode, size: s64, old_size: s64, old_memory: *void, allocator_data: *void) -> *void {
+    if mode == .CAPS {
+        if old_memory { (cast(*string) old_memory).* = ifx allocator_data then "separate heap" else "default heap"; }
+        caps := Allocator_Caps.MULTIPLE_THREADS | .FREE | .ACTUALLY_RESIZE | .CREATE_HEAP | .HINT_I_AM_A_GENERAL_HEAP_ALLOCATOR;
+        if allocator_data  caps |= .IS_THIS_YOURS;
+        return cast(*void) cast(u64) caps;
+    }
+    if allocator_data || mode == .CREATE_HEAP
+        return __ojay_heap_call(cast(s64) mode, size, old_size, old_memory, allocator_data);
     if mode == {
         case .ALLOCATE; return __ojay_raw_alloc(size);
         case .ALLOCATE_ALIGNED; return __ojay_raw_alloc_aligned(size, old_size);
         case .RESIZE;   return __ojay_raw_realloc(old_memory, size, old_size);
         case .FREE;     __ojay_raw_free(old_memory);
-        case .CAPS;
-            if old_memory { (cast(*string) old_memory).* = "default heap"; }
-            return cast(*void) cast(u64) (Allocator_Caps.MULTIPLE_THREADS | .FREE | .ACTUALLY_RESIZE | .HINT_I_AM_A_GENERAL_HEAP_ALLOCATOR);
     }
     return null;
 }
@@ -258,7 +268,7 @@ __default_logger :: (message: string, data: *void, info: Log_Info) {
 __allocate :: (mode: Allocator_Mode, size: s64, old_size: s64, old_memory: *void, a: *Allocator) -> *void {
     allocator := a;
     if !allocator || !allocator.proc  allocator = *context.allocator;
-    if allocator.proc == default_allocator_proc  return default_allocator_proc(mode, size, old_size, old_memory, null);
+    if allocator.proc == default_allocator_proc  return default_allocator_proc(mode, size, old_size, old_memory, allocator.data);
     return allocator.proc(mode, size, old_size, old_memory, allocator.data);
 }
 
@@ -270,7 +280,7 @@ __allocate :: (mode: Allocator_Mode, size: s64, old_size: s64, old_memory: *void
 __allocate_aligned :: (size: s64, alignment: s64, a: *Allocator) -> *void {
     allocator := a;
     if !allocator || !allocator.proc  allocator = *context.allocator;
-    if allocator.proc == default_allocator_proc  return __ojay_raw_alloc_aligned(size, alignment);
+    if allocator.proc == default_allocator_proc && !allocator.data  return __ojay_raw_alloc_aligned(size, alignment);
     p := allocator.proc(.ALLOCATE_ALIGNED, size, alignment, null, allocator.data);
     if !p  p = allocator.proc(.ALLOCATE, size, 0, null, allocator.data);
     if (cast(u64) p) & cast(u64) (alignment - 1) {

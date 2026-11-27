@@ -1,0 +1,10 @@
+10 30 50 70 
+skipped 4, stopped at 8
+(10 0) (10 2) (20 0) (20 2) 
+stopped at 2
+10 20 40 
+skipped 1, stopped at 4
+after remove: [10, 20, 30, 50, 70, 80, 90, 100]
+1 4 7 
+skipped 1
+at compile time: 10

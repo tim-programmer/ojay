@@ -10,12 +10,20 @@
  *                         board's UART (see "Console" below)
  *   esp32-c6            - bare metal RISC-V: watchdogs off, trap handler,
  *                         console via semihosting or the USB Serial/JTAG port
+ *   riscv generic       - bare metal RISC-V with an FPU (ilp32f / ilp32d):
+ *                         FPU on, trap handler, console via semihosting or
+ *                         the program's __ojay_console_write
  *
  * This file must not include any libc headers; only compiler-provided
  * freestanding headers are used so it can be cross-compiled without a sysroot.
  */
 #include <stddef.h>
 #include <stdint.h>
+
+/* The RISC-V bare-metal platforms share most of their code. */
+#if defined(OJAY_PLATFORM_ESP32C6) || defined(OJAY_PLATFORM_RISCV_GENERIC)
+#define OJAY_RISCV_BAREMETAL 1
+#endif
 
 /* ------------------------------------------------------------------------ */
 /* Layouts shared with the compiler (src/codegen.cpp).                       */
@@ -165,6 +173,8 @@ typedef struct {
 /*   OJAY_PLATFORM_CORTEXM             bare metal: vector table, semihosting */
 /*   OJAY_PLATFORM_ESP32C6             bare metal RISC-V: semihosting or     */
 /*                                     USB Serial/JTAG console               */
+/*   OJAY_PLATFORM_RISCV_GENERIC       bare metal RISC-V (e.g. with an FPU): */
+/*                                     semihosting or the program's console  */
 
 #if defined(OJAY_PLATFORM_LINUX_FREESTANDING)
 
@@ -237,9 +247,19 @@ extern uint8_t __ojay_semihost_always __attribute__((weak));
  *
  * Output goes to semihosting when a debugger handles it, otherwise to the
  * board's console: a program-provided `__ojay_console_write` (for example a
- * Jai `#c_call #program_export "__ojay_console_write"` procedure), else the
- * built-in UART driver the board script selects (`__ojay_console_mcxn947`:
+ * Jai `#c_call #program_export "__ojay_console_write"` procedure; stderr goes
+ * to `__ojay_console_write_error` when the program defines that too), else
+ * the built-in UART driver the board script selects (`__ojay_console_mcxn947`:
  * LPUART4 on the FRDM-MCXN947, the MCU-Link's virtual COM port).
+ *
+ * The UART carries both streams: what goes to stderr is wrapped in the ANSI
+ * escapes ESC[31m ... ESC[39m (red, then the default color), so a terminal
+ * shows it in red and tools/run_mcxn947.py --uart splits the streams apart
+ * again. A board script that defines `__ojay_console_plain` turns the
+ * escapes off. Input is interrupt-driven: the UART's receive interrupt moves
+ * each byte into a ring buffer (MCX_RX_RING bytes) as it arrives, so input
+ * is kept while the program does something else, and reads take it from
+ * there.
  *
  * A semihosting call (bkpt 0xAB) halts the core whenever halting debug is
  * enabled (DHCSR.C_DEBUGEN), whether or not a debugger is still there to
@@ -251,7 +271,9 @@ extern uint8_t __ojay_semihost_always __attribute__((weak));
  * could show the output. */
 #define OJAY_DEBUGGER_MAGIC 0x5E41D0B6u
 extern uint8_t __ojay_console_mcxn947 __attribute__((weak));
+extern uint8_t __ojay_console_plain __attribute__((weak));
 extern void __ojay_console_write(const uint8_t *data, int64_t len) __attribute__((weak));
+extern void __ojay_console_write_error(const uint8_t *data, int64_t len) __attribute__((weak));
 
 static int debugger_announced; /* set by Reset_Handler */
 
@@ -285,6 +307,31 @@ static int semihost_available(void) {
 
 static int mcx_uart_ready;
 
+/* Received bytes, from the receive interrupt (head) to mcx_uart_read (tail).
+ * The indices only grow; a byte that finds the ring full is dropped. */
+#define MCX_RX_RING 512
+static volatile uint8_t mcx_rx_ring[MCX_RX_RING];
+static volatile uint32_t mcx_rx_head, mcx_rx_tail;
+#define LPUART_CTRL_RIE (1u << 21)
+#define MCX_LP_FLEXCOMM4_IRQ 39
+#define NVIC_ISER(n) MMIO(0xE000E100u + 4u * (n))
+
+/* LP_FLEXCOMM4's interrupt (vector 16 + MCX_LP_FLEXCOMM4_IRQ): moves what
+ * the receive FIFO holds into the ring and clears receive errors (overrun). */
+void __ojay_mcx_uart_irq(void) {
+  for (;;) {
+    uint32_t stat = MMIO(MCX_FC4 + LPUART_STAT);
+    if (stat & LPUART_STAT_ERRORS) MMIO(MCX_FC4 + LPUART_STAT) = stat & LPUART_STAT_ERRORS;
+    if (!(stat & LPUART_STAT_RDRF)) break;
+    uint8_t c = (uint8_t)MMIO(MCX_FC4 + LPUART_DATA);
+    uint32_t h = mcx_rx_head;
+    if (h - mcx_rx_tail < MCX_RX_RING) {
+      mcx_rx_ring[h % MCX_RX_RING] = c;
+      mcx_rx_head = h + 1;
+    }
+  }
+}
+
 static void mcx_uart_init(void) {
   MMIO(MCX_SCG0 + 0x200) |= 1u << 5;          /* SIRCCSR.SIRC_CLK_PERIPH_EN: FRO 12 MHz to peripherals */
   MMIO(MCX_SYSCON + 0x220) = 1u << 14;        /* AHBCLKCTRLSET0: PORT1 */
@@ -305,24 +352,40 @@ static void mcx_uart_init(void) {
    * low (which the receiver would take for a NUL byte or a break). */
   MMIO(MCX_PORT1 + 0x80 + 4 * 9) = (2u << 8) | 3u;          /* PCR9: TX, ALT2, pull-up */
   MMIO(MCX_PORT1 + 0x80 + 4 * 8) = (2u << 8) | (1u << 12) | 3u; /* PCR8: RX, ALT2, input buffer, pull-up */
+  /* Receive interrupt: when the FIFO holds more than WATER.RXWATER (0) bytes. */
+  MMIO(MCX_FC4 + LPUART_CTRL) |= LPUART_CTRL_RIE;
+  NVIC_ISER(MCX_LP_FLEXCOMM4_IRQ / 32) = 1u << (MCX_LP_FLEXCOMM4_IRQ % 32);
   mcx_uart_ready = 1;
 }
 
-static void mcx_uart_write(const uint8_t *p, int64_t n) {
+/* Which stream the UART is carrying (2: inside the stderr escapes). */
+static int mcx_uart_stream = 1;
+
+static void mcx_uart_put(uint8_t c) {
+  while (!(MMIO(MCX_FC4 + LPUART_STAT) & LPUART_STAT_TDRE)) {}
+  MMIO(MCX_FC4 + LPUART_DATA) = c;
+}
+
+static void mcx_uart_switch(int fd) {
+  int stream = fd == 2 ? 2 : 1;
+  if (stream == mcx_uart_stream || (uintptr_t)&__ojay_console_plain != 0) return;
+  const char *esc = stream == 2 ? "\033[31m" : "\033[39m";
+  while (*esc) mcx_uart_put((uint8_t)*esc++);
+  mcx_uart_stream = stream;
+}
+
+static void mcx_uart_write(int fd, const uint8_t *p, int64_t n) {
   if (!mcx_uart_ready) mcx_uart_init();
+  mcx_uart_switch(fd);
   for (int64_t i = 0; i < n; i++) {
-    if (p[i] == '\n') {
-      while (!(MMIO(MCX_FC4 + LPUART_STAT) & LPUART_STAT_TDRE)) {}
-      MMIO(MCX_FC4 + LPUART_DATA) = '\r';
-    }
-    while (!(MMIO(MCX_FC4 + LPUART_STAT) & LPUART_STAT_TDRE)) {}
-    MMIO(MCX_FC4 + LPUART_DATA) = p[i];
+    if (p[i] == '\n') mcx_uart_put('\r');
+    mcx_uart_put(p[i]);
   }
 }
 
-/* Waits for at least one byte, then takes what has arrived (up to n). A
- * terminal's Enter (CR, or CR LF) becomes "\n", and Ctrl-D ends the input
- * (reads then return 0). */
+/* Waits for at least one byte, then takes what has arrived (up to n) from
+ * the ring. A terminal's Enter (CR, or CR LF) becomes "\n", and Ctrl-D ends
+ * the input (reads then return 0). */
 static int64_t mcx_uart_read(uint8_t *p, int64_t n) {
   static int after_cr;
   static int ended;
@@ -330,13 +393,18 @@ static int64_t mcx_uart_read(uint8_t *p, int64_t n) {
   if (!mcx_uart_ready) mcx_uart_init();
   int64_t got = 0;
   while (got < n) {
-    uint32_t stat = MMIO(MCX_FC4 + LPUART_STAT);
-    if (stat & LPUART_STAT_ERRORS) MMIO(MCX_FC4 + LPUART_STAT) = stat & LPUART_STAT_ERRORS;
-    if (!(stat & LPUART_STAT_RDRF)) {
+    if (mcx_rx_tail == mcx_rx_head) {
       if (got > 0) break;
+      /* Sleep until the next interrupt; with interrupts masked between the
+       * check and the wfi, a byte arriving in between still wakes it. */
+      __asm__ volatile("cpsid i" ::: "memory");
+      if (mcx_rx_tail == mcx_rx_head) __asm__ volatile("wfi");
+      __asm__ volatile("cpsie i" ::: "memory");
       continue;
     }
-    uint8_t c = (uint8_t)MMIO(MCX_FC4 + LPUART_DATA);
+    uint32_t t = mcx_rx_tail;
+    uint8_t c = mcx_rx_ring[t % MCX_RX_RING];
+    mcx_rx_tail = t + 1;
     if (c == 4) {  /* Ctrl-D: the end of the input (this read's bytes come first) */
       ended = 1;
       break;
@@ -351,9 +419,10 @@ static int64_t mcx_uart_read(uint8_t *p, int64_t n) {
   return got;
 }
 
-static void console_write(const void *buf, int64_t n) {
-  if (__ojay_console_write) __ojay_console_write((const uint8_t *)buf, n);
-  else if ((uintptr_t)&__ojay_console_mcxn947 != 0) mcx_uart_write((const uint8_t *)buf, n);
+static void console_write(int fd, const void *buf, int64_t n) {
+  if (fd == 2 && __ojay_console_write_error) __ojay_console_write_error((const uint8_t *)buf, n);
+  else if (__ojay_console_write) __ojay_console_write((const uint8_t *)buf, n);
+  else if ((uintptr_t)&__ojay_console_mcxn947 != 0) mcx_uart_write(fd, (const uint8_t *)buf, n);
 }
 
 extern int64_t __ojay_console_read(uint8_t *data, int64_t len) __attribute__((weak));
@@ -365,8 +434,10 @@ static int64_t console_read(uint8_t *buf, int64_t n) {
 }
 
 static void console_drain(void) {
-  if (!__ojay_console_write && mcx_uart_ready)
+  if (!__ojay_console_write && mcx_uart_ready) {
+    mcx_uart_switch(1);  /* (the terminal's color back to the default) */
     while (!(MMIO(MCX_FC4 + LPUART_STAT) & LPUART_STAT_TC)) {}
+  }
 }
 
 static int semihost(int op, void *arg) {
@@ -395,7 +466,7 @@ static int sh_handle(int fd) {
 static void plat_write(int fd, const void *buf, int64_t n) {
   if (n <= 0) return;
   if (!semihost_available()) {
-    console_write(buf, n);
+    console_write(fd, buf, n);
     return;
   }
   uintptr_t args[3] = {(uintptr_t)sh_handle(fd), (uintptr_t)buf, (uintptr_t)n};
@@ -441,10 +512,12 @@ static int plat_more_heap(size_t min, uint8_t **start, uint8_t **end) {
   return 1;
 }
 
-#elif defined(OJAY_PLATFORM_ESP32C6)
+#elif defined(OJAY_RISCV_BAREMETAL)
 
-/* ESP32-C6 high-performance core (RV32IMAC). Register addresses and write
- * protection keys are from ESP-IDF's public headers (soc/esp32c6). */
+/* RISC-V bare metal: the ESP32-C6 high-performance core (RV32IMAC; register
+ * addresses and write protection keys are from ESP-IDF's public headers,
+ * soc/esp32c6), or a generic RV32 core (OJAY_PLATFORM_RISCV_GENERIC, such as
+ * QEMU's `virt` board, typically with an FPU for ilp32f / ilp32d). */
 
 /* Symbols provided by the board linker script. */
 extern uint8_t __heap_start[], __heap_end[];
@@ -471,13 +544,34 @@ static int semihost(int op, void *arg) {
   return a0;
 }
 
-enum { SH_WRITE = 0x05, SH_READ = 0x06, SH_GET_CMDLINE = 0x15, SH_EXIT = 0x18, SH_EXIT_EXTENDED = 0x20 };
+enum { SH_OPEN = 0x01, SH_WRITE = 0x05, SH_READ = 0x06, SH_GET_CMDLINE = 0x15, SH_EXIT = 0x18,
+       SH_EXIT_EXTENDED = 0x20 };
 
+#if defined(OJAY_PLATFORM_ESP32C6)
 /* Espressif's OpenOCD does not map the ":tt" console name (it would create a
  * file of that name), but passes write handles through as host descriptors:
  * handle 1 is the debugger's stdout and 2 its stderr. */
 static int sh_handle(int fd) { return fd == 0 || fd == 2 ? fd : 1; }
+#else
+/* The console as the semihosting spec names it (QEMU, OpenOCD): ":tt" opened
+ * for reading (stdin), writing (stdout) or appending (stderr). */
+static int sh_handles[3] = {-1, -1, -1};
+static int sh_handle(int fd) {
+  if (fd < 0 || fd > 2) fd = 1;
+  if (sh_handles[fd] < 0) {
+    static const char tt[] = ":tt";
+    uintptr_t args[3] = {(uintptr_t)tt, fd == 0 ? 0u : fd == 1 ? 4u : 8u, 3};
+    sh_handles[fd] = semihost(SH_OPEN, args);
+  }
+  return sh_handles[fd];
+}
 
+/* Without semihosting: the program's own console, if it has one. */
+extern void __ojay_console_write(const uint8_t *data, int64_t len) __attribute__((weak));
+extern int64_t __ojay_console_read(uint8_t *data, int64_t len) __attribute__((weak));
+#endif
+
+#if defined(OJAY_PLATFORM_ESP32C6)
 /* USB Serial/JTAG controller: CDC-ACM console (e.g. /dev/ttyACM0). */
 #define USJ_EP1 (*(volatile uint32_t *)0x6000F000u)
 #define USJ_EP1_CONF (*(volatile uint32_t *)0x6000F004u)
@@ -501,6 +595,8 @@ static void usj_write(const uint8_t *p, int64_t n) {
   USJ_EP1_CONF = USJ_WR_DONE;
 }
 
+#endif
+
 static void plat_write(int fd, const void *buf, int64_t n) {
   if (n <= 0) return;
   if (!__ojay_semihost_dead) {
@@ -508,9 +604,14 @@ static void plat_write(int fd, const void *buf, int64_t n) {
     semihost(SH_WRITE, args);
     if (!__ojay_semihost_dead) return;
   }
+#if defined(OJAY_PLATFORM_ESP32C6)
   usj_write((const uint8_t *)buf, n);
+#else
+  if (__ojay_console_write) __ojay_console_write((const uint8_t *)buf, n);
+#endif
 }
 
+#if defined(OJAY_PLATFORM_ESP32C6)
 /* Waits for at least one byte from the host, then takes what has arrived (up
  * to n). The host's USB stack holds back what does not fit, so nothing is
  * lost. A terminal's Enter (CR, or CR LF) becomes "\n", and Ctrl-D ends the
@@ -539,6 +640,7 @@ static int64_t usj_read(uint8_t *p, int64_t n) {
   }
   return got;
 }
+#endif
 
 static int64_t plat_read(uint8_t *buf, int64_t n) {
   if (!__ojay_semihost_dead) {
@@ -546,7 +648,11 @@ static int64_t plat_read(uint8_t *buf, int64_t n) {
     int r = semihost(SH_READ, args);  /* the bytes not read */
     if (!__ojay_semihost_dead) return r < 0 || r > n ? -1 : n - r;
   }
+#if defined(OJAY_PLATFORM_ESP32C6)
   return usj_read(buf, n);
+#else
+  return __ojay_console_read ? __ojay_console_read(buf, n) : -1;
+#endif
 }
 
 __attribute__((noreturn)) static void plat_exit(int code) {
@@ -592,10 +698,11 @@ static int64_t plat_read(uint8_t *buf, int64_t n) {
   long r = read(0, buf, (size_t)n);
   return r < 0 ? -1 : r;
 }
-__attribute__((noreturn)) static void heap_out_of_memory(int64_t n);
+struct Heap;
+__attribute__((noreturn)) static void heap_out_of_memory(struct Heap *h, int64_t n);
 static void *plat_alloc(int64_t size) {
   void *p = size < 0 ? 0 : malloc(size > 0 ? (size_t)size : 1);
-  if (!p) heap_out_of_memory(size);
+  if (!p) heap_out_of_memory(0, size);
   return p;
 }
 static void plat_free(void *p) { free(p); }
@@ -603,12 +710,12 @@ int posix_memalign(void **p, size_t align, size_t n);
 static void *plat_alloc_aligned(int64_t size, int64_t align) {
   if (align <= 16) return plat_alloc(size);
   void *p = 0;
-  if (size < 0 || posix_memalign(&p, (size_t)align, size > 0 ? (size_t)size : 1) != 0) heap_out_of_memory(size);
+  if (size < 0 || posix_memalign(&p, (size_t)align, size > 0 ? (size_t)size : 1) != 0) heap_out_of_memory(0, size);
   return p;
 }
 static void *plat_realloc(void *p, int64_t size) {
   void *q = size < 0 ? 0 : realloc(p, size > 0 ? (size_t)size : 1);
-  if (!q) heap_out_of_memory(size);
+  if (!q) heap_out_of_memory(0, size);
   return q;
 }
 
@@ -617,259 +724,11 @@ static void *plat_realloc(void *p, int64_t size) {
 #endif
 
 #if !defined(OJAY_PLATFORM_LINUX_HOSTED)
-/* ------------------------------------------------------------------------ */
-/* Heap (platforms without libc)                                             */
-/*                                                                           */
-/* A first-fit allocator with boundary tags over the memory that             */
-/* plat_more_heap() gives (bare metal: all RAM between .bss and the stack;   */
-/* freestanding Linux: mmap'ed chunks, each an arena of its own).            */
-/*                                                                           */
-/* Every block starts with a two-word header: the size of the previous block */
-/* (valid only while that one is free) and this block's size with two flag   */
-/* bits, INUSE and PREV_INUSE. Sizes include the header and are multiples of */
-/* HEAP_ALIGN (8 bytes on 32-bit targets, 16 on 64-bit), so payloads are     */
-/* HEAP_ALIGN-aligned. Free blocks are on doubly linked lists (links in the  */
-/* payload), one per size class (bin k: sizes 2^k to 2^(k+1)-1), and are     */
-/* merged with free neighbours as soon as they are freed, so no two free     */
-/* blocks are ever adjacent. Each arena ends with a zero-size INUSE fence    */
-/* header, so merging never runs off its end. Allocation searches the bin   */
-/* of the request's size first fit, then takes the first block of the next  */
-/* non-empty bin (all of which fit), so it does not walk past many small     */
-/* free blocks; it splits off the rest when that is big enough to be a      */
-/* block. realloc grows in place into a free successor when it can, and     */
-/* shrinks in place.                                                         */
-/*                                                                           */
-/* free() and realloc() check the block they are given (in a heap arena,     */
-/* aligned, in use, consistent with its neighbour) and stop the program on a */
-/* bad or double free. Running out of memory stops the program too, with a  */
-/* message giving the request and the heap's state.                          */
-
-typedef struct HeapBlock {
-  size_t prev_size;
-  size_t head; /* size | HEAP_INUSE | HEAP_PREV_INUSE */
-  struct HeapBlock *next, *prev; /* free blocks only */
-} HeapBlock;
-
-#define HEAP_ALIGN (2 * sizeof(size_t))
-#define HEAP_HDR (2 * sizeof(size_t))
-#define HEAP_MIN_BLOCK ((sizeof(HeapBlock) + HEAP_ALIGN - 1) & ~(HEAP_ALIGN - 1))
-#define HEAP_INUSE ((size_t)1)
-#define HEAP_PREV_INUSE ((size_t)2)
-#define HEAP_FLAGS (HEAP_INUSE | HEAP_PREV_INUSE)
-#define HEAP_MAX_ARENAS 64
-
-#define HEAP_BINS (8 * sizeof(size_t))
-static HeapBlock *heap_bins[HEAP_BINS];
-static size_t heap_bin_mask; /* bit k set: heap_bins[k] is not empty */
-static struct {
-  uint8_t *start, *end; /* end: the fence header */
-} heap_arenas[HEAP_MAX_ARENAS];
-static int heap_narenas;
-static size_t heap_total, heap_free_bytes;
-
-static size_t blk_size(const HeapBlock *b) { return b->head & ~HEAP_FLAGS; }
-static HeapBlock *blk_next(HeapBlock *b) { return (HeapBlock *)((uint8_t *)b + blk_size(b)); }
-static void *blk_payload(HeapBlock *b) { return (uint8_t *)b + HEAP_HDR; }
-
-/* The size class of a block of `size` bytes: floor(log2(size)). */
-static unsigned heap_bin(size_t size) {
-  return (unsigned)(8 * sizeof(size_t) - 1) - (unsigned)(sizeof(size_t) == 8 ? __builtin_clzll((unsigned long long)size)
-                                                                             : __builtin_clz((unsigned)size));
-}
-
-static void heap_link(HeapBlock *b) {
-  unsigned k = heap_bin(blk_size(b));
-  b->prev = 0;
-  b->next = heap_bins[k];
-  if (b->next) b->next->prev = b;
-  heap_bins[k] = b;
-  heap_bin_mask |= (size_t)1 << k;
-  heap_free_bytes += blk_size(b);
-}
-
-static void heap_unlink(HeapBlock *b) {
-  unsigned k = heap_bin(blk_size(b));
-  if (b->prev) b->prev->next = b->next;
-  else heap_bins[k] = b->next;
-  if (b->next) b->next->prev = b->prev;
-  if (!heap_bins[k]) heap_bin_mask &= ~((size_t)1 << k);
-  heap_free_bytes -= blk_size(b);
-}
-
-/* A free block of at least `need` bytes, or null. */
-static HeapBlock *heap_find(size_t need) {
-  unsigned k = heap_bin(need);
-  for (HeapBlock *b = heap_bins[k]; b; b = b->next)
-    if (blk_size(b) >= need) return b;
-  size_t higher = k + 1 < HEAP_BINS ? heap_bin_mask & ~(((size_t)2 << k) - 1) : 0;
-  if (!higher) return 0;
-  unsigned j = (unsigned)(sizeof(size_t) == 8 ? __builtin_ctzll((unsigned long long)higher)
-                                              : __builtin_ctz((unsigned)higher));
-  return heap_bins[j];
-}
-
-/* Makes `b` (not on the free list, flags of its own as given) free and puts
- * it on the list; its neighbours must not be free. */
-static void heap_make_free(HeapBlock *b, size_t size) {
-  b->head = size | HEAP_PREV_INUSE;
-  HeapBlock *n = blk_next(b);
-  n->prev_size = size;
-  n->head &= ~HEAP_PREV_INUSE;
-  heap_link(b);
-}
-
-/* Frees the block at `b` of `size` bytes (its own flags are ignored; its
- * predecessor is in use), merging it with a free successor. */
-static void heap_release_tail(HeapBlock *b, size_t size) {
-  HeapBlock *n = (HeapBlock *)((uint8_t *)b + size);
-  if (!(n->head & HEAP_INUSE)) {
-    heap_unlink(n);
-    size += blk_size(n);
-  }
-  heap_make_free(b, size);
-}
-
-/* Shrinks in-use block `b` to `need` bytes if the rest can be a block. */
-static void heap_trim(HeapBlock *b, size_t need) {
-  size_t size = blk_size(b);
-  if (size - need < HEAP_MIN_BLOCK) return;
-  b->head = need | (b->head & HEAP_FLAGS);
-  heap_release_tail((HeapBlock *)((uint8_t *)b + need), size - need);
-}
-
-static int heap_add_arena(size_t min) {
-  uint8_t *start, *end;
-  if (heap_narenas == HEAP_MAX_ARENAS || !plat_more_heap(min + 2 * HEAP_HDR + HEAP_ALIGN, &start, &end)) return 0;
-  start = (uint8_t *)(((uintptr_t)start + HEAP_ALIGN - 1) & ~(uintptr_t)(HEAP_ALIGN - 1));
-  end = (uint8_t *)((uintptr_t)end & ~(uintptr_t)(HEAP_ALIGN - 1)) - HEAP_HDR;
-  if (end <= start || (size_t)(end - start) < HEAP_MIN_BLOCK) return 0;
-  HeapBlock *fence = (HeapBlock *)end;
-  fence->head = HEAP_INUSE;
-  heap_arenas[heap_narenas].start = start;
-  heap_arenas[heap_narenas].end = end;
-  ++heap_narenas;
-  HeapBlock *b = (HeapBlock *)start;
-  heap_total += (size_t)(end - start);
-  heap_make_free(b, (size_t)(end - start));
-  return 1;
-}
-
-static size_t heap_largest_free(void) {
-  size_t m = 0;
-  for (unsigned k = 0; k < HEAP_BINS; ++k)
-    for (HeapBlock *b = heap_bins[k]; b; b = b->next)
-      if (blk_size(b) > m) m = blk_size(b);
-  return m > HEAP_HDR ? m - HEAP_HDR : 0;
-}
-
-/* The block size for a request of `n` bytes, or 0 if it is too big. */
-static size_t heap_need(int64_t n) {
-  if (n < 0 || (uint64_t)n > (uint64_t)(SIZE_MAX / 2)) return 0;
-  size_t need = ((size_t)n + HEAP_HDR + HEAP_ALIGN - 1) & ~(HEAP_ALIGN - 1);
-  return need < HEAP_MIN_BLOCK ? HEAP_MIN_BLOCK : need;
-}
-
-__attribute__((noreturn)) static void heap_out_of_memory(int64_t n);
-__attribute__((noreturn)) static void heap_bad_pointer(const char *what, void *p);
-
-static void *plat_alloc(int64_t n) {
-  size_t need = heap_need(n);
-  if (!need) heap_out_of_memory(n);
-  for (;;) {
-    HeapBlock *b = heap_find(need);
-    if (b) {
-      heap_unlink(b);
-      b->head |= HEAP_INUSE;
-      blk_next(b)->head |= HEAP_PREV_INUSE;
-      heap_trim(b, need);
-      return blk_payload(b);
-    }
-    if (!heap_add_arena(need)) heap_out_of_memory(n);
-  }
-}
-
-/* A block whose payload is `align`-aligned (a power of two above HEAP_ALIGN):
- * the first free block with room for it after a gap that is big enough to be
- * a free block of its own (or no gap at all). free() takes it as usual. */
-static void *plat_alloc_aligned(int64_t n, int64_t align) {
-  if (align <= (int64_t)HEAP_ALIGN) return plat_alloc(n);
-  size_t need = heap_need(n);
-  if (!need || (uint64_t)align > (uint64_t)(SIZE_MAX / 4)) heap_out_of_memory(n);
-  uintptr_t a = (uintptr_t)align;
-  for (;;) {
-    for (unsigned k = heap_bin(need); k < HEAP_BINS; ++k)
-    for (HeapBlock *b = heap_bins[k]; b; b = b->next) {
-      uintptr_t start = (uintptr_t)b, end = start + blk_size(b);
-      uintptr_t p = (start + HEAP_HDR + a - 1) & ~(a - 1);
-      while (p - HEAP_HDR != start && p - HEAP_HDR - start < HEAP_MIN_BLOCK) p += a;
-      if (p - HEAP_HDR + need > end) continue;
-      heap_unlink(b);
-      HeapBlock *nb = (HeapBlock *)(p - HEAP_HDR);
-      size_t gap = (size_t)((uintptr_t)nb - start);
-      nb->head = (blk_size(b) - gap) | HEAP_INUSE | HEAP_PREV_INUSE;
-      if (gap) heap_make_free(b, gap); /* the gap stays free; nb's PREV_INUSE is cleared */
-      blk_next(nb)->head |= HEAP_PREV_INUSE;
-      heap_trim(nb, need);
-      return blk_payload(nb);
-    }
-    if (!heap_add_arena(need + (size_t)align + HEAP_MIN_BLOCK)) heap_out_of_memory(n);
-  }
-}
-
-/* The block of payload `p`, checked to be an in-use heap block. */
-static HeapBlock *heap_block_of(void *p, const char *what) {
-  uint8_t *q = (uint8_t *)p;
-  int i = 0;
-  while (i < heap_narenas && !(q >= heap_arenas[i].start + HEAP_HDR && q < heap_arenas[i].end)) ++i;
-  if (i == heap_narenas || ((uintptr_t)q & (HEAP_ALIGN - 1))) heap_bad_pointer(what, p);
-  HeapBlock *b = (HeapBlock *)(q - HEAP_HDR);
-  size_t size = blk_size(b);
-  if (!(b->head & HEAP_INUSE)) heap_bad_pointer(what, p);
-  if (size < HEAP_MIN_BLOCK || size > (size_t)(heap_arenas[i].end - (uint8_t *)b) ||
-      !(blk_next(b)->head & HEAP_PREV_INUSE))
-    heap_bad_pointer(what, p);
-  return b;
-}
-
-static void plat_free(void *p) {
-  if (!p) return;
-  HeapBlock *b = heap_block_of(p, "free");
-  size_t size = blk_size(b);
-  if (!(b->head & HEAP_PREV_INUSE)) { /* merge with the free predecessor */
-    HeapBlock *prev = (HeapBlock *)((uint8_t *)b - b->prev_size);
-    heap_unlink(prev);
-    size += blk_size(prev);
-    b = prev;
-  }
-  heap_release_tail(b, size);
-}
-
-void *memcpy(void *dst, const void *src, size_t n);
-
-static void *plat_realloc(void *p, int64_t n) {
-  if (!p) return plat_alloc(n);
-  HeapBlock *b = heap_block_of(p, "realloc");
-  size_t need = heap_need(n);
-  if (!need) heap_out_of_memory(n);
-  size_t size = blk_size(b);
-  if (need > size) { /* grow into a free successor */
-    HeapBlock *next = blk_next(b);
-    if (!(next->head & HEAP_INUSE) && size + blk_size(next) >= need) {
-      heap_unlink(next);
-      size += blk_size(next);
-      b->head = size | (b->head & HEAP_FLAGS);
-      blk_next(b)->head |= HEAP_PREV_INUSE;
-    }
-  }
-  if (need <= size) {
-    heap_trim(b, need);
-    return p;
-  }
-  void *q = plat_alloc(n);
-  memcpy(q, p, size - HEAP_HDR);
-  plat_free(p);
-  return q;
-}
+/* The default heap (see "Heap" below). */
+static void *plat_alloc(int64_t n);
+static void *plat_alloc_aligned(int64_t n, int64_t align);
+static void plat_free(void *p);
+static void *plat_realloc(void *p, int64_t n);
 #endif
 
 /* ------------------------------------------------------------------------ */
@@ -1283,27 +1142,474 @@ static void format(Out *o, const uint8_t *fmt, int64_t len, const OAny *args, in
 /* ------------------------------------------------------------------------ */
 /* Heap errors                                                               */
 
-__attribute__((noreturn)) static void heap_out_of_memory(int64_t n) {
+/* ------------------------------------------------------------------------ */
+/* Heap                                                                      */
+/*                                                                           */
+/* A first-fit allocator with boundary tags. It is the default heap on the   */
+/* platforms without libc, over the memory that plat_more_heap() gives (bare */
+/* metal: all RAM between .bss and the stack; freestanding Linux: mmap'ed    */
+/* chunks, each an arena of its own), and on every platform the separate     */
+/* heaps that CREATE_HEAP makes (see "Separate heaps" below).                */
+/*                                                                           */
+/* Every block starts with a two-word header: the size of the previous block */
+/* (valid only while that one is free) and this block's size with two flag   */
+/* bits, INUSE and PREV_INUSE. Sizes include the header and are multiples of */
+/* HEAP_ALIGN (8 bytes on 32-bit targets, 16 on 64-bit), so payloads are     */
+/* HEAP_ALIGN-aligned. Free blocks are on doubly linked lists (links in the  */
+/* payload), one per size class (bin k: sizes 2^k to 2^(k+1)-1), and are     */
+/* merged with free neighbours as soon as they are freed, so no two free     */
+/* blocks are ever adjacent. Each arena ends with a zero-size INUSE fence    */
+/* header, so merging never runs off its end. Allocation searches the bin   */
+/* of the request's size first fit, then takes the first block of the next  */
+/* non-empty bin (all of which fit), so it does not walk past many small     */
+/* free blocks; it splits off the rest when that is big enough to be a      */
+/* block. realloc grows in place into a free successor when it can, and     */
+/* shrinks in place.                                                         */
+/*                                                                           */
+/* free() and realloc() check the block they are given (in one of the heap's */
+/* arenas, aligned, in use, consistent with its neighbour) and stop the      */
+/* program on a bad or double free. Running out of memory stops the program  */
+/* too, with a message giving the request and the heap's state.              */
+
+typedef struct HeapBlock {
+  size_t prev_size;
+  size_t head; /* size | HEAP_INUSE | HEAP_PREV_INUSE */
+  struct HeapBlock *next, *prev; /* free blocks only */
+} HeapBlock;
+
+#define HEAP_ALIGN (2 * sizeof(size_t))
+#define HEAP_HDR (2 * sizeof(size_t))
+#define HEAP_MIN_BLOCK ((sizeof(HeapBlock) + HEAP_ALIGN - 1) & ~(HEAP_ALIGN - 1))
+#define HEAP_INUSE ((size_t)1)
+#define HEAP_PREV_INUSE ((size_t)2)
+#define HEAP_FLAGS (HEAP_INUSE | HEAP_PREV_INUSE)
+#if defined(OJAY_PLATFORM_CORTEXM) || defined(OJAY_RISCV_BAREMETAL)
+#define HEAP_MAX_ARENAS 16
+#else
+#define HEAP_MAX_ARENAS 64
+#endif
+#define HEAP_BINS (8 * sizeof(size_t))
+#define HEAP_MAGIC 0x48454150u /* "HEAP": a live separate heap */
+
+typedef struct HeapArena {
+  uint8_t *start, *end; /* end: the fence header */
+  void *chunk;          /* separate heaps: the default-heap block to give back (null: none) */
+} HeapArena;
+
+typedef struct Heap {
+  HeapBlock *bins[HEAP_BINS];
+  size_t bin_mask; /* bit k set: bins[k] is not empty */
+  size_t total, free_bytes;
+  int narenas, max_arenas;
+  /* Separate heaps only. */
+  uint32_t magic;
+  size_t grow;     /* the least size of further chunks (0: a given region, which does not grow) */
+  void *self;      /* the default-heap block holding this struct (null: in a given region) */
+#if defined(OJAY_PLATFORM_LINUX_HOSTED)
+  volatile int lock; /* POSIX threads may share a heap */
+#endif
+  HeapArena *arenas; /* max_arenas of them (for a separate heap, right after this struct) */
+} Heap;
+
+#if !defined(OJAY_PLATFORM_LINUX_HOSTED)
+static HeapArena default_heap_arenas[HEAP_MAX_ARENAS];
+static Heap default_heap = {.max_arenas = HEAP_MAX_ARENAS, .arenas = default_heap_arenas};
+#define HEAP_IS_DEFAULT(h) ((h) == &default_heap)
+#else
+#define HEAP_IS_DEFAULT(h) 0
+#endif
+
+static size_t blk_size(const HeapBlock *b) { return b->head & ~HEAP_FLAGS; }
+static HeapBlock *blk_next(HeapBlock *b) { return (HeapBlock *)((uint8_t *)b + blk_size(b)); }
+static void *blk_payload(HeapBlock *b) { return (uint8_t *)b + HEAP_HDR; }
+
+/* The size class of a block of `size` bytes: floor(log2(size)). */
+static unsigned heap_bin(size_t size) {
+  return (unsigned)(8 * sizeof(size_t) - 1) - (unsigned)(sizeof(size_t) == 8 ? __builtin_clzll((unsigned long long)size)
+                                                                             : __builtin_clz((unsigned)size));
+}
+
+static void heap_link(Heap *h, HeapBlock *b) {
+  unsigned k = heap_bin(blk_size(b));
+  b->prev = 0;
+  b->next = h->bins[k];
+  if (b->next) b->next->prev = b;
+  h->bins[k] = b;
+  h->bin_mask |= (size_t)1 << k;
+  h->free_bytes += blk_size(b);
+}
+
+static void heap_unlink(Heap *h, HeapBlock *b) {
+  unsigned k = heap_bin(blk_size(b));
+  if (b->prev) b->prev->next = b->next;
+  else h->bins[k] = b->next;
+  if (b->next) b->next->prev = b->prev;
+  if (!h->bins[k]) h->bin_mask &= ~((size_t)1 << k);
+  h->free_bytes -= blk_size(b);
+}
+
+/* A free block of at least `need` bytes, or null. */
+static HeapBlock *heap_find(Heap *h, size_t need) {
+  unsigned k = heap_bin(need);
+  for (HeapBlock *b = h->bins[k]; b; b = b->next)
+    if (blk_size(b) >= need) return b;
+  size_t higher = k + 1 < HEAP_BINS ? h->bin_mask & ~(((size_t)2 << k) - 1) : 0;
+  if (!higher) return 0;
+  unsigned j = (unsigned)(sizeof(size_t) == 8 ? __builtin_ctzll((unsigned long long)higher)
+                                              : __builtin_ctz((unsigned)higher));
+  return h->bins[j];
+}
+
+/* Makes `b` (not on the free list, flags of its own as given) free and puts
+ * it on the list; its neighbours must not be free. */
+static void heap_make_free(Heap *h, HeapBlock *b, size_t size) {
+  b->head = size | HEAP_PREV_INUSE;
+  HeapBlock *n = blk_next(b);
+  n->prev_size = size;
+  n->head &= ~HEAP_PREV_INUSE;
+  heap_link(h, b);
+}
+
+/* Frees the block at `b` of `size` bytes (its own flags are ignored; its
+ * predecessor is in use), merging it with a free successor. */
+static void heap_release_tail(Heap *h, HeapBlock *b, size_t size) {
+  HeapBlock *n = (HeapBlock *)((uint8_t *)b + size);
+  if (!(n->head & HEAP_INUSE)) {
+    heap_unlink(h, n);
+    size += blk_size(n);
+  }
+  heap_make_free(h, b, size);
+}
+
+/* Shrinks in-use block `b` to `need` bytes if the rest can be a block. */
+static void heap_trim(Heap *h, HeapBlock *b, size_t need) {
+  size_t size = blk_size(b);
+  if (size - need < HEAP_MIN_BLOCK) return;
+  b->head = need | (b->head & HEAP_FLAGS);
+  heap_release_tail(h, (HeapBlock *)((uint8_t *)b + need), size - need);
+}
+
+/* Makes [start, end) an arena of `h` (one free block and the fence). */
+static int heap_arena_init(Heap *h, uint8_t *start, uint8_t *end, void *chunk) {
+  start = (uint8_t *)(((uintptr_t)start + HEAP_ALIGN - 1) & ~(uintptr_t)(HEAP_ALIGN - 1));
+  end = (uint8_t *)((uintptr_t)end & ~(uintptr_t)(HEAP_ALIGN - 1)) - HEAP_HDR;
+  if (h->narenas == h->max_arenas || end <= start || (size_t)(end - start) < HEAP_MIN_BLOCK) return 0;
+  HeapBlock *fence = (HeapBlock *)end;
+  fence->head = HEAP_INUSE;
+  h->arenas[h->narenas].start = start;
+  h->arenas[h->narenas].end = end;
+  h->arenas[h->narenas].chunk = chunk;
+  ++h->narenas;
+  h->total += (size_t)(end - start);
+  heap_make_free(h, (HeapBlock *)start, (size_t)(end - start));
+  return 1;
+}
+
+static void *chunk_alloc(size_t n);
+static void chunk_free(void *p);
+
+/* More memory for `h`, room for a block of `min` bytes at least. */
+static int heap_add_arena(Heap *h, size_t min) {
+  size_t want = min + 2 * HEAP_HDR + HEAP_ALIGN;
+  if (h->narenas == h->max_arenas) return 0;
+#if !defined(OJAY_PLATFORM_LINUX_HOSTED)
+  if (HEAP_IS_DEFAULT(h)) {
+    uint8_t *start, *end;
+    return plat_more_heap(want, &start, &end) && heap_arena_init(h, start, end, 0);
+  }
+#endif
+  if (!h->grow) return 0;
+  if (want < h->grow) want = h->grow;
+  if (want < h->total && h->total <= SIZE_MAX / 4) want = h->total; /* chunks double the heap */
+  uint8_t *chunk = (uint8_t *)chunk_alloc(want);
+  if (!chunk) return 0;
+  if (heap_arena_init(h, chunk, chunk + want, chunk)) return 1;
+  chunk_free(chunk);
+  return 0;
+}
+
+static size_t heap_largest_free(Heap *h) {
+  size_t m = 0;
+  for (unsigned k = 0; k < HEAP_BINS; ++k)
+    for (HeapBlock *b = h->bins[k]; b; b = b->next)
+      if (blk_size(b) > m) m = blk_size(b);
+  return m > HEAP_HDR ? m - HEAP_HDR : 0;
+}
+
+/* The block size for a request of `n` bytes, or 0 if it is too big. */
+static size_t heap_need(int64_t n) {
+  if (n < 0 || (uint64_t)n > (uint64_t)(SIZE_MAX / 2)) return 0;
+  size_t need = ((size_t)n + HEAP_HDR + HEAP_ALIGN - 1) & ~(HEAP_ALIGN - 1);
+  return need < HEAP_MIN_BLOCK ? HEAP_MIN_BLOCK : need;
+}
+
+__attribute__((noreturn)) static void heap_out_of_memory(Heap *h, int64_t n);
+__attribute__((noreturn)) static void heap_bad_pointer(const char *what, void *p);
+
+/* A block of `n` bytes, or null (`n` too big, or no memory left). */
+static void *heap_try_alloc(Heap *h, int64_t n) {
+  size_t need = heap_need(n);
+  if (!need) return 0;
+  for (;;) {
+    HeapBlock *b = heap_find(h, need);
+    if (b) {
+      heap_unlink(h, b);
+      b->head |= HEAP_INUSE;
+      blk_next(b)->head |= HEAP_PREV_INUSE;
+      heap_trim(h, b, need);
+      return blk_payload(b);
+    }
+    if (!heap_add_arena(h, need)) return 0;
+  }
+}
+
+static void *heap_alloc(Heap *h, int64_t n) {
+  void *p = heap_try_alloc(h, n);
+  if (!p) heap_out_of_memory(h, n);
+  return p;
+}
+
+/* A block whose payload is `align`-aligned (a power of two above HEAP_ALIGN):
+ * the first free block with room for it after a gap that is big enough to be
+ * a free block of its own (or no gap at all). free() takes it as usual. */
+static void *heap_alloc_aligned(Heap *h, int64_t n, int64_t align) {
+  if (align <= (int64_t)HEAP_ALIGN) return heap_alloc(h, n);
+  size_t need = heap_need(n);
+  if (!need || (uint64_t)align > (uint64_t)(SIZE_MAX / 4)) heap_out_of_memory(h, n);
+  uintptr_t a = (uintptr_t)align;
+  for (;;) {
+    for (unsigned k = heap_bin(need); k < HEAP_BINS; ++k)
+    for (HeapBlock *b = h->bins[k]; b; b = b->next) {
+      uintptr_t start = (uintptr_t)b, end = start + blk_size(b);
+      uintptr_t p = (start + HEAP_HDR + a - 1) & ~(a - 1);
+      while (p - HEAP_HDR != start && p - HEAP_HDR - start < HEAP_MIN_BLOCK) p += a;
+      if (p - HEAP_HDR + need > end) continue;
+      heap_unlink(h, b);
+      HeapBlock *nb = (HeapBlock *)(p - HEAP_HDR);
+      size_t gap = (size_t)((uintptr_t)nb - start);
+      nb->head = (blk_size(b) - gap) | HEAP_INUSE | HEAP_PREV_INUSE;
+      if (gap) heap_make_free(h, b, gap); /* the gap stays free; nb's PREV_INUSE is cleared */
+      blk_next(nb)->head |= HEAP_PREV_INUSE;
+      heap_trim(h, nb, need);
+      return blk_payload(nb);
+    }
+    if (!heap_add_arena(h, need + (size_t)align + HEAP_MIN_BLOCK)) heap_out_of_memory(h, n);
+  }
+}
+
+/* The arena of `h` that payload `p` would be in, or -1. */
+static int heap_arena_of(Heap *h, const void *p) {
+  const uint8_t *q = (const uint8_t *)p;
+  for (int i = 0; i < h->narenas; ++i)
+    if (q >= h->arenas[i].start + HEAP_HDR && q < h->arenas[i].end) return i;
+  return -1;
+}
+
+/* Whether payload `p` is an in-use block of `h`. */
+static int heap_check_block(Heap *h, void *p, int i) {
+  if (i < 0 || ((uintptr_t)p & (HEAP_ALIGN - 1))) return 0;
+  HeapBlock *b = (HeapBlock *)((uint8_t *)p - HEAP_HDR);
+  size_t size = blk_size(b);
+  return (b->head & HEAP_INUSE) && size >= HEAP_MIN_BLOCK && size <= (size_t)(h->arenas[i].end - (uint8_t *)b) &&
+         (blk_next(b)->head & HEAP_PREV_INUSE);
+}
+
+/* The block of payload `p`, checked to be an in-use block of `h`. */
+static HeapBlock *heap_block_of(Heap *h, void *p, const char *what) {
+  if (!heap_check_block(h, p, heap_arena_of(h, p))) heap_bad_pointer(what, p);
+  return (HeapBlock *)((uint8_t *)p - HEAP_HDR);
+}
+
+static void heap_free(Heap *h, void *p) {
+  if (!p) return;
+  HeapBlock *b = heap_block_of(h, p, "free");
+  size_t size = blk_size(b);
+  if (!(b->head & HEAP_PREV_INUSE)) { /* merge with the free predecessor */
+    HeapBlock *prev = (HeapBlock *)((uint8_t *)b - b->prev_size);
+    heap_unlink(h, prev);
+    size += blk_size(prev);
+    b = prev;
+  }
+  heap_release_tail(h, b, size);
+}
+
+void *memcpy(void *dst, const void *src, size_t n);
+
+static void *heap_realloc(Heap *h, void *p, int64_t n) {
+  if (!p) return heap_alloc(h, n);
+  HeapBlock *b = heap_block_of(h, p, "realloc");
+  size_t need = heap_need(n);
+  if (!need) heap_out_of_memory(h, n);
+  size_t size = blk_size(b);
+  if (need > size) { /* grow into a free successor */
+    HeapBlock *next = blk_next(b);
+    if (!(next->head & HEAP_INUSE) && size + blk_size(next) >= need) {
+      heap_unlink(h, next);
+      size += blk_size(next);
+      b->head = size | (b->head & HEAP_FLAGS);
+      blk_next(b)->head |= HEAP_PREV_INUSE;
+    }
+  }
+  if (need <= size) {
+    heap_trim(h, b, need);
+    return p;
+  }
+  void *q = heap_alloc(h, n);
+  memcpy(q, p, size - HEAP_HDR);
+  heap_free(h, p);
+  return q;
+}
+
+#if !defined(OJAY_PLATFORM_LINUX_HOSTED)
+static void *plat_alloc(int64_t n) { return heap_alloc(&default_heap, n); }
+static void *plat_alloc_aligned(int64_t n, int64_t align) { return heap_alloc_aligned(&default_heap, n, align); }
+static void plat_free(void *p) { heap_free(&default_heap, p); }
+static void *plat_realloc(void *p, int64_t n) { return heap_realloc(&default_heap, p, n); }
+static void *chunk_alloc(size_t n) { return heap_try_alloc(&default_heap, (int64_t)n); }
+static void chunk_free(void *p) { heap_free(&default_heap, p); }
+#else
+static void *chunk_alloc(size_t n) { return malloc(n); }
+static void chunk_free(void *p) { free(p); }
+#endif
+
+/* ---- Separate heaps (Allocator_Mode.CREATE_HEAP / DESTROY_HEAP).
+ *
+ * A separate heap is an instance of the allocator above with its own free
+ * lists and arenas; its allocator data is its `Heap`. Made from a given
+ * region (CREATE_HEAP with old_memory = the region and size = its bytes),
+ * the Heap struct sits at the region's start, the rest is the one arena,
+ * and the heap does not grow. Otherwise CREATE_HEAP takes a chunk of `size`
+ * bytes (a default when 0) from the default heap (malloc on hosted Linux),
+ * holding the Heap struct and the first arena, and the heap grows by
+ * further chunks of that size from there. DESTROY_HEAP gives every chunk
+ * back at once, so the blocks need not be freed one by one. */
+
+static void heap_lock(Heap *h) {
+#if defined(OJAY_PLATFORM_LINUX_HOSTED)
+  while (__atomic_exchange_n(&h->lock, 1, __ATOMIC_ACQUIRE)) {}
+#else
+  (void)h; /* the bare-metal threads are cooperative */
+#endif
+}
+static void heap_unlock(Heap *h) {
+#if defined(OJAY_PLATFORM_LINUX_HOSTED)
+  __atomic_store_n(&h->lock, 0, __ATOMIC_RELEASE);
+#else
+  (void)h;
+#endif
+}
+
+void *memset(void *dst, int c, size_t n);
+
+#define HEAP_STRUCT_SIZE(n) ((sizeof(Heap) + (n) * sizeof(HeapArena) + HEAP_ALIGN - 1) & ~(HEAP_ALIGN - 1))
+#define HEAP_SEPARATE_ARENAS 24
+#if defined(OJAY_PLATFORM_CORTEXM) || defined(OJAY_RISCV_BAREMETAL)
+#define HEAP_DEFAULT_CHUNK 4096
+#else
+#define HEAP_DEFAULT_CHUNK 65536
+#endif
+
+static Heap *heap_create(void *region, int64_t size) {
+  if (size < 0) return 0;
+  Heap *h;
+  uint8_t *start, *end;
+  if (region) {
+    uint8_t *r = (uint8_t *)region;
+    uint8_t *base = (uint8_t *)(((uintptr_t)r + HEAP_ALIGN - 1) & ~(uintptr_t)(HEAP_ALIGN - 1));
+    if ((uint64_t)size < (uint64_t)(base - r) + HEAP_STRUCT_SIZE(1) + 2 * HEAP_HDR + HEAP_MIN_BLOCK) return 0;
+    h = (Heap *)base;
+    memset(h, 0, HEAP_STRUCT_SIZE(1));
+    h->max_arenas = 1;
+    h->arenas = (HeapArena *)(base + sizeof(Heap));
+    start = base + HEAP_STRUCT_SIZE(1);
+    end = r + size;
+  } else {
+    size_t grow = size > 0 ? (size_t)size : HEAP_DEFAULT_CHUNK;
+    if (grow > SIZE_MAX / 4) return 0;
+    if (grow < 4 * HEAP_MIN_BLOCK) grow = 4 * HEAP_MIN_BLOCK;
+    uint8_t *chunk = (uint8_t *)chunk_alloc(HEAP_STRUCT_SIZE(HEAP_SEPARATE_ARENAS) + grow);
+    if (!chunk) return 0;
+    h = (Heap *)chunk;
+    memset(h, 0, HEAP_STRUCT_SIZE(HEAP_SEPARATE_ARENAS));
+    h->max_arenas = HEAP_SEPARATE_ARENAS;
+    h->arenas = (HeapArena *)(chunk + sizeof(Heap));
+    h->grow = grow;
+    h->self = chunk;
+    start = chunk + HEAP_STRUCT_SIZE(HEAP_SEPARATE_ARENAS);
+    end = start + grow;
+  }
+  if (!heap_arena_init(h, start, end, 0)) {
+    if (h->self) chunk_free(h->self);
+    return 0;
+  }
+  h->magic = HEAP_MAGIC;
+  return h;
+}
+
+static void heap_destroy(Heap *h) {
+  h->magic = 0;
+  for (int i = 0; i < h->narenas; ++i)
+    if (h->arenas[i].chunk) chunk_free(h->arenas[i].chunk);
+  if (h->self) chunk_free(h->self);
+}
+
+enum { MODE_CREATE_HEAP = 7, MODE_DESTROY_HEAP = 8, MODE_IS_THIS_YOURS = 9, MODE_ALLOCATE_ALIGNED = 12 };
+
+/* default_allocator_proc (src/preload.jai) for a separate heap (`heap` not
+ * null), and for CREATE_HEAP / DESTROY_HEAP. */
+void *__ojay_heap_call(int64_t mode, int64_t size, int64_t old_size, void *old_memory, void *heap) {
+  if (mode == MODE_CREATE_HEAP) return heap_create(old_memory, size);
+  if (!heap) return 0;
+  Heap *h = (Heap *)heap;
+  if (h->magic != HEAP_MAGIC) {
+    Out o;
+    out_init_fd(&o, 2);
+    out_cstr(&o, "default_allocator_proc: ");
+    out_hex(&o, (uint64_t)(uintptr_t)heap);
+    out_cstr(&o, " is not a heap made with CREATE_HEAP (or it was destroyed).\n");
+    out_flush(&o);
+    plat_exit(1);
+  }
+  void *r = 0;
+  heap_lock(h);
+  switch (mode) {
+    case MODE_ALLOCATE: r = heap_alloc(h, size); break;
+    case MODE_ALLOCATE_ALIGNED: r = heap_alloc_aligned(h, size, old_size); break;
+    case MODE_RESIZE: r = heap_realloc(h, old_memory, size); break;
+    case MODE_FREE: heap_free(h, old_memory); break;
+    case MODE_IS_THIS_YOURS:
+      r = old_memory && heap_check_block(h, old_memory, heap_arena_of(h, old_memory)) ? (void *)1 : 0;
+      break;
+    case MODE_DESTROY_HEAP: heap_destroy(h); return 0;
+    default: break;
+  }
+  heap_unlock(h);
+  return r;
+}
+
+__attribute__((noreturn)) static void heap_out_of_memory(Heap *h, int64_t n) {
   Out o;
   out_init_fd(&o, 2);
   out_cstr(&o, "Out of memory: cannot allocate ");
   out_s64(&o, n);
   out_cstr(&o, " bytes");
 #if !defined(OJAY_PLATFORM_LINUX_HOSTED)
-  out_cstr(&o, " (heap: ");
-  out_u64(&o, heap_total);
-  out_cstr(&o, " bytes, ");
-  out_u64(&o, heap_free_bytes);
-  out_cstr(&o, " free, largest free block ");
-  out_u64(&o, heap_largest_free());
-  out_cstr(&o, ")");
+  if (!h) h = &default_heap;
 #endif
+  if (h) {
+    out_cstr(&o, HEAP_IS_DEFAULT(h) ? " (heap: " : h->grow ? " (separate heap: " : " (separate heap in a given region: ");
+    out_u64(&o, h->total);
+    out_cstr(&o, " bytes, ");
+    out_u64(&o, h->free_bytes);
+    out_cstr(&o, " free, largest free block ");
+    out_u64(&o, heap_largest_free(h));
+    out_cstr(&o, ")");
+  }
   out_cstr(&o, ".\n");
   out_flush(&o);
   plat_exit(1);
 }
 
-#if !defined(OJAY_PLATFORM_LINUX_HOSTED)
 __attribute__((noreturn)) static void heap_bad_pointer(const char *what, void *p) {
   Out o;
   out_init_fd(&o, 2);
@@ -1314,7 +1620,6 @@ __attribute__((noreturn)) static void heap_bad_pointer(const char *what, void *p
   out_flush(&o);
   plat_exit(1);
 }
-#endif
 
 /* Saved for get_command_line_arguments(). */
 int __ojay_argc;
@@ -1347,7 +1652,7 @@ const OString *__ojay_command_line_arguments(int64_t *count) {
 /* Bare metal: the program's arguments from a semihosting SYS_GET_CMDLINE
  * string (the program name first), split at spaces; "double quotes" group
  * words (and "" is an empty argument). The buffers are static. */
-#if defined(OJAY_PLATFORM_CORTEXM) || defined(OJAY_PLATFORM_ESP32C6)
+#if defined(OJAY_PLATFORM_CORTEXM) || defined(OJAY_RISCV_BAREMETAL)
 #define OJAY_CMDLINE_MAX 512
 #define OJAY_ARGS_MAX 32
 static char cmdline_buf[OJAY_CMDLINE_MAX];
@@ -1613,6 +1918,7 @@ extern uint8_t __bss_start[], __bss_end[];
 #define SCB_CFSR (*(volatile uint32_t *)0xE000ED28u)
 #define SCB_HFSR (*(volatile uint32_t *)0xE000ED2Cu)
 #define SCB_CCR (*(volatile uint32_t *)0xE000ED14u)
+#define SCB_VTOR (*(volatile uint32_t *)0xE000ED08u)
 #define CFSR_STKOF (1u << 20) /* UsageFault: stack limit (MSPLIM) violated */
 
 /* Defined by the MCX N947 board scripts. */
@@ -1642,6 +1948,10 @@ __asm__(
     ".ltorg\n");
 void Reset_Handler(void);
 
+typedef void (*Vector)(void);
+#define OJAY_VECTORS (16 + MCX_LP_FLEXCOMM4_IRQ + 1)
+extern const Vector __ojay_vectors[OJAY_VECTORS];
+
 /* r0 / r1 hold whatever the core had at reset, or the values a debugger set
  * to announce that it handles semihosting (see "Console"). */
 __attribute__((noreturn, used)) void __ojay_reset(uint32_t r0, uint32_t r1) {
@@ -1655,6 +1965,8 @@ __attribute__((noreturn, used)) void __ojay_reset(uint32_t r0, uint32_t r1) {
    * (CCR.STKOFHFNMIGN), so they can still report it. */
   SCB_CCR |= 1u << 10;
   __asm__ volatile("msr msplim, %0" : : "r"(__heap_end));
+  /* The runtime's vector table (a debugger or bootloader may have left VTOR elsewhere). */
+  SCB_VTOR = (uint32_t)(uintptr_t)__ojay_vectors;
   if ((uintptr_t)__data_start != (uintptr_t)__data_load) {
     for (uint8_t *d = __data_start, *s = __data_load; d < __data_end;) *d++ = *s++;
   }
@@ -1689,19 +2001,47 @@ static void fault(const char *what) {
   plat_exit(134);
 }
 
-__attribute__((noreturn)) void NMI_Handler(void) { fault("NMI"); for (;;) {} }
-__attribute__((noreturn)) void HardFault_Handler(void) { fault("HardFault"); for (;;) {} }
-__attribute__((noreturn)) void MemManage_Handler(void) { fault("MemManage fault"); for (;;) {} }
-__attribute__((noreturn)) void BusFault_Handler(void) { fault("BusFault"); for (;;) {} }
-__attribute__((noreturn)) void UsageFault_Handler(void) { fault("UsageFault"); for (;;) {} }
-__attribute__((noreturn)) void SecureFault_Handler(void) { fault("SecureFault"); for (;;) {} }
-__attribute__((noreturn)) void Default_Handler(void) { fault("unexpected interrupt"); for (;;) {} }
+__attribute__((noreturn, used)) void __ojay_fault_nmi(void) { fault("NMI"); for (;;) {} }
+__attribute__((noreturn, used)) void __ojay_fault_hard(void) { fault("HardFault"); for (;;) {} }
+__attribute__((noreturn, used)) void __ojay_fault_memmanage(void) { fault("MemManage fault"); for (;;) {} }
+__attribute__((noreturn, used)) void __ojay_fault_bus(void) { fault("BusFault"); for (;;) {} }
+__attribute__((noreturn, used)) void __ojay_fault_usage(void) { fault("UsageFault"); for (;;) {} }
+__attribute__((noreturn, used)) void __ojay_fault_secure(void) { fault("SecureFault"); for (;;) {} }
+__attribute__((noreturn, used)) void __ojay_fault_default(void) { fault("unexpected interrupt"); for (;;) {} }
 
-typedef void (*Vector)(void);
+/* The handlers report the fault and exit, never returning, so they first
+ * move to the top of the main stack with no stack limit: the stack they were
+ * entered on may be the one that overflowed (a thread's, at its limit), and
+ * printing the report there would write below it, over the heap or .bss. */
+#define FAULT_ENTRY(name, target)                                   \
+  ".section .text." #name ", \"ax\", %progbits\n"                   \
+  ".global " #name "\n"                                             \
+  ".type " #name ", %function\n"                                    \
+  ".thumb_func\n" #name ":\n"                                       \
+  "  movs r0, #0\n"                                                 \
+  "  msr msplim, r0\n"                                              \
+  "  ldr r0, =__stack_top\n"                                        \
+  "  mov sp, r0\n"                                                  \
+  "  b " #target "\n"                                               \
+  ".ltorg\n"
+__asm__(FAULT_ENTRY(NMI_Handler, __ojay_fault_nmi) FAULT_ENTRY(HardFault_Handler, __ojay_fault_hard)
+        FAULT_ENTRY(MemManage_Handler, __ojay_fault_memmanage) FAULT_ENTRY(BusFault_Handler, __ojay_fault_bus)
+        FAULT_ENTRY(UsageFault_Handler, __ojay_fault_usage) FAULT_ENTRY(SecureFault_Handler, __ojay_fault_secure)
+        FAULT_ENTRY(Default_Handler, __ojay_fault_default));
+void NMI_Handler(void);
+void HardFault_Handler(void);
+void MemManage_Handler(void);
+void BusFault_Handler(void);
+void UsageFault_Handler(void);
+void SecureFault_Handler(void);
+void Default_Handler(void);
 
-/* Core exception vectors. Device interrupts are never enabled by the
- * runtime, so the device-specific part of the table is omitted. */
-__attribute__((section(".vectors"), used)) const Vector __ojay_vectors[16] = {
+
+/* The vector table: the core exceptions, then the device interrupts up to
+ * the one the runtime uses, the MCX N947's LP_FLEXCOMM4 (the UART console's
+ * receive interrupt, enabled only on that board). The others are never
+ * enabled by the runtime. */
+__attribute__((section(".vectors"), used)) const Vector __ojay_vectors[OJAY_VECTORS] = {
     (Vector)(uintptr_t)__stack_top,
     (Vector)Reset_Handler,
     (Vector)NMI_Handler,
@@ -1716,13 +2056,16 @@ __attribute__((section(".vectors"), used)) const Vector __ojay_vectors[16] = {
     0,                       /* reserved */
     (Vector)Default_Handler, /* PendSV */
     (Vector)Default_Handler, /* SysTick */
+    [16 ... 16 + MCX_LP_FLEXCOMM4_IRQ - 1] = (Vector)Default_Handler,
+    [16 + MCX_LP_FLEXCOMM4_IRQ] = (Vector)__ojay_mcx_uart_irq,
 };
 
-#elif defined(OJAY_PLATFORM_ESP32C6)
+#elif defined(OJAY_RISCV_BAREMETAL)
 
 extern uint8_t __data_load[], __data_start[], __data_end[];
 extern uint8_t __bss_start[], __bss_end[];
 
+#if defined(OJAY_PLATFORM_ESP32C6)
 /* Application descriptor (ESP-IDF's esp_app_desc_t, 256 bytes). The ESP-IDF
  * second-stage bootloader refuses to boot an application image whose first
  * segment does not start with it; the linker script places it first. Zero
@@ -1779,9 +2122,12 @@ static void disable_watchdogs(void) {
   REG(0x600B1C1Cu) |= 1u << 18;       /* LP_WDT_SWD_CONFIG: super watchdog auto-feed */
   REG(0x600B1C20u) = 0;
 }
+#endif
 
 __attribute__((noreturn, used)) void __ojay_reset(void) {
+#if defined(OJAY_PLATFORM_ESP32C6)
   disable_watchdogs();
+#endif
   if ((uintptr_t)__data_start != (uintptr_t)__data_load) {
     for (uint8_t *d = __data_start, *s = __data_load; d < __data_end;) *d++ = *s++;
   }
@@ -1816,17 +2162,27 @@ __attribute__((noreturn, used)) void __ojay_fault(void) {
   plat_exit(134);
 }
 
+/* With an FPU (ilp32f / ilp32d): mstatus.FS = Initial turns it on, and the
+ * rounding mode and flags start cleared. */
+#if defined(__riscv_flen)
+#define START_FPU "  li t0, 0x2000\n  csrs mstatus, t0\n  csrw fcsr, zero\n"
+#else
+#define START_FPU ""
+#endif
+
 /* Entry point (from a debugger, or from the ESP-IDF second-stage bootloader).
  * The trap vector is used in vectored mode; interrupts stay disabled, so only
  * its base (exceptions) is ever entered. A breakpoint exception there means a
  * semihosting call was made with no debugger attached: it is skipped and
- * console output switches to the USB Serial/JTAG port. */
+ * console output switches to the USB Serial/JTAG port (ESP32-C6) or the
+ * program's __ojay_console_write. */
 __asm__(
     ".section .text._start, \"ax\", @progbits\n"
     ".global _start\n"
     ".type _start, @function\n"
     "_start:\n"
     "  csrci mstatus, 8\n"
+    START_FPU
     "  la sp, __stack_top\n"
     "  la t0, __ojay_trap_vector\n"
     "  ori t0, t0, 1\n"
@@ -1863,7 +2219,7 @@ int32_t __ojay_semihost_call(int32_t op, void *args) {
   if (!semihost_available()) return -1;
   return semihost(op, args);
 }
-#elif defined(OJAY_PLATFORM_ESP32C6)
+#elif defined(OJAY_RISCV_BAREMETAL)
 int32_t __ojay_semihost_call(int32_t op, void *args) {
   if (__ojay_semihost_dead) return -1;
   int r = semihost(op, args);
@@ -1885,7 +2241,7 @@ static inline uint32_t irq_save(void) {
   return m;
 }
 static inline void irq_restore(uint32_t m) { __asm__ volatile("msr primask, %0" : : "r"(m) : "memory"); }
-#elif defined(OJAY_PLATFORM_ESP32C6)
+#elif defined(OJAY_RISCV_BAREMETAL)
 static inline uint32_t irq_save(void) {
   uint32_t m;
   __asm__ volatile("csrrci %0, mstatus, 8" : "=r"(m) : : "memory");
@@ -1894,7 +2250,7 @@ static inline uint32_t irq_save(void) {
 static inline void irq_restore(uint32_t m) { __asm__ volatile("csrs mstatus, %0" : : "r"(m & 8) : "memory"); }
 #endif
 
-#if defined(OJAY_PLATFORM_CORTEXM) || defined(OJAY_PLATFORM_ESP32C6)
+#if defined(OJAY_PLATFORM_CORTEXM) || defined(OJAY_RISCV_BAREMETAL)
 int64_t __ojay_atomic_add64(int64_t *p, int64_t delta) {
   uint32_t m = irq_save();
   int64_t old = *(volatile int64_t *)p;
@@ -1928,7 +2284,7 @@ int64_t __ojay_atomic_cas64(int64_t *p, int64_t expected, int64_t desired) {
  * the callee-saved registers are pushed on its own stack. The current
  * context pointer (the compiler's __ojay_context, external in a program that
  * imports Thread) is saved per task too, in __ojay_task_switch's frame. */
-#if defined(OJAY_PLATFORM_CORTEXM) || defined(OJAY_PLATFORM_ESP32C6)
+#if defined(OJAY_PLATFORM_CORTEXM) || defined(OJAY_RISCV_BAREMETAL)
 
 extern void *__ojay_context __attribute__((weak));
 void __ojay_stack_switch(void **save_sp, void *new_sp, void *new_limit);
@@ -2003,7 +2359,7 @@ void *__ojay_task_stack_init(void *stack_top, void (*entry)(void *), void *arg) 
   return sp;
 }
 
-#else /* ESP32-C6 (RV32) */
+#else /* RISC-V (RV32) */
 #if defined(__riscv_flen) && __riscv_flen == 64
 #define TASK_FS(op) "  " #op " fs0, 64(sp)\n  " #op " fs1, 72(sp)\n  " #op " fs2, 80(sp)\n  " #op " fs3, 88(sp)\n" \
   "  " #op " fs4, 96(sp)\n  " #op " fs5, 104(sp)\n  " #op " fs6, 112(sp)\n  " #op " fs7, 120(sp)\n" \

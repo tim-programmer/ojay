@@ -145,6 +145,7 @@ Type_Info_Enum :: struct {
     names: [] string;
     values: [] s64;
     notes: [] string;  // `E :: enum @note { ... }`
+    member_notes: [] [] string;  // ojay: each member's notes (`RED @Primary;`), parallel to names; empty without any
 
     Enum_Type_Flags :: enum_flags u32 {
         FLAGS     :: 0x1;  // enum_flags

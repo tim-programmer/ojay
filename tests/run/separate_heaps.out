@@ -1,0 +1,11 @@
+made: true true
+p in a: true, p in b: false, q in b: true
+kept: 7 7, still a's: true
+freed: false
+1 + 2 = 3 / 400 / aligned: true
+in b: true true true
+sum: 5050 1275
+region: true true, yours: true
+reused: true
+too small: true
+done

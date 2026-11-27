@@ -255,6 +255,18 @@ class Checker : public InterpHost {
     bool in_run_operand;
   };
   std::vector<InsertRemove> insert_removes_;
+  // `#insert (break = ..., continue = ...) body;` being checked: the code, where
+  // the #insert is, and how many loops were around it there (a break or
+  // continue at that depth is the inserted loop body's own).
+  struct InsertJumps {
+    Block* break_code;
+    Block* continue_code;
+    Context ctx;
+    bool in_run_operand;
+    size_t loops_depth;
+    For* loop;  // the for whose body is inserted (null for other Code)
+  };
+  std::vector<InsertJumps> insert_jumps_;
   // Set while a for_expansion call is being checked: the loop and its iterator names.
   For* pending_for_ = nullptr;
   std::unordered_map<For*, MacroExpansion*> for_expansions_;  // a for over a value -> its expansion
@@ -739,6 +751,7 @@ class Checker : public InterpHost {
     add_builtin(internals, "__ojay_raw_free", Builtin::RawFree);
     add_builtin(internals, "__ojay_raw_realloc", Builtin::RawRealloc);
     add_builtin(internals, "__ojay_raw_alloc_aligned", Builtin::RawAllocAligned);
+    add_builtin(internals, "__ojay_heap_call", Builtin::HeapCall);
     preload_ = new_scope(universe_, nullptr);
     preload_->is_module = true;
     preload_->imports.push_back(internals);
@@ -1665,7 +1678,7 @@ class Checker : public InterpHost {
         val = m.value->cv.i;
       }
       if (!int_fits(val, base)) fail(m.loc, "enum value ", i128_str(val), " does not fit in ", type_name(base));
-      t->members.push_back({m.name, val});
+      t->members.push_back({m.name, val, m.notes});
       if (ed->is_flags) {
         next = 1;
         while (next <= val && next > 0) next <<= 1;
@@ -2003,6 +2016,12 @@ class Checker : public InterpHost {
       }
       if (ct) t->constants.push_back({sym->name, ct, pos});
     }
+    // The first instance of a polymorphic struct to be laid out describes
+    // the members of the struct itself (polymorph_source_struct).
+    if (t->poly_source && !t->poly_source->poly_source_described) {
+      auto it = poly_struct_types_.find(t);
+      if (it != poly_struct_types_.end()) describe_poly_source(it->second.tmpl, t, it->second.args);
+    }
   }
 
   // The N of `#align N` (null: 0), a power-of-two constant.
@@ -2086,7 +2105,10 @@ class Checker : public InterpHost {
   bool contains_break_to(Stmt* s, Stmt* loop) {
     if (!s) return false;
     switch (s->kind) {
-      case NK::Break: return static_cast<BreakContinue*>(s)->target == loop;
+      case NK::Break:
+        if (static_cast<BreakContinue*>(s)->lowered) return contains_break_to(static_cast<BreakContinue*>(s)->lowered, loop);
+        return static_cast<BreakContinue*>(s)->target == loop;
+      case NK::Continue: return contains_break_to(static_cast<BreakContinue*>(s)->lowered, loop);
       case NK::Insert: return contains_break_to(static_cast<Insert*>(s)->result, loop);
       case NK::PushContext: return contains_break_to(static_cast<PushContext*>(s)->body, loop);
       case NK::ExprStmt: {
@@ -2245,6 +2267,23 @@ class Checker : public InterpHost {
                  m.caller_in_run_operand ? " (of the same #run expression)" : "", " (or the call is inside a defer)");
           bc->target = m.caller_loop;
           return;
+        }
+        if (!insert_jumps_.empty()) {  // `#insert (break = ..., continue = ...) body;`
+          InsertJumps j = insert_jumps_.back();
+          Block* code = s->kind == NK::Break ? j.break_code : j.continue_code;
+          bool ours = bc->label.empty() ? loops_.size() == j.loops_depth : j.loop && j.loop->it_name == bc->label;
+          if (code && ours) {
+            bc->lowered = static_cast<Block*>(clone_stmt(ast_, code));
+            insert_jumps_.pop_back();  // (a `break` in the code is the macro's own)
+            {
+              ContextGuard guard(*this);
+              restore(j.ctx);
+              in_run_operand_ = j.in_run_operand;
+              check_block(bc->lowered);
+            }
+            insert_jumps_.push_back(j);
+            return;
+          }
         }
         if (!bc->label.empty()) {  // `break x` of a loop with a for_expansion: leaves the expansion
           for (auto it = remove_targets_.rbegin(); it != remove_targets_.rend(); ++it) {
@@ -5602,15 +5641,92 @@ class Checker : public InterpHost {
   }
 
   // The struct type that stands for polymorphic struct `tmpl` itself in type
-  // information (an instance's polymorph_source_struct): its name, no members.
+  // information (an instance's polymorph_source_struct): its name and its
+  // members, made from the first instance `inst` (bindings `b`). A member
+  // type that uses the parameters is described as in the type of a
+  // polymorphic procedure: a type parameter is a Type_Info_Polymorphic_Variable
+  // named after it, pointers, arrays and procedure types are built around
+  // that, and other patterns (`[N] T` with a value parameter N, `Table(K, V)`)
+  // are one variable named as written. A member declared without a type
+  // (`x := v;`) has the instance's type. The offsets depend on the
+  // parameters, so they are -1.
   std::unordered_map<Symbol*, Type*> poly_source_types_;
   Type* poly_source_type(Symbol* tmpl) {
     Type*& t = poly_source_types_[tmpl];
     if (!t) {
       t = T.new_struct(tmpl->name);
       t->layout_state = Type::LayoutState::Done;
+      t->is_poly_source = true;
     }
     return t;
+  }
+  void describe_poly_source(Symbol* tmpl, Type* inst, const Bindings& b) {
+    Type* t = inst->poly_source;
+    t->poly_source_described = true;
+    t->is_union = inst->is_union;
+    t->struct_notes = inst->struct_notes;
+    StructDef* sd = poly_struct_def(tmpl);
+    std::vector<std::string> names;
+    std::unordered_set<std::string> types, values;
+    for (const PolyBinding& x : b) {
+      names.push_back(x.name);
+      (x.is_value || x.runtime ? values : types).insert(x.name);
+    }
+    auto uses_params = [&](Expr* e) {
+      for (const std::string& n : names)
+        if (mentions(e, n)) return true;
+      return false;
+    };
+    std::function<Type*(Expr*, Type*)> describe = [&](Expr* e, Type* it) -> Type* {
+      if (!uses_params(e)) return it;
+      switch (e->kind) {
+        case NK::Ident:
+          if (types.count(static_cast<Ident*>(e)->name)) return T.poly_var(static_cast<Ident*>(e)->name);
+          break;
+        case NK::PtrType:
+          if (it->is_pointer()) return T.pointer_to(describe(static_cast<PtrType*>(e)->elem, it->elem));
+          break;
+        case NK::ArrType: {
+          auto* a = static_cast<ArrType*>(e);
+          if (it->is_array() && (!a->count || !uses_params(a->count)))
+            return T.array_of(describe(a->elem, it->elem), it->array_kind, it->count);
+          break;
+        }
+        case NK::ProcType: {
+          auto* pt = static_cast<ProcTypeExpr*>(e);
+          if (!it->is_proc() || pt->params.size() != it->params.size() || pt->returns.size() != it->returns.size())
+            break;
+          std::vector<Type*> ps, rs;
+          for (size_t i = 0; i < pt->params.size(); ++i) {
+            Type* want = it->params[i];
+            if ((int)i == pt->vararg && want->is_view()) ps.push_back(T.array_of(describe(pt->params[i], want->elem),
+                                                                                 ArrayKind::View));
+            else ps.push_back(describe(pt->params[i], want));
+          }
+          for (size_t i = 0; i < pt->returns.size(); ++i) rs.push_back(describe(pt->returns[i], it->returns[i]));
+          return T.proc(ps, rs, it->c_call, pt->vararg);
+        }
+        default: break;
+      }
+      return T.poly_var(pattern_str(e));
+    };
+    for (const StructField& f : inst->fields) {
+      StructField g;
+      g.name = f.name;
+      g.offset = -1;
+      g.is_using = f.is_using;
+      g.anonymous = f.anonymous;
+      g.notes = f.notes;
+      g.type = f.type;
+      for (Decl* d : sd->members) {
+        bool named = false;
+        for (auto& n : d->names) named |= n.name == f.name;
+        if (!named || f.name.empty()) continue;
+        if (d->type_expr) g.type = describe(d->type_expr, f.type);  // (`x := v;`: the instance's type)
+        break;
+      }
+      t->fields.push_back(g);
+    }
   }
 
   // ------------------------------------------------------------------ metaprogramming
@@ -5731,7 +5847,8 @@ class Checker : public InterpHost {
     ins->result = blk;
     with_note(insert_note(ins->loc), [&] {
       if (v.kind == ConstValue::String) {
-        if (ins->remove_code) fail(ins->loc, "#insert (remove = ...) needs a Code value, not a string");
+        if (ins->remove_code || ins->break_code || ins->continue_code)
+          fail(ins->loc, "#insert (remove / break / continue = ...) needs a Code value, not a string");
         blk->stmts = parse_source_stmts(ast_, sm_, insert_source(v.s, ins->loc), false);
         for (Stmt* x : blk->stmts) check_stmt(x);
         return 0;
@@ -5741,11 +5858,16 @@ class Checker : public InterpHost {
       else blk->stmts.push_back(ast_.make<ExprStmt>(c.expr->loc, clone_expr(ast_, c.expr)));
       if (ins->remove_code) insert_removes_.push_back({ins->remove_code, save(), in_run_operand_});
       auto fb = c.block ? for_bodies_.find(c.block) : for_bodies_.end();
+      bool jumps = ins->break_code || ins->continue_code;
+      if (jumps)
+        insert_jumps_.push_back({ins->break_code, ins->continue_code, save(), in_run_operand_, loops_.size(),
+                                 fb != for_bodies_.end() ? fb->second : nullptr});
       if (fb != for_bodies_.end()) body_insert_loops_.push_back({fb->second, loops_.empty() ? nullptr : loops_.back()});
       in_insert_scope(c, ins->insert_scope, ins->scope_target, [&] {
         for (Stmt* x : blk->stmts) check_stmt(x);
       });
       if (fb != for_bodies_.end()) body_insert_loops_.pop_back();
+      if (jumps) insert_jumps_.pop_back();
       if (ins->remove_code) insert_removes_.pop_back();
       return 0;
     });
@@ -6942,6 +7064,13 @@ class Checker : public InterpHost {
         auto& a = positional(c, 2, 2, "__ojay_raw_alloc_aligned");
         check_value(a[0], T.s64);
         check_value(a[1], T.s64);
+        return T.void_ptr;
+      }
+      case Builtin::HeapCall: {  // (mode: s64, size, old_size, old_memory, heap) -> *void
+        auto& a = positional(c, 5, 5, "__ojay_heap_call");
+        for (int i = 0; i < 3; ++i) check_value(a[i], T.s64);
+        check_value(a[3], T.void_ptr);
+        check_value(a[4], T.void_ptr);
         return T.void_ptr;
       }
       case Builtin::RawAlloc: {

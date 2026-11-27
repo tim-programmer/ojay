@@ -173,6 +173,33 @@ class Parser {
     return b;
   }
 
+  // The value of an `#insert (name = value)` option: a block, or one
+  // statement written without its ';' (`break = break outer`, `continue =
+  // count += 1`, `remove = #assert false`), which ends at the ',' or ')' that
+  // closes the option. A statement is wrapped in a block.
+  Block* parse_insert_option() {
+    if (at(Tok::LBrace)) return parse_block();
+    SourceLoc loc = cur().loc;
+    size_t end = p_;
+    for (int depth = 0; end < toks_.size(); ++end) {
+      Tok k = toks_[end].kind;
+      if (k == Tok::Eof) break;
+      if (depth == 0 && (k == Tok::Comma || k == Tok::RParen)) break;
+      if (k == Tok::LParen || k == Tok::LBracket || k == Tok::LBrace || k == Tok::DotLBrace || k == Tok::DotLBracket)
+        ++depth;
+      if (k == Tok::RParen || k == Tok::RBracket || k == Tok::RBrace) --depth;
+    }
+    if (end == p_) fail(loc, "expected a statement or a block for the #insert option, found ", describe(cur()));
+    Token semi;
+    semi.kind = Tok::Semi;
+    semi.loc = toks_[end].loc;
+    toks_.insert(toks_.begin() + (std::ptrdiff_t)end, semi);
+    auto* b = ast_.make<Block>(loc);
+    b->stmts.push_back(parse_stmt(false));
+    if (p_ != end + 1) fail(cur().loc, "unexpected ", describe(cur()), " in the #insert option");
+    return b;
+  }
+
   // Statement used as the body of if/while/for: a block or a single statement.
   Stmt* parse_body() {
     if (at(Tok::LBrace)) return parse_block();
@@ -351,17 +378,26 @@ class Parser {
       bool scope_given = false;
       Expr* scope_target = nullptr;
       parse_insert_modifiers(&scope_given, &scope_target);
-      // `#insert (remove = { ... }) body;` (for_expansion)
+      // `#insert (remove = { ... }, break = ..., continue = ...) body;` (for_expansion)
       Block* remove_code = nullptr;
-      if (at(Tok::LParen) && (peek().kind == Tok::Ident || peek().kind == Tok::KwRemove) && peek(2).kind == Tok::Eq) {
+      Block* break_code = nullptr;
+      Block* continue_code = nullptr;
+      auto option_name = [](Tok k) {
+        return k == Tok::Ident || k == Tok::KwRemove || k == Tok::KwBreak || k == Tok::KwContinue;
+      };
+      if (at(Tok::LParen) && option_name(peek().kind) && peek(2).kind == Tok::Eq) {
         advance();
         while (!at(Tok::RParen)) {
           Token name = advance();
           expect(Tok::Eq);
-          if (name.kind != Tok::KwRemove)
-            fail(name.loc, "#insert (", name.text, " = ...) is not supported (only remove = { ... })");
-          if (!at(Tok::LBrace)) fail(cur().loc, "expected a block after 'remove =', found ", describe(cur()));
-          remove_code = parse_block();
+          Block** slot = name.kind == Tok::KwRemove ? &remove_code : name.kind == Tok::KwBreak ? &break_code
+                         : name.kind == Tok::KwContinue ? &continue_code : nullptr;
+          if (!slot)
+            fail(name.loc, "#insert (", name.text, " = ...): unknown option (the options are remove, break and "
+                 "continue)");
+          if (*slot) fail(name.loc, "#insert option '", name.kind == Tok::KwRemove ? "remove" : name.kind == Tok::KwBreak
+                                                         ? "break" : "continue", "' is given twice");
+          *slot = parse_insert_option();
           if (!accept(Tok::Comma)) break;
         }
         expect(Tok::RParen);
@@ -376,6 +412,8 @@ class Parser {
       }
       auto* ins = ast_.make<Insert>(loc, e);
       ins->remove_code = remove_code;
+      ins->break_code = break_code;
+      ins->continue_code = continue_code;
       ins->insert_scope = scope_given;
       ins->scope_target = scope_target;
       return ins;
@@ -1533,8 +1571,10 @@ class Parser {
       if (accept(Tok::Semi)) continue;
       EnumMemberDef m;
       m.loc = cur().loc;
+      size_t start = p_;
       m.name = expect_ident("enum member name");
       if (accept(Tok::ColonColon)) m.value = parse_expr();
+      m.notes = notes_since(start);
       expect(Tok::Semi, "after enum member");
       e->members.push_back(m);
     }

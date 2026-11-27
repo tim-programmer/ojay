@@ -21,8 +21,10 @@ program's semihosting file calls (the File module) create and read files.
 With --uart the program is started without them, as if no debugger were
 attached: its output is read from the board's UART (LPUART4, the MCU-Link's
 virtual COM port) instead, and the exit status from r0/r1 once the program
-waits in its final wfi loop. Standard input is sent to the UART once the
-program has printed something, followed by Ctrl-D (the end of the input).
+waits in its final wfi loop. The UART carries stderr between the escapes
+ESC[31m and ESC[39m; the runner writes that part to its own stderr and the
+rest to stdout. Standard input is sent to the UART once the program has
+printed something, followed by Ctrl-D (the end of the input).
 With semihosting it is the program's console input.
 
 Exit status: the program's exit status, or
@@ -59,8 +61,8 @@ def find_vcom():
 
 class SerialReader:
     """Reads a tty at 115200 8N1 in the background, forwarding to stdout (CRLF -> LF).
-    `send` is written to it once the program has printed something, paced so
-    the board's small receive FIFO keeps up."""
+    `send` is written to it once the program has printed something, a byte a
+    millisecond."""
 
     def __init__(self, path, send=b""):
         self.fd = os.open(path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
@@ -79,27 +81,59 @@ class SerialReader:
         self.thread.start()
 
     def run(self):
+        next_send = 0.0
         while not self.stop:
-            r, _, _ = select.select([self.fd], [], [], 0.05)
+            sending = self.send and self.data
+            r, _, _ = select.select([self.fd], [], [], 0.001 if sending else 0.05)
             if r:
                 try:
-                    chunk = os.read(self.fd, 4096)
+                    self.data += os.read(self.fd, 4096)
                 except BlockingIOError:
-                    continue
-                self.data += chunk
-            if self.send and self.data:
+                    pass
+            # One byte a millisecond (the UART takes 87 us for one): the
+            # runtime's receive interrupt keeps up, and the receive FIFO holds
+            # what arrives while the runner halts the core to poll it.
+            if self.send and self.data and time.monotonic() >= next_send:
                 os.write(self.fd, self.send[:1])
                 self.send = self.send[1:]
-                time.sleep(0.003)
+                next_send = time.monotonic() + 0.001
 
     def finish(self):
         time.sleep(0.2)  # the last bytes in flight
         self.stop = True
         self.thread.join()
         os.close(self.fd)
-        out = bytes(self.data).replace(b"\r\n", b"\n")
+        out, err = split_streams(bytes(self.data).replace(b"\r\n", b"\n"))
         sys.stdout.buffer.write(out)
         sys.stdout.flush()
+        sys.stderr.buffer.write(err)
+        sys.stderr.flush()
+
+
+STDERR_ON, STDERR_OFF = b"\x1b[31m", b"\x1b[39m"
+
+
+def split_streams(data):
+    """The runtime's UART console carries stderr between ESC[31m and ESC[39m
+    (red, then the default color): returns (stdout bytes, stderr bytes)."""
+    out, err = bytearray(), bytearray()
+    to_err = False
+    i = 0
+    while i < len(data):
+        esc = data.find(b"\x1b[", i)
+        if esc < 0:
+            esc = len(data)
+        (err if to_err else out).extend(data[i:esc])
+        if esc == len(data):
+            break
+        if data.startswith(STDERR_ON, esc):
+            to_err, i = True, esc + len(STDERR_ON)
+        elif data.startswith(STDERR_OFF, esc):
+            to_err, i = False, esc + len(STDERR_OFF)
+        else:  # another escape sequence: the program's own
+            (err if to_err else out).extend(b"\x1b")
+            i = esc + 1
+    return bytes(out), bytes(err)
 
 
 def find_linkserver():

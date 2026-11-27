@@ -4,14 +4,11 @@ What is implemented is documented in `README.md`; this file lists only what is n
 
 ## Language
 
-- [ ] Metaprogramming: `#insert (...)` options other than `remove`
 - [ ] Compiler integration: `#procedure_of_call`, `#run,host`; typechecked `Code_Node`s (`type`,
       `resolved_declaration`) and node types for the remaining syntax (struct and array literals,
       switches, directives, ...); the message loop's other workspaces (`compiler_create_workspace`),
       messages for imported modules (`.IMPORT`, `.FILE`) and for the phases after typechecking
-- [ ] Runtime type info: notes on enum members; Type_Info for polymorphic structs' members
-      (`polymorph_source_struct` has none)
-- [ ] Allocators: `CREATE_HEAP` / `DESTROY_HEAP` for the default heap (separate heaps)
+- [ ] Runtime type info: the constants of `polymorph_source_struct` (only its members are listed)
 - [ ] Threads: preemptive scheduling on bare metal (an RTOS; the scheduler is cooperative), wait
       timeouts measured against a clock there, atomics on other integer types than `s64`
 
@@ -19,14 +16,13 @@ What is implemented is documented in `README.md`; this file lists only what is n
 
 - [ ] Other targets' C ABIs (only scalars cross the C boundary there): Apple's AArch64 variant,
       Windows x64; a runtime library for AArch64 Linux
-- [ ] Runtime libraries for RISC-V ilp32f / ilp32d (the compilers support those ABIs)
+- [ ] RISC-V ilp32f / ilp32d runtimes on real hardware (verified under QEMU `virt` only), with a
+      chip's UART console
 
 ## Runtime and modules
 
 - [ ] More modules: `POSIX`, `Compiler`; `File` on bare metal without a debugger (flash storage)
-- [ ] Cortex-M console: a UART for the MPS2 / QEMU board, separate stdout and stderr; console
-      input with interrupts (it is polled, so the UART FIFO can overflow while the program does
-      something else)
+- [ ] Cortex-M console: a UART for the MPS2 / QEMU board
 
 ## Targets and boards
 

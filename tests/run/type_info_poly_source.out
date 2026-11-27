@@ -1,0 +1,14 @@
+same source: true
+Holder (10 members, @Container):
+  count: s64
+  first: $T (polymorphic variable T) @Primary
+  next: *$T
+  items: []$T
+  fixed: [4]$T
+  sized: [N]T (polymorphic variable [N]T)
+  apply: ($T, s64) -> *$T
+  box: Box(T) (polymorphic variable Box(T))
+  extra: struct
+  total: s64
+instance: Holder(float32, 3) has 10 members, first at 8
+at compile time: Box value $T

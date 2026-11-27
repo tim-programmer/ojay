@@ -225,6 +225,7 @@ class Machine {
   std::vector<uint8_t> typeinfo_;     // the Type_Info of Type values (at kTypeBase), as accessed
   std::vector<bool> typeinfo_done_;   // per kTypeStride block: filled in
   std::map<u64, int64_t> heap_blocks_;  // live allocations: address -> size
+  std::map<u64, std::set<u64>> separate_heaps_;  // CREATE_HEAP: the heap's handle -> its live blocks
   // read_const: the objects of the result baked so far, by address and the
   // type they are baked as. A pointer to one of them shares it (so pointers
   // to the same object, and cycles of pointers, survive baking).
@@ -349,6 +350,54 @@ class Machine {
     auto it = heap_blocks_.find(p);
     if (it == heap_blocks_.end()) err(loc, "free() of ", hex(p), ", which was not returned by alloc");
     heap_blocks_.erase(it);
+  }
+  // default_allocator_proc on a heap made with CREATE_HEAP (as the runtime's
+  // __ojay_heap_call): at compile time a separate heap is a set of blocks of
+  // the one compile-time heap, all freed by DESTROY_HEAP. A given region is
+  // not used.
+  u64 heap_call(i64 mode, i64 size, i64 old_size, u64 old, u64 heap, SourceLoc loc) {
+    enum { CREATE_HEAP = 7, DESTROY_HEAP = 8, IS_THIS_YOURS = 9, ALLOCATE_ALIGNED = 12 };
+    if (mode == CREATE_HEAP) {
+      if (size < 0) return 0;
+      u64 h = heap_alloc(16, loc);
+      separate_heaps_[h];
+      return h;
+    }
+    if (!heap) return 0;
+    auto it = separate_heaps_.find(heap);
+    if (it == separate_heaps_.end())
+      err(loc, "default_allocator_proc: ", hex(heap), " is not a heap made with CREATE_HEAP (or it was destroyed)");
+    auto& blocks = it->second;
+    auto own = [&](u64 p, const char* what) {
+      if (!blocks.count(p)) err(loc, what, "() of ", hex(p), ", which is not an allocated block of this heap");
+    };
+    switch (mode) {
+      case ALLOCATE: case ALLOCATE_ALIGNED: {
+        u64 p = heap_alloc(size, loc, mode == ALLOCATE ? 16 : old_size);
+        blocks.insert(p);
+        return p;
+      }
+      case RESIZE: {
+        if (old) own(old, "realloc");
+        u64 p = heap_realloc(old, size, loc);
+        blocks.erase(old);
+        blocks.insert(p);
+        return p;
+      }
+      case FREE:
+        if (!old) return 0;
+        own(old, "free");
+        heap_free(old, loc);
+        blocks.erase(old);
+        return 0;
+      case IS_THIS_YOURS: return old && blocks.count(old) ? 1 : 0;
+      case DESTROY_HEAP:
+        for (u64 p : blocks) heap_free(p, loc);
+        separate_heaps_.erase(it);
+        heap_free(heap, loc);
+        return 0;
+    }
+    return 0;
   }
   u64 heap_realloc(u64 p, int64_t size, SourceLoc loc) {
     if (p == 0) return heap_alloc(size, loc);
@@ -554,6 +603,21 @@ class Machine {
           auto [nn, na] = ti_strings(t->struct_notes, loc);
           put_view("notes", nn, na);
         }
+        bool member_notes = false;
+        for (auto& m : t->members) member_notes |= !m.notes.empty();
+        if (member_notes) {
+          int64_t vsz = sz(T.array_of(T.string_t, ArrayKind::View));
+          u64 per = ti_array(n, vsz, 8, loc);
+          for (int64_t i = 0; i < n; ++i) {
+            const EnumMember& m = t->members[(size_t)i];
+            if (m.notes.empty()) continue;
+            auto [nn, na] = ti_strings(m.notes, loc);
+            uint8_t* p = at(per + (u64)(i * vsz), vsz, loc);
+            store_u(p, 8, (u64)nn);
+            store_u(p + 8, ps_, na);
+          }
+          put_view("member_notes", n, per);
+        }
         break;
       }
       case TypeKind::Struct: {
@@ -604,7 +668,7 @@ class Machine {
           auto [nn, na] = ti_strings(t->struct_notes, loc);
           put_view("notes", nn, na);
         }
-        if (!t->is_union)
+        if (!t->is_union && !t->is_poly_source)
           if (ProcLit* ip = in_.host.initializer_for(t)) put("initializer", ps_, in_.proc_id(ip));
         if (t->poly_source) {  // an instance of a polymorphic struct: its source and parameters
           put("polymorph_source_struct", ps_, in_.type_id(t->poly_source));
@@ -776,6 +840,10 @@ class Machine {
       case ConstValue::Code: store_u(p, 8, (u64)cv.i); return;
       case ConstValue::Proc: store_u(p, ps_, in_.proc_id(cv.proc)); return;
       case ConstValue::Pointer: {  // the object, once per machine, in static memory
+        if (!cv.elems) {  // a Type_Info (`#run type_info(T)`)
+          store_u(p, ps_, in_.type_id(cv.t));
+          return;
+        }
         auto it = baked_objects_.find(cv.elems.get());
         u64 a;
         if (it != baked_objects_.end()) {
@@ -864,6 +932,13 @@ class Machine {
           ProcLit* pl = in_.proc_of_id(v);
           if (!pl) err(loc, where(), " (of type ", type_name(t), ") is not a valid procedure value (", hex(v), ")");
           return ConstValue::procedure(pl);
+        }
+        // A Type's Type_Info (`#run type_info(T)`): the compiled program's.
+        if (Type* ty = in_.type_of_id(v)) {
+          ConstValue c;
+          c.kind = ConstValue::Pointer;  // without an object: the Type_Info of c.t
+          c.t = ty;
+          return c;
         }
         if (conc(t->elem)->kind == TypeKind::Void || sz(t->elem) <= 0) return bake_untyped_pointer(v, t, path, loc);
         return bake_pointer(v, conc(t->elem), path, loc);
@@ -1935,6 +2010,7 @@ class Machine {
       case NK::Return: return exec_return(static_cast<Return*>(s));
       case NK::Break:
       case NK::Continue:
+        if (static_cast<BreakContinue*>(s)->lowered) return exec(static_cast<BreakContinue*>(s)->lowered);
         if (static_cast<BreakContinue*>(s)->leave) {  // `break x` of a for_expansion loop
           flow_target_ = static_cast<BreakContinue*>(s)->leave->body;
           return Flow::Break;
@@ -3100,6 +3176,14 @@ class Machine {
         return make_ptr(heap_alloc(n, loc, (i64)get_int(eval(a[1]), a[1]->type)));
       }
       case Builtin::RawFree: heap_free(get_ptr(eval(a[0])), loc); return Val();
+      case Builtin::HeapCall: {
+        i64 mode = (i64)get_int(eval(a[0]), a[0]->type);
+        i64 size = (i64)get_int(eval(a[1]), a[1]->type);
+        i64 old_size = (i64)get_int(eval(a[2]), a[2]->type);
+        u64 old = get_ptr(eval(a[3]));
+        u64 heap = get_ptr(eval(a[4]));
+        return make_ptr(heap_call(mode, size, old_size, old, heap, loc));
+      }
       case Builtin::CodeToNodes: return code_to_nodes((int64_t)load_u(eval(a[0]).data(), 8), loc);
       case Builtin::NodesToCode: return nodes_to_code(get_ptr(eval(a[0])), loc);
       case Builtin::CompilerIntercept:

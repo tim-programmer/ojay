@@ -122,6 +122,14 @@ ojay_add_runtime(arm32 baremetal thumbv8m.main-none-eabihf
 ojay_add_runtime(riscv32 esp32c6 riscv32-unknown-none-elf
   -march=rv32imac_zicsr_zifencei -mabi=ilp32 -ffunction-sections -fdata-sections
   -DOJAY_PLATFORM_ESP32C6)
+# Generic RISC-V bare metal with an FPU, for the ilp32f / ilp32d ABIs
+# (ojay-riscv --features +m,+a,+c,+f[,+d] --abi ilp32f|ilp32d).
+ojay_add_runtime(riscv32 ilp32f riscv32-unknown-none-elf
+  -march=rv32imafc_zicsr_zifencei -mabi=ilp32f -ffunction-sections -fdata-sections
+  -DOJAY_PLATFORM_RISCV_GENERIC)
+ojay_add_runtime(riscv32 ilp32d riscv32-unknown-none-elf
+  -march=rv32imafdc_zicsr_zifencei -mabi=ilp32d -ffunction-sections -fdata-sections
+  -DOJAY_PLATFORM_RISCV_GENERIC)
 
 # Board linker scripts for bare-metal targets.
 file(GLOB OJAY_BOARD_SCRIPTS ${CMAKE_SOURCE_DIR}/runtime/boards/*.ld)

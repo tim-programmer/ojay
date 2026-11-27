@@ -96,7 +96,7 @@ class Cloner {
         n->base_type = expr(en->base_type);
         n->is_flags = en->is_flags;
         n->notes = en->notes;
-        for (auto& m : en->members) n->members.push_back({m.name, expr(m.value), m.loc});
+        for (auto& m : en->members) n->members.push_back({m.name, expr(m.value), m.loc, m.notes});
         return n;
       }
       case NK::PtrType: return ast_.make<PtrType>(e->loc, expr(as<PtrType>(e)->elem));
@@ -218,6 +218,8 @@ class Cloner {
       case NK::Insert: {
         auto* n = ast_.make<Insert>(s->loc, expr(as<Insert>(s)->operand));
         if (as<Insert>(s)->remove_code) n->remove_code = static_cast<Block*>(stmt(as<Insert>(s)->remove_code));
+        if (as<Insert>(s)->break_code) n->break_code = static_cast<Block*>(stmt(as<Insert>(s)->break_code));
+        if (as<Insert>(s)->continue_code) n->continue_code = static_cast<Block*>(stmt(as<Insert>(s)->continue_code));
         n->insert_scope = as<Insert>(s)->insert_scope;
         n->scope_target = expr(as<Insert>(s)->scope_target);
         return n;

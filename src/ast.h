@@ -73,6 +73,8 @@ struct ConstValue {
   static ConstValue null() { ConstValue c; c.kind = Null; return c; }
   static ConstValue address(__int128 v) { ConstValue c; c.kind = Address; c.i = v; return c; }
   static ConstValue code(__int128 id) { ConstValue c; c.kind = Code; c.i = id; return c; }
+  // A pointer into a baked object (`storage` holding `object`), or, without
+  // elems, to the Type_Info of type `t`.
   static ConstValue pointer(Type* storage, ConstValue object, int64_t offset) {
     ConstValue c;
     c.kind = Pointer;
@@ -171,7 +173,7 @@ enum class Builtin {
   Print, Sprint, WriteString, Alloc, Free, Realloc, New, NewArray, ArrayAdd, ArrayReserve, ArrayFree, ArrayReset,
   Assert, Exit, Memcpy, Memset, ToCString, CommandLineArguments,
   // Preload internals: the runtime's own heap, bypassing the context's allocator
-  RawAlloc, RawFree, RawRealloc, RawAllocAligned,
+  RawAlloc, RawFree, RawRealloc, RawAllocAligned, HeapCall,
   // Math
   Sqrt, Sin, Cos, Tan, Atan2, Pow, Floor, Ceil, Round, Exp, Log,
   // Hardware (ojay extension for memory-mapped I/O)
@@ -306,6 +308,7 @@ struct EnumMemberDef {
   std::string name;
   Expr* value = nullptr;
   SourceLoc loc;
+  std::vector<std::string> notes;  // `RED @note;`, `RED :: 1 @note;`
 };
 struct EnumDef : Expr {
   Expr* base_type = nullptr;
@@ -528,6 +531,7 @@ struct BreakContinue : Stmt {
   Stmt* target = nullptr;  // sema: For or While
   MacroExpansion* leave = nullptr;  // sema: `break x` of a for_expansion loop leaves its expansion instead
   bool backtick = false;  // `` `break `` / `` `continue `` in an #expand macro: of the caller's loop
+  Block* lowered = nullptr;  // sema: the code of `#insert (break = ...) body;` that replaces it
   BreakContinue(NK k, SourceLoc l, std::string lab) : Stmt(k, l), label(std::move(lab)) {}
 };
 
@@ -569,7 +573,12 @@ struct StaticIf : Stmt {
 // statements into `result`, which runs in place: it opens no scope.
 struct Insert : Stmt {
   Expr* operand;
-  Block* remove_code = nullptr;  // `#insert (remove = { ... }) body;`: what `remove it` in the body does
+  // `#insert (remove = { ... }, break = ..., continue = ...) body;` (a
+  // for_expansion): what `remove it`, and a `break` / `continue` of the loop,
+  // in the body do instead (each a block, or a statement wrapped in one).
+  Block* remove_code = nullptr;
+  Block* break_code = nullptr;
+  Block* continue_code = nullptr;
   bool insert_scope = false;     // `#insert,scope(target) x;` (see DirectiveExpr)
   Expr* scope_target = nullptr;
   Block* result = nullptr;
