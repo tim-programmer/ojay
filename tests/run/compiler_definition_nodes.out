@@ -1,0 +1,8 @@
+Shade: 100 101
+Box: {0, 0, 9} (size 24)
+Size: SMALL 1 (2)
+triple(2) = 60
+n = 2
+x + y = 7
+in push_context
+inside

@@ -211,6 +211,15 @@ class TypeTable {
   // Computes size/alignment for a struct whose fields are filled in.
   void layout_struct(Type* t);
 
+  // Forgets the backend's caches (Type::llvm_type, type_info): the table is
+  // shared by the compiler run's programs, each generated in its own LLVM context.
+  void reset_backend_caches() {
+    for (auto& t : owned_) {
+      t->llvm_type = nullptr;
+      t->type_info = nullptr;
+    }
+  }
+
   const TargetLayout& target() const { return layout_; }
   // The alignment the runtime's heap guarantees (8 on 32-bit targets, 16 on 64-bit).
   int64_t heap_align() const { return 2 * layout_.pointer_size; }

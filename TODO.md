@@ -4,10 +4,10 @@ What is implemented is documented in `README.md`; this file lists only what is n
 
 ## Language
 
-- [ ] Compiler integration: `#run,host`; intercepting a workspace made by
-      `compiler_create_workspace` from the program that made it (its messages); node types for the
-      syntax that is still `.OTHER` (struct and enum definitions, short lambdas, `#if`, `using`,
-      `push_context`, ...); `add_build_file` into the current workspace
+- [ ] Compiler integration: `#run,host` (checking the code it runs a second time, with the host's
+      `CPU` / `OS` and pointer size); intercepting several workspaces at once; node types for the
+      syntax that is still `.OTHER` (declarations of several names, parallel assignments, `..`
+      arguments, `remove`, `#asm`, backtick names, special struct members)
 - [ ] Threads: preemptive scheduling on bare metal (an RTOS; the scheduler is cooperative), wait
       timeouts measured against a clock there
 

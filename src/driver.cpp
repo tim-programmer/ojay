@@ -168,6 +168,27 @@ class Loader {
     }
   }
 
+  // Source added while compiling (add_build_string, add_build_file; see
+  // SemaOptions::load_source): returns the statements it adds to the main
+  // program (already in its top_level). Build strings' #loads / #imports
+  // are relative to `dir`.
+  std::vector<Stmt*> load_build_source(bool is_file, const std::string& text, const std::string& name, SourceLoc at,
+                                       const std::string& dir) {
+    size_t before = prog_.modules[0].top_level.size();
+    if (is_file) {
+      load_file(text, at, 0);
+    } else {
+      uint32_t id = sm_.add(name, text, at);
+      prog_.files.push_back({id, 0, name});
+      std::vector<Stmt*> stmts = parse_file(ast_, sm_, id);
+      scan(stmts, dir, 0);
+      auto& tl = prog_.modules[0].top_level;
+      tl.insert(tl.end(), stmts.begin(), stmts.end());
+    }
+    auto& tl = prog_.modules[0].top_level;
+    return std::vector<Stmt*>(tl.begin() + (long)before, tl.end());
+  }
+
  private:
   AstContext& ast_;
   SourceManager& sm_;
@@ -263,67 +284,6 @@ class Loader {
   }
 };
 
-// The workspaces made by compiler_create_workspace (ids 2, 3, ...): what
-// was added to each and its build options. The driver compiles each after
-// the program that made it.
-class Workspaces : public WorkspaceHost {
- public:
-  struct Entry {
-    std::string name, where;
-    std::vector<std::pair<bool, std::string>> sources;  // (is a file, path or text)
-    std::string output_name, output_path;
-    bool compiled = false;
-  };
-  std::vector<Entry> list;
-
-  int64_t create(const std::string& name, const std::string& where) override {
-    list.push_back(Entry{name, where, {}, "", "", false});
-    return (int64_t)list.size() + 1;
-  }
-  std::string add_string(int64_t w, const std::string& text) override {
-    return add(w, false, text, "add_build_string");
-  }
-  std::string add_file(int64_t w, const std::string& path) override {
-    if (!file_exists(path)) return "add_build_file: cannot open file '" + path + "'";
-    return add(w, true, path, "add_build_file");
-  }
-  std::string set_option(int64_t w, int option, const std::string& value) override {
-    Entry* e = find(w);
-    if (!e) return bad(w, "set_build_options");
-    if (e->compiled) return compiled(w, "set_build_options");
-    if (option == 0) {
-      if (value.find('/') != std::string::npos)
-        return "set_build_options: output_executable_name '" + value + "' has a '/' (the directory is output_path)";
-      e->output_name = value;
-    } else {
-      e->output_path = value;
-    }
-    return "";
-  }
-  std::string get_option(int64_t w, int option, std::string* value) override {
-    Entry* e = find(w);
-    if (!e) return bad(w, "get_build_options");
-    *value = option == 0 ? e->output_name : e->output_path;
-    return "";
-  }
-  Entry* find(int64_t w) { return w >= 2 && w - 2 < (int64_t)list.size() ? &list[(size_t)(w - 2)] : nullptr; }
-
- private:
-  std::string add(int64_t w, bool file, const std::string& text, const char* what) {
-    Entry* e = find(w);
-    if (!e) return bad(w, what);
-    if (e->compiled) return compiled(w, what);
-    e->sources.push_back({file, text});
-    return "";
-  }
-  static std::string bad(int64_t w, const char* what) {
-    return std::string(what) + ": " + std::to_string(w) + " is not a workspace made by compiler_create_workspace";
-  }
-  static std::string compiled(int64_t w, const char* what) {
-    return std::string(what) + ": workspace " + std::to_string(w) + " is already compiled";
-  }
-};
-
 std::string default_output(const Options& o) {
   std::string stem(llvm::sys::path::stem(o.input));
   switch (o.emit) {
@@ -334,22 +294,83 @@ std::string default_output(const Options& o) {
   return stem;
 }
 
-// Compiles one program (what `load` loads) into o.output. Returns the exit status.
-int compile_program(const Options& o, const TargetDesc& target, llvm::TargetMachine* tm_, const llvm::Triple& triple,
-                    const std::function<void(Loader&)>& load, const std::string& module_name, int64_t workspace,
-                    Workspaces& workspaces) {
-  struct TmRef {
-    llvm::TargetMachine* p;
-    llvm::TargetMachine* get() const { return p; }
-    llvm::TargetMachine* operator->() const { return p; }
-  } tm{tm_};
+// What all the compilations of one compiler run share: the target, the
+// source files and the types (so the messages of a workspace that its
+// creator intercepts point to locations and Type_Infos the creator can use).
+struct Shared {
+  const TargetDesc& target;
+  llvm::TargetMachine* tm;
+  llvm::Triple triple;
+  Options main;          // the command line's options
+  std::string main_dir;  // the main file's directory (build strings' #load / #import)
   SourceManager sm;
-  AstContext ast;
-  Program prog;
-  // (The triple's pointer size: --target may name another architecture.)
-  TypeTable types(TargetLayout{triple.isArch64Bit() ? 8 : triple.isArch32Bit() ? 4 : target.pointer_size});
+  std::unique_ptr<TypeTable> types;
+};
 
-  llvm::LLVMContext ctx;
+class Workspaces;
+
+// One program (the one on the command line, or a workspace) compiled into
+// one output file.
+class Compilation {
+ public:
+  Compilation(Shared& sh, Options o, std::string module_name, int64_t workspace, Workspaces& ws)
+      : sh_(sh), o_(std::move(o)), module_name_(std::move(module_name)), workspace_(workspace), ws_(ws) {
+    ctx_.setDiagnosticHandler(std::make_unique<DiagHandler>(&llvm_failed_, sh_.sm));
+  }
+
+  Program prog;
+
+  // Loads the program and sets up its analysis (throws CompileError).
+  void load(const std::function<void(Loader&)>& load);
+  SemaSession& sema() { return *sema_; }
+  void print_note();
+  void print_warnings_now() {
+    print_warnings(sh_.sm, prog);
+    prog.warnings.clear();
+  }
+
+  // The whole compilation; returns the exit status (errors are printed).
+  int run(const std::function<void(Loader&)>& load_program) {
+    try {
+      load(load_program);
+      sema_->run();
+    } catch (const CompileError& e) {
+      print_warnings_now();
+      print_error(sh_.sm, e);
+      print_note();
+      return 1;
+    }
+    print_warnings_now();
+    return backend();
+  }
+  // The rest of a compilation whose messages were intercepted.
+  int finish() {
+    try {
+      sema_->finish();
+    } catch (const CompileError& e) {
+      print_warnings_now();
+      print_error(sh_.sm, e);
+      print_note();
+      return 1;
+    }
+    print_warnings_now();
+    return backend();
+  }
+
+ private:
+  Shared& sh_;
+  Options o_;
+  std::string module_name_;
+  int64_t workspace_;
+  Workspaces& ws_;
+  AstContext ast_;
+  llvm::LLVMContext ctx_;
+  std::unique_ptr<llvm::Module> mod_;
+  std::unique_ptr<Loader> loader_;
+  SemaOptions so_;
+  std::unique_ptr<SemaSession> sema_;
+  bool llvm_failed_ = false, built_ = false, written_ = false, write_ok_ = true;
+
   // Errors LLVM reports while emitting code (e.g. a bad #asm instruction) fail the compilation.
   struct DiagHandler : llvm::DiagnosticHandler {
     bool* failed;
@@ -381,104 +402,252 @@ int compile_program(const Options& o, const TargetDesc& target, llvm::TargetMach
       return true;
     }
   };
-  bool llvm_failed = false;
-  ctx.setDiagnosticHandler(std::make_unique<DiagHandler>(&llvm_failed, sm));
-  std::unique_ptr<llvm::Module> mod;
 
   // Generating the code and writing the output file. They run after the
-  // frontend, or earlier, from a message loop (#run,stallable) that waits for
-  // the phases after typechecking.
-  bool built = false, written = false;
-  auto build = [&] {  // (throws CompileError)
-    built = true;
+  // frontend, or earlier, from a message loop that waits for the phases
+  // after typechecking.
+  void build() {  // (throws CompileError)
+    built_ = true;
     CodegenOptions copts;
-    copts.bounds_checks = o.bounds_checks;
-    copts.module_name = module_name;
-    copts.abi = o.abi;
+    copts.bounds_checks = o_.bounds_checks;
+    copts.module_name = module_name_;
+    copts.abi = o_.abi;
     // Match the AAPCS bare-metal ABI used by arm-none-eabi libraries.
-    copts.short_enums = target.platform == Platform::BareMetal && (triple.isARM() || triple.isThumb());
-    mod = generate_module(ctx, tm->createDataLayout(), o.triple, prog, types, sm, copts);
+    copts.short_enums = sh_.target.platform == Platform::BareMetal && (sh_.triple.isARM() || sh_.triple.isThumb());
+    mod_ = generate_module(ctx_, sh_.tm->createDataLayout(), o_.triple, prog, *sh_.types, sh_.sm, copts);
 
     // Optimization pipeline.
     llvm::LoopAnalysisManager lam;
     llvm::FunctionAnalysisManager fam;
     llvm::CGSCCAnalysisManager cgam;
     llvm::ModuleAnalysisManager mam;
-    llvm::PassBuilder pb(tm.get());
+    llvm::PassBuilder pb(sh_.tm);
     pb.registerModuleAnalyses(mam);
     pb.registerCGSCCAnalyses(cgam);
     pb.registerFunctionAnalyses(fam);
     pb.registerLoopAnalyses(lam);
     pb.crossRegisterProxies(lam, fam, cgam, mam);
-    llvm::OptimizationLevel level = o.opt_level == 0   ? llvm::OptimizationLevel::O0
-                                    : o.opt_level == 1 ? llvm::OptimizationLevel::O1
-                                    : o.opt_level == 2 ? llvm::OptimizationLevel::O2
-                                                       : llvm::OptimizationLevel::O3;
-    llvm::ModulePassManager mpm = o.opt_level == 0 ? pb.buildO0DefaultPipeline(level)
-                                                   : pb.buildPerModuleDefaultPipeline(level);
-    mpm.run(*mod, mam);
-  };
-  auto write = [&]() -> bool {  // whether the output file was written
-    written = true;
+    llvm::OptimizationLevel level = o_.opt_level == 0   ? llvm::OptimizationLevel::O0
+                                    : o_.opt_level == 1 ? llvm::OptimizationLevel::O1
+                                    : o_.opt_level == 2 ? llvm::OptimizationLevel::O2
+                                                        : llvm::OptimizationLevel::O3;
+    llvm::ModulePassManager mpm = o_.opt_level == 0 ? pb.buildO0DefaultPipeline(level)
+                                                    : pb.buildPerModuleDefaultPipeline(level);
+    mpm.run(*mod_, mam);
+  }
+  bool write() {  // whether the output file was written
+    written_ = true;
     std::error_code ec;
-    llvm::raw_fd_ostream os(o.output, ec, o.emit == Emit::Object ? llvm::sys::fs::OF_None : llvm::sys::fs::OF_Text);
+    llvm::raw_fd_ostream os(o_.output, ec, o_.emit == Emit::Object ? llvm::sys::fs::OF_None : llvm::sys::fs::OF_Text);
     if (ec) {
-      std::cerr << target.tool_name << ": cannot write '" << o.output << "': " << ec.message() << "\n";
+      std::cerr << sh_.target.tool_name << ": cannot write '" << o_.output << "': " << ec.message() << "\n";
       return false;
     }
-    if (o.emit == Emit::LLVMIR) {
-      mod->print(os, nullptr);
+    if (o_.emit == Emit::LLVMIR) {
+      mod_->print(os, nullptr);
       return true;
     }
     llvm::legacy::PassManager pm;
-    auto kind = o.emit == Emit::Assembly ? llvm::CodeGenFileType::AssemblyFile : llvm::CodeGenFileType::ObjectFile;
-    if (tm->addPassesToEmitFile(pm, os, nullptr, kind)) {
-      std::cerr << target.tool_name << ": the target cannot emit this file type\n";
+    auto kind = o_.emit == Emit::Assembly ? llvm::CodeGenFileType::AssemblyFile : llvm::CodeGenFileType::ObjectFile;
+    if (sh_.tm->addPassesToEmitFile(pm, os, nullptr, kind)) {
+      std::cerr << sh_.target.tool_name << ": the target cannot emit this file type\n";
       return false;
     }
-    pm.run(*mod);
-    if (llvm_failed) {
+    pm.run(*mod_);
+    if (llvm_failed_) {
       os.close();
-      llvm::sys::fs::remove(o.output);
+      llvm::sys::fs::remove(o_.output);
       return false;
     }
     return true;
-  };
-
-  // ---------------------------------------------------------------- frontend
-  bool write_ok = true;
-  try {
-    Loader loader(ast, sm, prog, o.import_dirs);
-    load(loader);
-    SemaOptions so;
-    llvm::Triple tr(llvm::Triple::normalize(o.triple));
-    so.cpu = tr.isX86() ? "X64" : tr.isAArch64() ? "ARM64" : tr.isARM() || tr.isThumb() ? "ARM32"
-           : tr.isRISCV() ? "RISCV32" : "X64";
-    so.os = tr.isOSLinux() ? "LINUX" : tr.isOSWindows() ? "WINDOWS" : tr.isMacOSX() ? "MACOS" : "NONE";
-    so.build_target_code = build;
-    so.write_output = [&] { return write_ok = write(); };
-    so.output_name = o.output;
-    so.workspace = workspace;
-    so.workspaces = &workspaces;
-    analyze(ast, sm, types, prog, so);
-  } catch (const CompileError& e) {
-    print_warnings(sm, prog);
-    print_error(sm, e);
-    return 1;
   }
-  print_warnings(sm, prog);
+  // What the analysis did not do of the backend.
+  int backend() {
+    if (!built_) {
+      try {
+        build();
+      } catch (const CompileError& e) {
+        print_error(sh_.sm, e);
+        return 1;
+      }
+    }
+    if (!written_) write_ok_ = write();
+    return write_ok_ ? 0 : 1;
+  }
+};
 
-  // ---------------------------------------------------------------- backend
-  if (!built) {
+// The workspaces made by compiler_create_workspace (ids 2, 3, ...): what
+// was added to each and its build options. The driver compiles each after
+// the program that made it, unless that program intercepts it: then it is
+// compiled as the interceptor asks for its messages (and finished by the
+// driver).
+class Workspaces : public WorkspaceHost {
+ public:
+  struct Entry {
+    std::string name, where;
+    std::vector<std::pair<bool, std::string>> sources;  // (is a file, path or text)
+    std::string output_name, output_path;
+    bool compiled = false;
+    bool intercepted = false;
+    std::unique_ptr<Compilation> session;  // started by the interceptor's first compiler_wait_for_message
+  };
+  std::vector<std::unique_ptr<Entry>> list;
+  Shared* shared = nullptr;
+
+  int64_t create(const std::string& name, const std::string& where) override {
+    auto e = std::make_unique<Entry>();
+    e->name = name;
+    e->where = where;
+    list.push_back(std::move(e));
+    return (int64_t)list.size() + 1;
+  }
+  std::string add_string(int64_t w, const std::string& text, SourceLoc at) override {
+    Entry* e = find(w);
+    if (e && e->session && !e->compiled) {
+      e->session->sema().add_build_string(text, at);
+      return "";
+    }
+    return add(w, false, text, "add_build_string");
+  }
+  std::string add_file(int64_t w, const std::string& path, SourceLoc at) override {
+    if (!file_exists(path)) return "add_build_file: cannot open file '" + path + "'";
+    Entry* e = find(w);
+    if (e && e->session && !e->compiled) {
+      e->session->sema().add_build_file(path, at);
+      return "";
+    }
+    return add(w, true, path, "add_build_file");
+  }
+  std::string set_option(int64_t w, int option, const std::string& value) override {
+    Entry* e = find(w);
+    if (!e) return bad(w, "set_build_options");
+    if (e->compiled) return compiled(w, "set_build_options");
+    if (e->session)
+      return "set_build_options: workspace " + std::to_string(w) + " is already being compiled (set its options "
+             "before the first compiler_wait_for_message)";
+    if (option == 0) {
+      if (value.find('/') != std::string::npos)
+        return "set_build_options: output_executable_name '" + value + "' has a '/' (the directory is output_path)";
+      e->output_name = value;
+    } else {
+      e->output_path = value;
+    }
+    return "";
+  }
+  std::string get_option(int64_t w, int option, std::string* value) override {
+    Entry* e = find(w);
+    if (!e) return bad(w, "get_build_options");
+    *value = option == 0 ? e->output_name : e->output_path;
+    return "";
+  }
+  std::string intercept(int64_t w, bool on) override {
+    Entry* e = find(w);
+    if (!e) return bad(w, on ? "compiler_begin_intercept" : "compiler_end_intercept");
+    if (on && e->compiled) return compiled(w, "compiler_begin_intercept");
+    if (on && e->session && !e->intercepted)
+      return "compiler_begin_intercept: workspace " + std::to_string(w) + " was intercepted before (and is compiled "
+             "by the driver now)";
+    e->intercepted = on;
+    return "";
+  }
+  CompilerMessage next_message(int64_t w, SourceLoc loc) override {
+    Entry* e = find(w);
+    if (!e || !e->intercepted) fail(loc, "compiler_wait_for_message: workspace ", w, " is not intercepted");
+    if (!e->session) {
+      e->session = make(w);
+      std::vector<std::pair<bool, std::string>> sources = std::move(e->sources);
+      e->sources.clear();
+      std::string label = e->name.empty() ? std::to_string(w) : e->name;
+      e->session->load([&](Loader& l) { l.load_workspace(sources, label, shared->main_dir); });
+    }
     try {
-      build();
-    } catch (const CompileError& e) {
-      print_error(sm, e);
-      return 1;
+      return e->session->sema().next_message(loc);
+    } catch (const CompileError&) {
+      e->session->print_warnings_now();
+      if (note.empty())  // (printed after the error: the interceptor's compilation fails with it)
+        note = "note: in workspace " + std::to_string(w) + (e->name.empty() ? "" : " (\"" + e->name + "\")") +
+               ", made by compiler_create_workspace at " + e->where + "\n";
+      throw;
     }
   }
-  if (!written) write_ok = write();
-  return write_ok ? 0 : 1;
+  std::string note;  // where the error an intercepted workspace's compilation failed with comes from
+
+  // Compiles (or finishes) the workspaces made so far and those they make;
+  // returns the exit status.
+  int compile_all() {
+    for (size_t i = 0; i < list.size(); ++i) {
+      Entry& e = *list[i];
+      int64_t id = (int64_t)i + 2;
+      int rc = 0;
+      if (e.session) {
+        e.intercepted = false;
+        rc = e.session->finish();
+        e.compiled = true;
+      } else {
+        e.compiled = true;
+        if (e.sources.empty()) continue;  // (nothing was added: no output)
+        std::unique_ptr<Compilation> c = make(id);
+        std::vector<std::pair<bool, std::string>> sources = e.sources;
+        std::string label = e.name.empty() ? std::to_string(id) : e.name;
+        rc = c->run([&](Loader& l) { l.load_workspace(sources, label, shared->main_dir); });
+      }
+      if (rc != 0) {
+        std::cerr << "note: in workspace " << id << (e.name.empty() ? "" : " (\"" + e.name + "\")")
+                  << ", made by compiler_create_workspace at " << e.where << "\n";
+        return rc;
+      }
+    }
+    return 0;
+  }
+
+ private:
+  Entry* find(int64_t w) { return w >= 2 && w - 2 < (int64_t)list.size() ? list[(size_t)(w - 2)].get() : nullptr; }
+  std::unique_ptr<Compilation> make(int64_t id) {
+    Entry& e = *find(id);
+    const Options& o = shared->main;
+    Options wo = o;
+    std::string name = e.output_name;
+    if (name.empty()) name = std::string(llvm::sys::path::stem(o.output)) + "_workspace" + std::to_string(id);
+    std::string dir = e.output_path.empty() ? std::string(llvm::sys::path::parent_path(o.output)) : e.output_path;
+    wo.output = (dir.empty() ? "" : dir + "/") + name + (o.emit == Emit::Object ? ".o" : o.emit == Emit::Assembly ? ".s" : ".ll");
+    return std::make_unique<Compilation>(*shared, wo, e.name.empty() ? std::to_string(id) : e.name, id, *this);
+  }
+  std::string add(int64_t w, bool file, const std::string& text, const char* what) {
+    Entry* e = find(w);
+    if (!e) return bad(w, what);
+    if (e->compiled) return compiled(w, what);
+    e->sources.push_back({file, text});
+    return "";
+  }
+  static std::string bad(int64_t w, const char* what) {
+    return std::string(what) + ": " + std::to_string(w) + " is not a workspace made by compiler_create_workspace";
+  }
+  static std::string compiled(int64_t w, const char* what) {
+    return std::string(what) + ": workspace " + std::to_string(w) + " is already compiled";
+  }
+};
+
+void Compilation::print_note() {
+  std::cerr << ws_.note;
+  ws_.note.clear();
+}
+
+void Compilation::load(const std::function<void(Loader&)>& load_program) {
+  loader_ = std::make_unique<Loader>(ast_, sh_.sm, prog, o_.import_dirs);
+  load_program(*loader_);
+  llvm::Triple tr(llvm::Triple::normalize(o_.triple));
+  so_.cpu = tr.isX86() ? "X64" : tr.isAArch64() ? "ARM64" : tr.isARM() || tr.isThumb() ? "ARM32"
+          : tr.isRISCV() ? "RISCV32" : "X64";
+  so_.os = tr.isOSLinux() ? "LINUX" : tr.isOSWindows() ? "WINDOWS" : tr.isMacOSX() ? "MACOS" : "NONE";
+  so_.build_target_code = [this] { build(); };
+  so_.write_output = [this] { return write_ok_ = write(); };
+  so_.output_name = o_.output;
+  so_.workspace = workspace_;
+  so_.workspaces = &ws_;
+  so_.load_source = [this](bool is_file, const std::string& text, const std::string& name, SourceLoc at) {
+    return loader_->load_build_source(is_file, text, name, at, sh_.main_dir);
+  };
+  sema_ = std::make_unique<SemaSession>(ast_, sh_.sm, *sh_.types, prog, so_);
 }
 
 }  // namespace
@@ -590,34 +759,17 @@ int driver_main(int argc, char** argv, const TargetDesc& target) {
     return 1;
   }
 
+  Shared shared{target, tm.get(), triple, o, std::string(llvm::sys::path::parent_path(o.input)), SourceManager(),
+                // (The triple's pointer size: --target may name another architecture.)
+                std::make_unique<TypeTable>(TargetLayout{triple.isArch64Bit() ? 8 : triple.isArch32Bit() ? 4
+                                                                                                         : target.pointer_size})};
   Workspaces workspaces;
-  std::string main_dir(llvm::sys::path::parent_path(o.input));
-  int rc = compile_program(o, target, tm.get(), triple, [&](Loader& l) { l.load_main(o.input); }, o.input, 1,
-                           workspaces);
+  workspaces.shared = &shared;
+  Compilation main(shared, o, o.input, 1, workspaces);
+  int rc = main.run([&](Loader& l) { l.load_main(o.input); });
   if (rc != 0) return rc;
   // The workspaces the program made (and those they made), each into its own file.
-  for (size_t i = 0; i < workspaces.list.size(); ++i) {
-    Workspaces::Entry& e = workspaces.list[i];
-    e.compiled = true;
-    if (e.sources.empty()) continue;  // (nothing was added: no output)
-    int64_t id = (int64_t)i + 2;
-    Options wo = o;
-    std::string name = e.output_name;
-    if (name.empty()) name = std::string(llvm::sys::path::stem(o.output)) + "_workspace" + std::to_string(id);
-    std::string dir = e.output_path.empty() ? std::string(llvm::sys::path::parent_path(o.output)) : e.output_path;
-    wo.output = (dir.empty() ? "" : dir + "/") + name + (o.emit == Emit::Object ? ".o" : o.emit == Emit::Assembly ? ".s" : ".ll");
-    std::vector<std::pair<bool, std::string>> sources = e.sources;
-    std::string label = e.name.empty() ? std::to_string(id) : e.name;
-    std::string where = e.where, wname = e.name;
-    rc = compile_program(wo, target, tm.get(), triple,
-                         [&](Loader& l) { l.load_workspace(sources, label, main_dir); }, label, id, workspaces);
-    if (rc != 0) {
-      std::cerr << "note: in workspace " << id << (wname.empty() ? "" : " (\"" + wname + "\")")
-                << ", made by compiler_create_workspace at " << where << "\n";
-      return rc;
-    }
-  }
-  return 0;
+  return workspaces.compile_all();
 }
 
 }  // namespace ojay

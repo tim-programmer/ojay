@@ -57,27 +57,13 @@ class InterpHost {
     std::unordered_map<const Node*, Type*> replaced;
   };
   virtual const TypedCode& typecheck_code(int64_t code) = 0;
-  // The message loop (`#run,stallable`): intercepting on or off, the next
-  // message (kind: Message.Kind; for TYPECHECKED the declarations, for PHASE
-  // the phase), and adding source text to the program.
-  struct CompilerMessage {
-    int kind = 0;
-    int phase = 0;
-    std::vector<Symbol*> declarations;
-    std::vector<ProcLit*> bodies;  // TYPECHECKED: the procedure bodies checked since the last one
-    // IMPORT: the module (unit index, name, main file's path); FILE: the file
-    // (SourceManager id, path) and its unit (0: the main program).
-    int unit = 0;
-    uint32_t file = 0;
-    std::string name, path;
-    // PRE_ / POST_WRITE_EXECUTABLE: the output file, and whether writing it failed.
-    std::string executable_name;
-    bool write_failed = false;
-    int64_t workspace = 1;
-  };
-  virtual void compiler_intercept(bool on, SourceLoc loc) = 0;
+  using CompilerMessage = ojay::CompilerMessage;
+  // The message loop: intercepting workspace w (the current one, from a
+  // `#run,stallable`, or one the program made) on or off, the next message,
+  // and adding source text / a file to the current workspace.
+  virtual void compiler_intercept(int64_t w, bool on, SourceLoc loc) = 0;
   virtual CompilerMessage compiler_next_message(SourceLoc loc) = 0;
-  virtual void compiler_add_build_string(const std::string& text, SourceLoc loc) = 0;
+  virtual void compiler_add_build_string(const std::string& text, bool is_file, SourceLoc loc) = 0;
   // compiler_create_workspace and the other workspaces' build strings, files
   // and options (op: 0 create, 1 current workspace, 2 add_build_string,
   // 3 add_build_file, 4 / 5 set output_executable_name / output_path); and

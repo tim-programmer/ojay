@@ -1087,16 +1087,20 @@ class Machine {
     NK_OTHER = 0, NK_LITERAL, NK_IDENT, NK_UNARY, NK_BINARY, NK_CALL, NK_CAST, NK_BLOCK, NK_DECLARATION, NK_IF,
     NK_WHILE, NK_FOR, NK_RETURN, NK_SUBSCRIPT, NK_IFX, NK_BREAK, NK_CONTINUE, NK_DEFER,
     NK_NOTE, NK_STRUCT, NK_PROCEDURE_HEADER, NK_CASE, NK_DIRECTIVE, NK_PROCEDURE_BODY, NK_TYPE_INST,
+    NK_ENUM, NK_USING, NK_PUSH_CONTEXT,
   };
   // Code_Type_Instantiation.inst_flags, Code_Declaration.flags, Code_Procedure_Header.procedure_flags.
   static constexpr u64 TI_POINTER = 1, TI_VIEW = 2, TI_FIXED = 4, TI_DYNAMIC = 8, TI_PROCEDURE = 0x10, TI_C_CALL = 0x20;
   static constexpr u64 DECL_CONSTANT = 1, DECL_UNINIT = 2, DECL_USING = 4, DECL_VARARGS = 8, DECL_BAKED = 0x10,
                        DECL_AUTO_BAKED = 0x20;
-  static constexpr u64 PH_POLY = 1, PH_MACRO = 2, PH_FOREIGN = 4, PH_C_CALL = 8, PH_COMPILER = 0x10;
+  static constexpr u64 PH_POLY = 1, PH_MACRO = 2, PH_FOREIGN = 4, PH_C_CALL = 8, PH_COMPILER = 0x10,
+                       PH_SHORT_LAMBDA = 0x20;
+  // Code_Struct.struct_flags, Code_Enum.enum_flags.
+  static constexpr u64 STRUCT_UNION = 1, ENUM_FLAGS = 1;
   // Type_Info_Tag values of Code_Literal.value_type.
   static constexpr u64 TAG_STRUCT = 7, TAG_ARRAY = 8;
   // Code_If.if_flags, Code_Case.flags.
-  static constexpr u64 IF_SWITCH = 1, IF_COMPLETE = 2, CASE_THROUGH = 1;
+  static constexpr u64 IF_SWITCH = 1, IF_COMPLETE = 2, IF_STATIC = 4, CASE_THROUGH = 1;
   static constexpr u64 OP_DEREF = 0x120;
 
   Type* node_type(const char* name) { return in_.host.code_node_type(name); }
@@ -1422,7 +1426,8 @@ class Machine {
     Type* dt = node_type("Code_Declaration");
     put_str(h, ht, "name", name, loc);
     put_u(h, ht, "procedure_flags", 4, (p->is_poly || p->poly_returns ? PH_POLY : 0) | (p->is_macro ? PH_MACRO : 0) |
-          (p->is_foreign ? PH_FOREIGN : 0) | (p->c_call ? PH_C_CALL : 0) | (p->is_compiler ? PH_COMPILER : 0), loc);
+          (p->is_foreign ? PH_FOREIGN : 0) | (p->c_call ? PH_C_CALL : 0) | (p->is_compiler ? PH_COMPILER : 0) |
+          (p->short_expr ? PH_SHORT_LAMBDA : 0), loc);
     put_notes(h, ht, "notes", p->notes, loc);
     std::vector<u64> args, rets;
     const Node* twin = checked_twin(p);
@@ -1445,8 +1450,84 @@ class Machine {
     }
     put_node_view(h, ht, "arguments", args, loc);
     put_node_view(h, ht, "returns", rets, loc);
-    if (with_body && p->body) put_u(h, ht, "body_or_null", ps_, body_node(h, p->body, code, loc), loc);
+    if (with_body && p->short_expr) {  // (a short lambda: a body of `return expression;`)
+      u64 b = new_node("Code_Procedure_Body", NK_PROCEDURE_BODY, nullptr, code, p->short_expr->loc);
+      Type* bt = node_type("Code_Procedure_Body");
+      put_u(b, bt, "header", ps_, h, loc);
+      u64 r = new_node("Code_Return", NK_RETURN, nullptr, code, p->short_expr->loc);
+      put_node_args(r, node_type("Code_Return"), "arguments_unsorted", {expr_nodes(p->short_expr, code, loc)}, loc);
+      put_u(b, bt, "block", ps_, block_node({r}, code, p->short_expr->loc), loc);
+      put_u(h, ht, "body_or_null", ps_, b, loc);
+    } else if (with_body && p->body) {
+      put_u(h, ht, "body_or_null", ps_, body_node(h, p->body, code, loc), loc);
+    }
     return h;
+  }
+
+  // A Code_Block (made for syntax that has no block of its own) of the nodes given.
+  u64 block_node(const std::vector<u64>& statements, int64_t code, SourceLoc at) {
+    u64 b = new_node("Code_Block", NK_BLOCK, nullptr, code, at);
+    put_node_view(b, node_type("Code_Block"), "statements", statements, at);
+    return b;
+  }
+  // `[] Code_Argument` member f of the struct at a, of the expression nodes given.
+  void put_node_args(u64 a, Type* t, const char* f, const std::vector<u64>& exprs, SourceLoc loc) {
+    Type* argt = node_type("Code_Argument");
+    u64 args = exprs.empty() ? 0 : heap_alloc((i64)exprs.size() * sz(argt), loc, al(argt));
+    for (size_t i = 0; i < exprs.size(); ++i) {
+      u64 ap = args + i * (u64)sz(argt);
+      std::memset(at(ap, sz(argt), loc), 0, (size_t)sz(argt));
+      put_u(ap, argt, "expression", ps_, exprs[i], loc);
+    }
+    u64 p = a + (u64)field(t, f);
+    store_u(at(p, 8, loc), 8, exprs.size());
+    store_u(at(p + 8, ps_, loc), ps_, args);
+  }
+
+  // `struct { ... }` as a Code_Struct.
+  u64 struct_node(const StructDef* s, int64_t code, SourceLoc loc) {
+    u64 a = new_node("Code_Struct", NK_STRUCT, s, code, loc);
+    Type* t = node_type("Code_Struct");
+    const Node* twin = checked_twin(s);
+    Type* defined = twin ? static_cast<const StructDef*>(twin)->struct_type : nullptr;
+    if (defined && s->params.empty() && !defined->is_poly_source)
+      put_u(a, t, "defined_type", ps_, in_.type_id(defined), loc);
+    put_u(a, t, "struct_flags", 4, s->is_union ? STRUCT_UNION : 0, loc);
+    put_notes(a, t, "notes", s->notes, loc);
+    if (!s->params.empty()) {
+      std::vector<u64> params;
+      for (const Decl* d : s->params) params.push_back(param_node(d, code, loc));
+      put_u(a, t, "arguments_block", ps_, block_node(params, code, s->loc), loc);
+    }
+    std::vector<u64> members;
+    for (const Decl* d : s->members) members.push_back(stmt_nodes(d, code, loc));
+    put_u(a, t, "block", ps_, block_node(members, code, s->loc), loc);
+    return a;
+  }
+
+  // `enum { ... }` as a Code_Enum.
+  u64 enum_node(const EnumDef* e, int64_t code, SourceLoc loc) {
+    u64 a = new_node("Code_Enum", NK_ENUM, e, code, loc);
+    Type* t = node_type("Code_Enum");
+    Type* dt = node_type("Code_Declaration");
+    const Node* twin = checked_twin(e);
+    Type* defined = twin ? static_cast<const EnumDef*>(twin)->enum_type : nullptr;
+    if (defined) put_u(a, t, "defined_type", ps_, in_.type_id(defined), loc);
+    put_u(a, t, "internal_type", ps_, expr_nodes(e->base_type, code, loc), loc);
+    put_u(a, t, "enum_type_flags", 4, e->is_flags ? ENUM_FLAGS : 0, loc);
+    put_notes(a, t, "notes", e->notes, loc);
+    std::vector<u64> members;
+    for (const EnumMemberDef& m : e->members) {
+      u64 x = new_node("Code_Declaration", NK_DECLARATION, nullptr, code, m.loc);
+      put_str(x, dt, "name", m.name, loc);
+      put_u(x, dt, "expression", ps_, expr_nodes(m.value, code, loc), loc);
+      put_u(x, dt, "flags", 4, DECL_CONSTANT, loc);
+      put_notes(x, dt, "notes", m.notes, loc);
+      if (defined) put_u(x, node_type("Code_Node"), "type", ps_, in_.type_id(defined), loc);
+      members.push_back(x);
+    }
+    put_u(a, t, "block", ps_, block_node(members, code, e->loc), loc);
+    return a;
   }
 
   u64 body_node(u64 header, const Block* body, int64_t code, SourceLoc loc) {
@@ -1606,9 +1687,10 @@ class Machine {
       case NK::PtrType: case NK::ArrType: case NK::ProcType: return type_inst_node(e, code, loc);
       case NK::ProcLit: {
         auto* p = static_cast<const ProcLit*>(e);
-        if (p->short_expr) break;  // (a short lambda: .OTHER)
         return header_node(p, p->name, code, loc, true);
       }
+      case NK::StructDef: return struct_node(static_cast<const StructDef*>(e), code, loc);
+      case NK::EnumDef: return enum_node(static_cast<const EnumDef*>(e), code, loc);
       case NK::Ifx: {
         auto* x = static_cast<const Ifx*>(e);
         u64 a = new_node("Code_If_Expression", NK_IFX, e, code, loc);
@@ -1638,8 +1720,8 @@ class Machine {
       case NK::ExprStmt: return expr_nodes(static_cast<const ExprStmt*>(s)->expr, code, loc);
       case NK::Decl: {
         auto* d = static_cast<const Decl*>(s);
-        if (d->names.size() != 1 || d->values.size() > 1 || d->is_using || d->backtick || d->is_vararg ||
-            d->is_baked || d->auto_bake || d->add_context || d->is_as || d->insert || !d->notes.empty() ||
+        if (d->names.size() != 1 || d->names[0].name.empty() || d->values.size() > 1 || d->backtick ||
+            d->is_vararg || d->is_baked || d->auto_bake || d->add_context || d->is_as || d->insert ||
             !d->place_name.empty() || d->align)
           break;
         u64 a = new_node("Code_Declaration", NK_DECLARATION, s, code, loc);
@@ -1650,7 +1732,37 @@ class Machine {
         put_str(a, t, "name", d->names[0].name, loc);
         put_u(a, t, "type_inst", ps_, expr_nodes(d->type_expr, code, loc), loc);
         if (!d->values.empty()) put_u(a, t, "expression", ps_, expr_nodes(d->values[0], code, loc), loc);
-        put_u(a, t, "flags", 4, (d->is_const ? 1 : 0) | (d->uninit ? 2 : 0), loc);
+        put_u(a, t, "flags", 4, (d->is_const ? DECL_CONSTANT : 0) | (d->uninit ? DECL_UNINIT : 0) |
+              (d->is_using ? DECL_USING : 0), loc);
+        put_notes(a, t, "notes", d->notes, loc);
+        return a;
+      }
+      case NK::StaticIf: {
+        auto* si = static_cast<const StaticIf*>(s);
+        u64 a = new_node("Code_If", NK_IF, s, code, loc);
+        Type* t = node_type("Code_If");
+        put_u(a, t, "condition", ps_, expr_nodes(si->cond, code, loc), loc);
+        put_u(a, t, "if_flags", 4, IF_STATIC, loc);
+        auto branch = [&](const std::vector<Stmt*>& stmts) {
+          std::vector<u64> st;
+          for (const Stmt* x : stmts) st.push_back(stmt_nodes(x, code, loc));
+          return block_node(st, code, stmts.empty() ? s->loc : stmts[0]->loc);
+        };
+        put_u(a, t, "then_block", ps_, branch(si->then_s), loc);
+        if (!si->else_s.empty()) put_u(a, t, "else_block", ps_, branch(si->else_s), loc);
+        return a;
+      }
+      case NK::Using: {
+        u64 a = new_node("Code_Using", NK_USING, s, code, loc);
+        put_u(a, node_type("Code_Using"), "expression", ps_, expr_nodes(static_cast<const UsingStmt*>(s)->target, code, loc), loc);
+        return a;
+      }
+      case NK::PushContext: {
+        auto* pc = static_cast<const PushContext*>(s);
+        u64 a = new_node("Code_Push_Context", NK_PUSH_CONTEXT, s, code, loc);
+        Type* t = node_type("Code_Push_Context");
+        put_u(a, t, "context_expression", ps_, expr_nodes(pc->ctx, code, loc), loc);
+        put_u(a, t, "block", ps_, stmt_nodes(pc->body, code, loc), loc);
         return a;
       }
       case NK::Assign: {
@@ -1805,7 +1917,7 @@ class Machine {
     } else {
       n.loc = loc;
     }
-    if (n.kind > NK_TYPE_INST) err(loc, "compiler_get_code: a Code_Node has kind ", n.kind, ", which is not a Code_Node.Kind");
+    if (n.kind > NK_PUSH_CONTEXT) err(loc, "compiler_get_code: a Code_Node has kind ", n.kind, ", which is not a Code_Node.Kind");
     return n;
   }
   AstContext& ast() { return in_.host.ast_context(); }
@@ -1921,6 +2033,8 @@ class Machine {
       case NK_DIRECTIVE: return directive_expr(a, n, loc);
       case NK_TYPE_INST: return type_inst_expr(a, l, loc);
       case NK_PROCEDURE_HEADER: return proc_from_header(a, n, loc);
+      case NK_STRUCT: return struct_from_node(a, n, loc);
+      case NK_ENUM: return enum_from_node(a, n, loc);
       case NK_PROCEDURE_BODY: err(loc, "compiler_get_code: a Code_Procedure_Body outside a Code_Procedure_Header (body_or_null)");
       default:
         err(loc, "compiler_get_code: a statement node (kind ", n.kind, ") where an expression is needed");
@@ -1973,7 +2087,8 @@ class Machine {
   bool is_stmt_node(u64 a, const NodeIn& n) {
     if (n.kind == NK_BLOCK || n.kind == NK_DECLARATION || n.kind == NK_IF || n.kind == NK_WHILE ||
         n.kind == NK_FOR || n.kind == NK_RETURN || n.kind == NK_BREAK || n.kind == NK_CONTINUE ||
-        n.kind == NK_DEFER || n.kind == NK_CASE || (n.kind == NK_OTHER && n.src && n.src->kind >= NK::Block))
+        n.kind == NK_DEFER || n.kind == NK_CASE || n.kind == NK_USING || n.kind == NK_PUSH_CONTEXT ||
+        (n.kind == NK_OTHER && n.src && n.src->kind >= NK::Block))
       return true;
     if (n.kind == NK_DIRECTIVE) {
       if (n.src && n.src->kind == NK::Insert) return true;
@@ -2079,7 +2194,8 @@ class Machine {
       u64 ti = get_u(x, dt, "type_inst", ps_, loc), ex = get_u(x, dt, "expression", ps_, loc);
       if (ti) d->type_expr = node_expr(ti, loc);
       if (ex) d->values.push_back(node_expr(ex, loc));
-      if (!ti && !ex) err(loc, "compiler_get_code: argument '", name, "' has neither a type_inst nor an expression");
+      if (!ti && !ex && !(flags & PH_SHORT_LAMBDA))
+        err(loc, "compiler_get_code: argument '", name, "' has neither a type_inst nor an expression");
       p->params.push_back(d);
     }
     for (u64 x : get_node_view(a, t, "returns", loc)) {
@@ -2092,6 +2208,31 @@ class Machine {
       p->returns.push_back(r);
     }
     u64 body = get_u(a, t, "body_or_null", ps_, loc);
+    if (flags & PH_SHORT_LAMBDA) {
+      // `=> expression`: a body of one `return expression;` (or the expression).
+      if (p->is_foreign || p->is_macro) err(loc, "compiler_get_code: a SHORT_LAMBDA cannot be .FOREIGN or .MACRO");
+      u64 block = body ? get_u(body, node_type("Code_Procedure_Body"), "block", ps_, loc) : 0;
+      std::vector<u64> st = block && read_node(block, loc).kind == NK_BLOCK
+                                ? get_node_view(block, node_type("Code_Block"), "statements", loc) : std::vector<u64>{};
+      if (st.size() != 1 || !st[0])
+        err(loc, "compiler_get_code: the body of a SHORT_LAMBDA must be a Code_Block of one statement (a Code_Return "
+            "of the expression)");
+      NodeIn sn = read_node(st[0], loc);
+      if (sn.kind == NK_RETURN) {
+        Type* rt = node_type("Code_Return");
+        u64 pa = st[0] + (u64)field(rt, "arguments_unsorted");
+        if (load_u(at(pa, 8, loc), 8) != 1)
+          err(loc, "compiler_get_code: the Code_Return of a SHORT_LAMBDA must have one argument");
+        u64 data = load_u(at(pa + 8, ps_, loc), ps_);
+        p->short_expr = need_expr(get_u(data, node_type("Code_Argument"), "expression", ps_, loc), loc,
+                                  "the SHORT_LAMBDA's expression");
+      } else if (is_stmt_node(st[0], sn)) {
+        err(loc, "compiler_get_code: the body of a SHORT_LAMBDA must be a Code_Return or an expression");
+      } else {
+        p->short_expr = node_expr(st[0], loc);
+      }
+      return p;
+    }
     if (body) {
       if (p->is_foreign) err(loc, "compiler_get_code: a #foreign procedure (procedure_flags .FOREIGN) has a body");
       if (read_node(body, loc).kind != NK_PROCEDURE_BODY)
@@ -2104,6 +2245,88 @@ class Machine {
       err(loc, "compiler_get_code: a Code_Procedure_Header without a body (body_or_null) that is not .FOREIGN");
     }
     return p;
+  }
+
+  // The text of each `[] *Code_Note` of member f of the struct at a.
+  std::vector<std::string> get_notes(u64 a, Type* t, const char* f, SourceLoc loc) {
+    std::vector<std::string> out;
+    for (u64 x : get_node_view(a, t, f, loc)) {
+      if (!x) continue;
+      std::string text = get_str(x, node_type("Code_Note"), "text", loc);
+      if (text.empty()) err(loc, "compiler_get_code: a Code_Note without text");
+      out.push_back(text);
+    }
+    return out;
+  }
+  // A branch of an #if (a Code_Block, which opens no scope there, or one statement) as statements.
+  std::vector<Stmt*> branch_stmts(u64 a, SourceLoc loc) {
+    std::vector<Stmt*> out;
+    if (!a) return out;
+    if (read_node(a, loc).kind == NK_BLOCK) {
+      for (u64 x : get_node_view(a, node_type("Code_Block"), "statements", loc))
+        if (Stmt* s = node_stmt(x, loc)) out.push_back(s);
+    } else if (Stmt* s = node_stmt(a, loc)) {
+      out.push_back(s);
+    }
+    return out;
+  }
+  // The Code_Declarations of Code_Block b as declarations (struct members or parameters).
+  std::vector<Decl*> block_decls(u64 b, const char* what, SourceLoc loc) {
+    std::vector<Decl*> out;
+    if (!b) return out;
+    if (read_node(b, loc).kind != NK_BLOCK) err(loc, "compiler_get_code: ", what, " must be a Code_Block");
+    for (u64 x : get_node_view(b, node_type("Code_Block"), "statements", loc)) {
+      Stmt* s = node_stmt(x, loc);
+      if (!s || s->kind != NK::Decl) err(loc, "compiler_get_code: ", what, " must hold only declarations");
+      out.push_back(static_cast<Decl*>(s));
+    }
+    return out;
+  }
+
+  // A Code_Struct as a struct definition (its #modify, which the node does
+  // not show, from the struct it was made from).
+  Expr* struct_from_node(u64 a, const NodeIn& n, SourceLoc loc) {
+    Type* t = node_type("Code_Struct");
+    auto* s = ast().make<StructDef>(n.loc);
+    s->is_union = get_u(a, t, "struct_flags", 4, loc) & STRUCT_UNION;
+    s->notes = get_notes(a, t, "notes", loc);
+    for (Decl* d : block_decls(get_u(a, t, "arguments_block", ps_, loc), "Code_Struct.arguments_block", loc)) {
+      if (d->is_const || d->is_using || d->names.size() != 1)
+        err(loc, "compiler_get_code: a struct parameter must be a variable declaration ($T: Type, $N: int)");
+      d->is_baked = true;
+      s->params.push_back(d);
+    }
+    if (s->is_union && !s->params.empty()) err(loc, "compiler_get_code: a union with parameters");
+    u64 block = get_u(a, t, "block", ps_, loc);
+    if (!block) err(loc, "compiler_get_code: Code_Struct.block is null");
+    s->members = block_decls(block, "Code_Struct.block", loc);
+    if (n.src && n.src->kind == NK::StructDef) s->modify = static_cast<const StructDef*>(n.src)->modify;
+    if (s->modify && s->params.empty()) err(loc, "compiler_get_code: a struct with #modify needs its parameters");
+    return s;
+  }
+
+  // A Code_Enum as an enum definition.
+  Expr* enum_from_node(u64 a, const NodeIn& n, SourceLoc loc) {
+    Type* t = node_type("Code_Enum");
+    Type* dt = node_type("Code_Declaration");
+    auto* e = ast().make<EnumDef>(n.loc);
+    e->is_flags = get_u(a, t, "enum_type_flags", 4, loc) & ENUM_FLAGS;
+    e->notes = get_notes(a, t, "notes", loc);
+    if (u64 bt = get_u(a, t, "internal_type", ps_, loc)) e->base_type = node_expr(bt, loc);
+    u64 block = get_u(a, t, "block", ps_, loc);
+    if (!block || read_node(block, loc).kind != NK_BLOCK) err(loc, "compiler_get_code: Code_Enum.block must be a Code_Block");
+    for (u64 x : get_node_view(block, node_type("Code_Block"), "statements", loc)) {
+      if (!x || read_node(x, loc).kind != NK_DECLARATION)
+        err(loc, "compiler_get_code: Code_Enum.block must hold only Code_Declarations (the members)");
+      EnumMemberDef m;
+      m.loc = read_node(x, loc).loc;
+      m.name = get_str(x, dt, "name", loc);
+      if (m.name.empty()) err(loc, "compiler_get_code: an enum member (Code_Declaration) without a name");
+      if (u64 v = get_u(x, dt, "expression", ps_, loc)) m.value = node_expr(v, loc);
+      m.notes = get_notes(x, dt, "notes", loc);
+      e->members.push_back(std::move(m));
+    }
+    return e;
   }
 
   Expr* need_expr(u64 a, SourceLoc loc, const char* what) {
@@ -2171,8 +2394,11 @@ class Machine {
         if (name.empty()) err(loc, "compiler_get_code: a Code_Declaration without a name");
         d->names.push_back(DeclName{name, l});
         u64 flags = get_u(a, t, "flags", 4, loc);
-        d->is_const = flags & 1;
-        d->uninit = flags & 2;
+        d->is_const = flags & DECL_CONSTANT;
+        d->uninit = flags & DECL_UNINIT;
+        d->is_using = flags & DECL_USING;
+        if (d->is_using && d->is_const) err(loc, "compiler_get_code: a Code_Declaration with both IS_CONSTANT and USING");
+        d->notes = get_notes(a, t, "notes", loc);
         u64 ti = get_u(a, t, "type_inst", ps_, loc), ex = get_u(a, t, "expression", ps_, loc);
         if (ti) d->type_expr = node_expr(ti, loc);
         if (ex) d->values.push_back(node_expr(ex, loc));
@@ -2197,6 +2423,13 @@ class Machine {
         Type* t = node_type("Code_If");
         u64 flags = get_u(a, t, "if_flags", 4, loc);
         if (flags & IF_SWITCH) return switch_stmt(a, l, flags, loc);
+        if (flags & IF_STATIC) {
+          auto* si = ast().make<StaticIf>(l, need_expr(get_u(a, t, "condition", ps_, loc), loc, "Code_If.condition"));
+          if (!get_u(a, t, "then_block", ps_, loc)) err(loc, "compiler_get_code: Code_If.then_block is null");
+          si->then_s = branch_stmts(get_u(a, t, "then_block", ps_, loc), loc);
+          si->else_s = branch_stmts(get_u(a, t, "else_block", ps_, loc), loc);
+          return si;
+        }
         Expr* c = need_expr(get_u(a, t, "condition", ps_, loc), loc, "Code_If.condition");
         Stmt* th = node_stmt(get_u(a, t, "then_block", ps_, loc), loc);
         if (!th) err(loc, "compiler_get_code: Code_If.then_block is null");
@@ -2265,6 +2498,16 @@ class Machine {
           ins->scope_target = from->scope_target;
         }
         return ins;
+      }
+      case NK_USING:
+        return ast().make<UsingStmt>(l, need_expr(get_u(a, node_type("Code_Using"), "expression", ps_, loc), loc,
+                                                  "Code_Using.expression"));
+      case NK_PUSH_CONTEXT: {
+        Type* t = node_type("Code_Push_Context");
+        Expr* c = need_expr(get_u(a, t, "context_expression", ps_, loc), loc, "Code_Push_Context.context_expression");
+        u64 b = get_u(a, t, "block", ps_, loc);
+        if (!b || read_node(b, loc).kind != NK_BLOCK) err(loc, "compiler_get_code: Code_Push_Context.block must be a Code_Block");
+        return ast().make<PushContext>(l, c, static_cast<Block*>(node_stmt(b, loc)));
       }
       case NK_CASE:
         err(loc, "compiler_get_code: a Code_Case outside a switch (the then_block of a Code_If with if_flags .SWITCH)");
@@ -2388,7 +2631,8 @@ class Machine {
         Type* defined = s->kind == SymKind::Type ? s->cv.t : nullptr;
         if (defined) notes.insert(notes.end(), defined->struct_notes.begin(), defined->struct_notes.end());
         if (defined && conc(defined)->kind == TypeKind::Struct) {
-          u64 x = new_node("Code_Struct", 19, value, 0, loc);
+          u64 x = value && value->kind == NK::StructDef ? struct_node(static_cast<StructDef*>(value), 0, loc)
+                                                        : new_node("Code_Struct", NK_STRUCT, value, 0, loc);
           put_u(x, node_type("Code_Struct"), "defined_type", ps_, in_.type_id(defined), loc);
           put_u(x, base, "type", ps_, in_.type_id(in_.T.type_t), loc);
           put_u(a, t, "expression", ps_, x, loc);
@@ -2407,7 +2651,7 @@ class Machine {
     return a;
   }
 
-  std::unordered_map<int, u64> import_messages_;     // module unit -> its Message_Import
+  std::map<std::pair<int64_t, int>, u64> import_messages_;  // (workspace, module unit) -> its Message_Import
   std::unordered_map<uint32_t, u64> file_messages_;  // source file -> its Message_File
 
   Val wait_for_message(SourceLoc loc) {
@@ -2423,6 +2667,7 @@ class Machine {
     Type* base = node_type("Message");
     put_u(a, base, "kind", 4, (u64)m.kind, loc);
     put_u(a, base, "workspace", 8, (u64)m.workspace, loc);
+    if (m.kind == 5) put_u(a, t, "error_code", 4, (u64)(uint32_t)m.error_code, loc);
     if (m.kind == 3) {
       put_u(a, t, "phase", 4, (u64)m.phase, loc);
       put_str(a, t, "executable_name", m.executable_name, loc);
@@ -2431,11 +2676,11 @@ class Machine {
     if (m.kind == 2) {
       put_str(a, t, "module_name", m.name, loc);
       put_str(a, t, "fully_pathed_filename", m.path, loc);
-      import_messages_[m.unit] = a;
+      import_messages_[{m.workspace, m.unit}] = a;
     }
     if (m.kind == 1) {
       put_str(a, t, "fully_pathed_filename", m.path, loc);
-      auto it = import_messages_.find(m.unit);
+      auto it = import_messages_.find({m.workspace, m.unit});
       if (m.unit && it != import_messages_.end()) put_u(a, t, "enclosing_import", ps_, it->second, loc);
       file_messages_[m.file] = a;
     }
@@ -3844,7 +4089,10 @@ class Machine {
       case Builtin::CodeToNodes: return code_to_nodes((int64_t)load_u(eval(a[0]).data(), 8), loc);
       case Builtin::NodesToCode: return nodes_to_code(get_ptr(eval(a[0])), loc);
       case Builtin::CompilerIntercept:
-        in_.host.compiler_intercept(load_u(eval(a[0]).data(), 1) != 0, loc);
+        {
+          int64_t w = (int64_t)get_int(eval(a[0]), a[0]->type);
+          in_.host.compiler_intercept(w, load_u(eval(a[1]).data(), 1) != 0, loc);
+        }
         return Val();
       case Builtin::CompilerWaitForMessage: return wait_for_message(loc);
       case Builtin::WorkspaceCall: {
@@ -3869,7 +4117,9 @@ class Machine {
         i64 n = (i64)load_u(v.data(), 8);
         u64 d = load_u(v.data() + 8, ps_);
         std::string text = n > 0 ? std::string((const char*)at(d, n, loc), (size_t)n) : std::string();
-        in_.host.compiler_add_build_string(text, loc);
+        bool is_file = load_u(eval(a[1]).data(), 1) != 0;
+        eval(a[2]);
+        in_.host.compiler_add_build_string(text, is_file, loc);
         return Val();
       }
       case Builtin::RawRealloc: {

@@ -10,9 +10,10 @@
 // the Code_Declaration of what it names (null for built-in names), as far as
 // the code checks there (code that uses names of a macro's caller, or is
 // otherwise incomplete, leaves the parts that do not check with a null
-// type). Kinds of syntax without a node type of their own (struct and enum
-// definitions, #if, using, push_context, ...) are Code_Node with kind .OTHER:
-// compiler_get_code gives them back unchanged. The nodes live in compile-time memory
+// type). Kinds of syntax without a node type of their own (declarations of
+// several names, parallel assignments, `..` arguments, `remove`, #asm,
+// backtick names, ...) are Code_Node with kind .OTHER: compiler_get_code
+// gives them back unchanged. The nodes live in compile-time memory
 // (allocated with the heap, never freed).
 
 #import "Basic";
@@ -46,6 +47,9 @@ Code_Node :: struct {
         DIRECTIVE        :: 22;  // Code_Directive (#run, #insert, #code, #location, ...)
         PROCEDURE_BODY   :: 23;  // Code_Procedure_Body (a procedure's body: its header and block)
         TYPE_INSTANTIATION :: 24;  // Code_Type_Instantiation (*T, []T, [N]T, [..]T, procedure types)
+        ENUM             :: 25;  // Code_Enum (enum / enum_flags definitions)
+        USING            :: 26;  // Code_Using (`using x;`)
+        PUSH_CONTEXT     :: 27;  // Code_Push_Context (`push_context c { ... }`)
     }
 
     kind: Kind;
@@ -185,8 +189,8 @@ Code_Declaration :: struct {
     name: string;
     type_inst: *Code_Node;   // the declared type, or null
     expression: *Code_Node;  // the value, or null
-    flags: Flags;
-    notes: [] *Code_Note;    // `name :: () @note { ... }`, `S :: struct @note { ... }` (in messages)
+    flags: Flags;            // (USING also for `using x := ...;` and struct members `using p: T;`)
+    notes: [] *Code_Note;    // `name :: () @note { ... }`, `S :: struct @note { ... }` (in messages), `x: int @note;`
 }
 
 Code_Note :: struct {
@@ -194,16 +198,59 @@ Code_Note :: struct {
     text: string;  // without the '@'
 }
 
-// The expression of a struct declaration in a .TYPECHECKED message.
+// `struct { ... }` / `union { ... }`, `struct ($T: Type, $N: int) { ... }`:
+// also the expression of a struct declaration in a .TYPECHECKED message.
+// The members are Code_Declarations (constants with IS_CONSTANT, `using`
+// members with USING, with their notes); `#as`, `#place`, `#align`,
+// `#insert` and anonymous members are .OTHER nodes. A #modify block is not
+// shown (compiler_get_code keeps the one of the struct the node was made from).
 Code_Struct :: struct {
     #as using base: Code_Node;
-    defined_type: *Type_Info_Struct;
+    Flags :: enum_flags u32 {
+        UNION :: 0x1;
+    }
+    defined_type: *Type_Info_Struct;  // the struct (null: polymorphic, or not typechecked)
+    block: *Code_Block;               // the members
+    arguments_block: *Code_Block;     // a polymorphic struct's parameters (Code_Declarations, .BAKED), else null
+    struct_flags: Flags;
+    notes: [] *Code_Note;             // `struct @note { ... }`
+}
+
+// `enum u8 { A; B :: 5; }` / `enum_flags { ... }`. The members are
+// Code_Declarations with IS_CONSTANT: the name, the value written (or
+// null) as expression, and the member's notes.
+Code_Enum :: struct {
+    #as using base: Code_Node;
+    Flags :: enum_flags u32 {
+        FLAGS :: 0x1;  // enum_flags
+    }
+    defined_type: *Type_Info_Enum;  // the enum (null: not typechecked)
+    internal_type: *Code_Node;      // the base type written, or null
+    block: *Code_Block;             // the members
+    enum_type_flags: Flags;
+    notes: [] *Code_Note;           // `enum @note { ... }`
+}
+
+// `using x;` (a struct variable, or an enum type). `using x := ...;` is a
+// Code_Declaration with flag USING.
+Code_Using :: struct {
+    #as using base: Code_Node;
+    expression: *Code_Node;
+}
+
+// `push_context c { ... }`.
+Code_Push_Context :: struct {
+    #as using base: Code_Node;
+    context_expression: *Code_Node;
+    block: *Code_Block;
 }
 
 // A procedure literal `(a: int, b := 2) -> int { ... }`, also the expression
 // of a procedure declaration in a .TYPECHECKED message (`type` is its
 // Type_Info_Procedure; null for a polymorphic procedure). A short lambda
-// (`(x) => x * 2`) is a Code_Node of kind .OTHER.
+// (`(x) => x * 2`) has flag SHORT_LAMBDA and a body whose block is one
+// Code_Return of the expression; its arguments may have neither type_inst
+// nor expression (`(x) => ...`).
 Code_Procedure_Header :: struct {
     #as using base: Code_Node;
     Flags :: enum_flags u32 {
@@ -212,6 +259,7 @@ Code_Procedure_Header :: struct {
         FOREIGN     :: 0x4;
         C_CALL      :: 0x8;
         COMPILER    :: 0x10;
+        SHORT_LAMBDA :: 0x20;  // ojay: `(params) => expression`
     }
     name: string;
     procedure_flags: Flags;
@@ -252,12 +300,15 @@ Code_Type_Instantiation :: struct {
 }
 
 // Also a switch, `if x == { case 1; ... case; ... }` (if_flags .SWITCH):
-// condition is x and then_block a Code_Block of Code_Case nodes.
+// condition is x and then_block a Code_Block of Code_Case nodes; and `#if`
+// (if_flags .STATIC: then_block and else_block are Code_Blocks, which open
+// no scope; `else #if` is an else_block holding the next Code_If).
 Code_If :: struct {
     #as using base: Code_Node;
     If_Flags :: enum_flags u32 {
         SWITCH   :: 0x1;  // if x == { case ...; }
         COMPLETE :: 0x2;  // if #complete x == { ... }
+        STATIC   :: 0x4;  // ojay: #if
     }
     condition: *Code_Node;
     then_block: *Code_Node;  // a Code_Block, or the one statement written
@@ -367,8 +418,9 @@ Code_Defer :: struct {
 //   code is generated), PRE_WRITE_EXECUTABLE and POST_WRITE_EXECUTABLE (around
 //   writing the output file: ojay writes an object file, executable_name is
 //   its path), then .COMPLETE.
-// Code added with add_build_string is compiled into the program (and
-// reported in turn) until ALL_TARGET_CODE_BUILT.
+// Code added with add_build_string / add_build_file is compiled into the
+// program (and reported in turn) until ALL_TARGET_CODE_BUILT. (A plain
+// top-level #run can add code too: it is compiled right after that #run.)
 //
 // Other workspaces: compiler_create_workspace makes another program, which
 // add_build_string / add_build_file (with its Workspace) fill and which is
@@ -376,7 +428,11 @@ Code_Defer :: struct {
 // Build_Options (set_build_options): output_executable_name (default: this
 // object's name and the workspace's number) plus .o (or .s / .ll), in
 // output_path (default: this object's directory). It is compiled with the
-// same target and options; it can have its own message loop.
+// same target and options; it can have its own message loop. Or the program
+// that made it intercepts it (compiler_begin_intercept(w), from any
+// compile-time code): then compiler_wait_for_message gives w's messages as
+// w is compiled, and what is added to w meanwhile is compiled before its
+// next message.
 
 Workspace :: s64;
 
@@ -439,7 +495,7 @@ Message_File :: struct {
 
 Message_Complete :: struct {
     #as using base: Message;
-    error_code: s32;  // 0
+    error_code: s32;  // 0 (an error in the workspace stops the compilation)
 }
 
 // The workspace being compiled (1: the program given on the command line).
@@ -465,25 +521,31 @@ set_build_options :: (options: Build_Options, w: Workspace) #compiler {
     __ojay_workspace_call(5, w, options.output_path);
 }
 
-// Adds a file to a workspace made by compiler_create_workspace (as if the
-// program #loaded it); a relative path is relative to the file of the call.
-add_build_file :: (path: string, w: Workspace, loc := #caller_location) #compiler {
+// Adds a file to workspace w (as if the program #loaded it, with its own
+// #loads and #imports); a relative path is relative to the file of the call.
+// For the current workspace (from a top-level #run or a message loop) the
+// file is compiled after that #run, or before the next message.
+add_build_file :: (path: string, w: Workspace = -1, loc := #caller_location) #compiler {
     full := path;
     if path.count && path[0] != #char "/" {
         dir := loc.fully_pathed_filename;
         while dir.count && dir[dir.count - 1] != #char "/"  dir.count -= 1;
         if dir.count  full = join(dir, path);
     }
-    __ojay_workspace_call(3, w, full);
+    if w < 0 || w == get_current_workspace()  __ojay_add_build_string(full, true, loc);
+    else  __ojay_workspace_call(3, w, full);
 }
 
+// Starts getting the messages of workspace w: the current one (only in a
+// top-level #run,stallable), or one this program made with
+// compiler_create_workspace (from any compile-time code; it is then
+// compiled as the messages are asked for). One workspace at a time.
 compiler_begin_intercept :: (w: Workspace, flags: u32 = 0) #compiler {
-    assert(w == get_current_workspace(), "compiler_begin_intercept: ojay intercepts only the current workspace");
-    __ojay_compiler_intercept(true);
+    __ojay_compiler_intercept(w, true);
 }
 
 compiler_end_intercept :: (w: Workspace) #compiler {
-    __ojay_compiler_intercept(false);
+    __ojay_compiler_intercept(w, false);
 }
 
 // The next message (waiting while the compiler works). After .COMPLETE there
@@ -495,7 +557,7 @@ compiler_wait_for_message :: () -> *Message #compiler {
 // Adds `source` (top-level declarations) to the program being compiled, or
 // to workspace w (one made by compiler_create_workspace).
 add_build_string :: (source: string, w: Workspace = -1, loc := #caller_location) #compiler {
-    if w < 0 || w == get_current_workspace()  __ojay_add_build_string(source, loc);
+    if w < 0 || w == get_current_workspace()  __ojay_add_build_string(source, false, loc);
     else  __ojay_workspace_call(2, w, source);
 }
 
@@ -549,6 +611,19 @@ get_children :: (node: *Code_Node) -> [] *Code_Node #compiler {
             d := cast(*Code_Declaration) node;
             add(*children, d.type_inst);
             add(*children, d.expression);
+        case .STRUCT;
+            s := cast(*Code_Struct) node;
+            add(*children, s.arguments_block);
+            add(*children, s.block);
+        case .ENUM;
+            e := cast(*Code_Enum) node;
+            add(*children, e.internal_type);
+            add(*children, e.block);
+        case .USING;  add(*children, (cast(*Code_Using) node).expression);
+        case .PUSH_CONTEXT;
+            p := cast(*Code_Push_Context) node;
+            add(*children, p.context_expression);
+            add(*children, p.block);
         case .IF;
             i := cast(*Code_If) node;
             add(*children, i.condition);

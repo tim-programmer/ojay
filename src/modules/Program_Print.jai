@@ -195,6 +195,7 @@ print_node :: (b: *String_Builder, node: *Code_Node, depth: int) #compiler {
             append(b, "}");
         case .DECLARATION;
             d := cast(*Code_Declaration) node;
+            if d.flags & .USING  append(b, "using ");
             append(b, d.name);
             if d.type_inst {
                 append(b, ": ");
@@ -205,9 +206,27 @@ print_node :: (b: *String_Builder, node: *Code_Node, depth: int) #compiler {
             }
             if d.flags & .UNINITIALIZED  append(b, "---");
             else  print_node(b, d.expression, depth);
+            print_notes(b, d.notes);
             append(b, ";");
         case .IF;
             i := cast(*Code_If) node;
+            if i.if_flags & .STATIC {
+                append(b, "#if ");
+                print_node(b, i.condition, depth);
+                append(b, " ");
+                print_statement(b, i.then_block, depth);
+                if i.else_block {
+                    else_block := i.else_block;
+                    if else_block.kind == .BLOCK {  // `else #if`
+                        statements := (cast(*Code_Block) else_block).statements;
+                        if statements.count == 1 && statements[0].kind == .IF &&
+                           (cast(*Code_If) statements[0]).if_flags & .STATIC  else_block = statements[0];
+                    }
+                    append(b, " else ");
+                    print_statement(b, else_block, depth);
+                }
+                return;
+            }
             if i.if_flags & .SWITCH {
                 append(b, ifx i.if_flags & .COMPLETE then "if #complete " else "if ");
                 print_node(b, i.condition, depth);
@@ -372,24 +391,67 @@ print_node :: (b: *String_Builder, node: *Code_Node, depth: int) #compiler {
                 }
                 print_node(b, t.array_element_type, depth);
             }
+        case .STRUCT;
+            s := cast(*Code_Struct) node;
+            append(b, ifx s.struct_flags & .UNION then "union" else "struct");
+            if s.arguments_block {
+                append(b, " (");
+                for s.arguments_block.statements {
+                    if it_index  append(b, ", ");
+                    if it.kind == .DECLARATION  print_parameter(b, cast(*Code_Declaration) it, depth);
+                    else  print_node(b, it, depth);
+                }
+                append(b, ")");
+            }
+            print_notes(b, s.notes);
+            append(b, " ");
+            if s.block  print_node(b, s.block, depth);
+            else  append(b, "{}");
+        case .ENUM;
+            e := cast(*Code_Enum) node;
+            append(b, ifx e.enum_type_flags & .FLAGS then "enum_flags" else "enum");
+            if e.internal_type {
+                append(b, " ");
+                print_node(b, e.internal_type, depth);
+            }
+            print_notes(b, e.notes);
+            append(b, " {\n");
+            if e.block {
+                for e.block.statements {
+                    indent(b, depth + 1);
+                    if it.kind == .DECLARATION {
+                        d := cast(*Code_Declaration) it;
+                        append(b, d.name);
+                        if d.expression {
+                            append(b, " :: ");
+                            print_node(b, d.expression, depth + 1);
+                        }
+                        print_notes(b, d.notes);
+                        append(b, ";");
+                    } else {
+                        print_statement(b, it, depth + 1);
+                    }
+                    append(b, "\n");
+                }
+            }
+            indent(b, depth);
+            append(b, "}");
+        case .USING;
+            append(b, "using ");
+            print_node(b, (cast(*Code_Using) node).expression, depth);
+            append(b, ";");
+        case .PUSH_CONTEXT;
+            p := cast(*Code_Push_Context) node;
+            append(b, "push_context ");
+            print_node(b, p.context_expression, depth);
+            append(b, " ");
+            print_node(b, p.block, depth);
         case .PROCEDURE_HEADER;
             h := cast(*Code_Procedure_Header) node;
             append(b, "(");
             for h.arguments {
                 if it_index  append(b, ", ");
-                if it.flags & .USING       append(b, "using ");
-                if it.flags & .BAKED       append(b, "$");
-                if it.flags & .AUTO_BAKED  append(b, "$$");
-                append(b, it.name);
-                if it.type_inst {
-                    append(b, ": ");
-                    if it.flags & .VARARGS  append(b, "..");
-                    print_node(b, it.type_inst, depth);
-                    if it.expression  append(b, " = ");
-                } else if it.expression {
-                    append(b, " := ");
-                }
-                if it.expression  print_node(b, it.expression, depth);
+                print_parameter(b, it, depth);
             }
             append(b, ")");
             if h.returns.count {
@@ -408,6 +470,15 @@ print_node :: (b: *String_Builder, node: *Code_Node, depth: int) #compiler {
             if h.procedure_flags & .FOREIGN   append(b, " #foreign");
             else if h.procedure_flags & .C_CALL  append(b, " #c_call");
             if h.procedure_flags & .COMPILER  append(b, " #compiler");
+            if h.procedure_flags & .SHORT_LAMBDA && h.body_or_null && h.body_or_null.block &&
+               h.body_or_null.block.statements.count == 1 {
+                append(b, " => ");
+                e := h.body_or_null.block.statements[0];
+                if e && e.kind == .RETURN && (cast(*Code_Return) e).arguments_unsorted.count == 1
+                    e = (cast(*Code_Return) e).arguments_unsorted[0].expression;
+                print_node(b, e, depth);
+                return;
+            }
             if h.body_or_null {
                 append(b, " ");
                 print_node(b, h.body_or_null, depth);
@@ -417,6 +488,27 @@ print_node :: (b: *String_Builder, node: *Code_Node, depth: int) #compiler {
         case;
             append(b, "<...>");  // syntax without a node type of its own
     }
+}
+
+// A parameter: `using`, `$`, `$$`, `..`, its type and default value.
+print_parameter :: (b: *String_Builder, d: *Code_Declaration, depth: int) #compiler {
+    if d.flags & .USING       append(b, "using ");
+    if d.flags & .BAKED       append(b, "$");
+    if d.flags & .AUTO_BAKED  append(b, "$$");
+    append(b, d.name);
+    if d.type_inst {
+        append(b, ": ");
+        if d.flags & .VARARGS  append(b, "..");
+        print_node(b, d.type_inst, depth);
+        if d.expression  append(b, " = ");
+    } else if d.expression {
+        append(b, " := ");
+    }
+    if d.expression  print_node(b, d.expression, depth);
+}
+
+print_notes :: (b: *String_Builder, notes: [] *Code_Note) #compiler {
+    for notes  print_to_builder(b, " @%", it.text);
 }
 
 // A statement: an expression or assignment gets its ';' (the other kinds

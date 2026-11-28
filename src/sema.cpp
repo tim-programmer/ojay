@@ -117,6 +117,58 @@ class Checker : public InterpHost {
       : ast_(ast), sm_(sm), T(types), prog_(prog), opts_(opts), interp_(types, sm, *this) {}
 
   void run() {
+    prepare();
+    // A message loop runs before the procedure bodies are checked, so they
+    // can use what it adds (add_build_string); the bodies it calls are
+    // checked when they are called, the rest after it.
+    if (stallable_.empty()) finish_checking();
+    for (auto& [stmt, sc] : stallable_) {
+      scope_ = sc;
+      in_stallable_ = true;
+      message_state_ = MessageState{};
+      check_directive_stmt(stmt);
+      in_stallable_ = false;
+      intercepting_ = false;
+      scope_ = global_;
+      compile_build_strings();  // (added after the last message it read)
+    }
+    finish_program();
+  }
+
+  // A workspace that the program that made it intercepts: the messages are
+  // asked for from outside (SemaSession::next_message).
+  bool external_started_ = false;
+  CompilerMessage external_next_message(SourceLoc loc) {
+    if (!external_started_) {
+      external_started_ = true;
+      prepare();
+      if (!stallable_.empty())
+        fail(stallable_[0].first->loc, "#run,stallable in a workspace whose messages the program that made it "
+             "intercepts (a workspace has one message loop)");
+      in_stallable_ = true;
+      intercepting_ = true;
+      message_state_ = MessageState{};
+    }
+    return compiler_next_message(loc);
+  }
+  void external_finish() {
+    if (!external_started_) {
+      run();
+      return;
+    }
+    in_stallable_ = false;
+    intercepting_ = false;
+    compile_build_strings();
+    finish_program();
+  }
+  bool external_complete() const { return message_state_.complete; }
+  void external_add(const std::string& text, bool is_file, SourceLoc loc) { compiler_add_build_string(text, is_file, loc); }
+
+ private:
+  // Everything before the message loops (#run,stallable, kept in stallable_):
+  // the declarations, resolved, and the other top-level directives, run.
+  std::vector<std::pair<Stmt*, Scope*>> stallable_;
+  void prepare() {
     universe_ = new_scope(nullptr, nullptr);
     setup_universe();
     setup_type_info();
@@ -150,38 +202,34 @@ class Checker : public InterpHost {
 
     for (size_t i = 0; i < global_order_.size(); ++i) resolve(global_order_[i]);
     // Top-level #assert and #run, in order (#run,stallable: once the rest is
-    // typechecked).
-    std::vector<std::pair<Stmt*, Scope*>> stallable;
-    for (size_t i = 0; i < top_directives_.size(); ++i) {
+    // typechecked). Code a #run adds (add_build_string / add_build_file) is
+    // compiled after it.
+    run_top_directives(0, true);
+    scope_ = global_;
+  }
+
+  // The top-level directives from index `from` on that have not run yet
+  // (#run,stallable ones into stallable_, when allowed). Code a #run adds is
+  // compiled (and its own directives run) right after it.
+  bool top_run_ = false;  // in a top-level #run (it may add code to the program)
+  void run_top_directives(size_t from, bool stallable_allowed) {
+    for (size_t i = from; i < top_directives_.size(); ++i) {
       auto [stmt, sc] = top_directives_[i];
+      if (!directives_run_.insert(stmt).second) continue;
       auto* d = static_cast<DirectiveExpr*>(static_cast<ExprStmt*>(stmt)->expr);
       if (d->name == "run" && d->stallable) {
-        stallable.push_back({stmt, sc});
+        if (!stallable_allowed) fail(d->loc, "#run,stallable cannot be added by add_build_string or add_build_file");
+        stallable_.push_back({stmt, sc});
         continue;
       }
       scope_ = sc;
+      bool was = top_run_;
+      top_run_ = d->name == "run";
       check_directive_stmt(stmt);
+      top_run_ = was;
+      if (!build_strings_.empty() && !in_stallable_) compile_build_strings(false);
     }
-    directives_done_ = top_directives_.size();
-    scope_ = global_;
-    // A message loop runs before the procedure bodies are checked, so they
-    // can use what it adds (add_build_string); the bodies it calls are
-    // checked when they are called, the rest after it.
-    if (stallable.empty()) finish_checking();
-    for (auto& [stmt, sc] : stallable) {
-      scope_ = sc;
-      in_stallable_ = true;
-      message_state_ = MessageState{};
-      check_directive_stmt(stmt);
-      in_stallable_ = false;
-      intercepting_ = false;
-      scope_ = global_;
-      compile_build_strings();  // (added after the last message it read)
-    }
-    finish_program();
   }
-
- private:
   // The end of checking: the procedure bodies not checked yet, and main.
   bool program_finished_ = false;
   void finish_program() {
@@ -1347,7 +1395,7 @@ class Checker : public InterpHost {
 
   bool in_stallable_ = false;
   bool intercepting_ = false;
-  size_t directives_done_ = 0;
+  std::unordered_set<Stmt*> directives_run_;  // the top-level directives run (or kept as message loops)
   struct MessageState {
     bool started = false;
     bool complete = false;
@@ -1358,13 +1406,34 @@ class Checker : public InterpHost {
   // PRE_WRITE_EXECUTABLE message is out (the file is written before the next
   // message), 3 written.
   int backend_stage_ = 0;
-  std::vector<std::pair<std::string, SourceLoc>> build_strings_;
+  struct BuildSource {  // (add_build_string / add_build_file)
+    bool is_file;
+    std::string text;
+    SourceLoc at;
+  };
+  std::vector<BuildSource> build_strings_;
   int build_string_count_ = 0;
 
-  void compiler_intercept(bool on, SourceLoc loc) override {
-    if (on && !in_stallable_)
-      fail(loc, "compiler_begin_intercept: only a top-level #run,stallable can intercept the compilation");
-    intercepting_ = on;
+  int64_t other_intercepted_ = 0;  // a workspace this program made, whose messages it intercepts
+  void compiler_intercept(int64_t w, bool on, SourceLoc loc) override {
+    if (w == opts_.workspace) {
+      if (on && !in_stallable_)
+        fail(loc, "compiler_begin_intercept: only a top-level #run,stallable can intercept the compilation of the "
+             "current workspace (a workspace made by compiler_create_workspace can be intercepted from any "
+             "compile-time code)");
+      if (on && other_intercepted_)
+        fail(loc, "compiler_begin_intercept: workspace ", other_intercepted_, " is intercepted (one at a time; call "
+             "compiler_end_intercept first)");
+      intercepting_ = on;
+      return;
+    }
+    if (on && (other_intercepted_ || intercepting_) && other_intercepted_ != w)
+      fail(loc, "compiler_begin_intercept: workspace ", other_intercepted_ ? other_intercepted_ : opts_.workspace,
+           " is intercepted (one at a time; call compiler_end_intercept first)");
+    std::string e = workspaces(loc).intercept(w, on);
+    if (!e.empty()) fail(loc, e);
+    if (on) other_intercepted_ = w;
+    else if (other_intercepted_ == w) other_intercepted_ = 0;
   }
 
   // The top-level declarations of the main program and its modules from
@@ -1461,9 +1530,14 @@ class Checker : public InterpHost {
   }
 
   CompilerMessage compiler_next_message(SourceLoc loc) override {
+    if (other_intercepted_) {
+      CompilerMessage m = workspaces(loc).next_message(other_intercepted_, loc);
+      m.workspace = other_intercepted_;
+      return m;
+    }
     if (!intercepting_)
-      fail(loc, "compiler_wait_for_message: call compiler_begin_intercept(get_current_workspace()) first (in a "
-           "top-level #run,stallable)");
+      fail(loc, "compiler_wait_for_message: call compiler_begin_intercept(w) first (for the current workspace, in a "
+           "top-level #run,stallable; or for a workspace made by compiler_create_workspace)");
     MessageState& st = message_state_;
     if (st.queue.empty()) {
       auto typechecked = [&](std::vector<Symbol*> decls) {
@@ -1524,8 +1598,33 @@ class Checker : public InterpHost {
       } else if (!build_strings_.empty()) {
         size_t before = global_order_.size();
         size_t files_before = prog_.files.size();
+        size_t units_before = prog_.modules.size();
         compile_build_strings();
+        // The modules imported by the new code, their files, then the program's new files.
+        for (size_t u = units_before; u < prog_.modules.size(); ++u) {
+          CompilerMessage m;
+          m.kind = 2;  // IMPORT
+          m.unit = (int)u;
+          m.name = prog_.modules[u].name;
+          m.path = "<" + m.name + ">";
+          for (size_t i = files_before; i < prog_.files.size(); ++i)
+            if (prog_.files[i].unit == (int)u) {
+              m.path = prog_.files[i].path;
+              break;
+            }
+          st.queue.push_back(m);
+          for (size_t i = files_before; i < prog_.files.size(); ++i) {
+            if (prog_.files[i].unit != (int)u) continue;
+            CompilerMessage fm;
+            fm.kind = 1;  // FILE
+            fm.unit = (int)u;
+            fm.file = prog_.files[i].id;
+            fm.path = prog_.files[i].path;
+            st.queue.push_back(fm);
+          }
+        }
         for (size_t i = files_before; i < prog_.files.size(); ++i) {
+          if (prog_.files[i].unit != 0) continue;
           CompilerMessage fm;
           fm.kind = 1;  // FILE
           fm.unit = 0;
@@ -1596,12 +1695,11 @@ class Checker : public InterpHost {
     }
     if (w == opts_.workspace)
       fail(loc, op == 2   ? "add_build_string: internal error (the current workspace)"
-                : op == 3 ? "add_build_file: the current workspace's files are the ones it #loads (add_build_file adds "
-                            "files to a workspace made by compiler_create_workspace)"
+                : op == 3 ? "add_build_file: internal error (the current workspace)"
                           : "set_build_options: the current workspace's output is given on the command line (-o); "
                             "set_build_options changes a workspace made by compiler_create_workspace");
-    std::string e = op == 2 ? workspaces(loc).add_string(w, text)
-                    : op == 3 ? workspaces(loc).add_file(w, text)
+    std::string e = op == 2 ? workspaces(loc).add_string(w, text, loc)
+                    : op == 3 ? workspaces(loc).add_file(w, text, loc)
                     : op == 4 || op == 5 ? workspaces(loc).set_option(w, op - 4, text)
                                          : cat("internal error: workspace operation ", op);
     if (!e.empty()) fail(loc, e);
@@ -1629,48 +1727,85 @@ class Checker : public InterpHost {
     return slash == std::string::npos ? std::string() : path.substr(0, slash);
   }
 
-  void compiler_add_build_string(const std::string& text, SourceLoc loc) override {
-    if (!in_stallable_) fail(loc, "add_build_string: only a top-level #run,stallable can add code to the program");
-    if (message_state_.complete) fail(loc, "add_build_string: the compilation is complete (after .COMPLETE)");
+  void compiler_add_build_string(const std::string& text, bool is_file, SourceLoc loc) override {
+    const char* what = is_file ? "add_build_file" : "add_build_string";
+    if (!in_stallable_ && !top_run_)
+      fail(loc, what, ": only a top-level #run (or a message loop, #run,stallable) can add code to the current "
+           "workspace");
+    if (message_state_.complete) fail(loc, what, ": the compilation is complete (after .COMPLETE)");
     if (backend_stage_ > 0)
-      fail(loc, "add_build_string: the program's code is already generated (after the ALL_TARGET_CODE_BUILT phase)");
-    build_strings_.push_back({text, loc});
+      fail(loc, what, ": the program's code is already generated (after the ALL_TARGET_CODE_BUILT phase)");
+    build_strings_.push_back({is_file, text, loc});
   }
 
-  // Compiles the build strings added so far as top-level code of the main
-  // program (its declarations are resolved and checked like the others).
-  void compile_build_strings() {
-    if (build_strings_.empty()) return;
-    std::vector<std::pair<std::string, SourceLoc>> strings = std::move(build_strings_);
-    build_strings_.clear();
-    ContextGuard guard(*this);
-    ComptimeMode mode(*this, false, nullptr, false);
-    std::vector<MacroCtx> saved_macros = std::move(macros_);
-    macros_.clear();
-    proc_ = nullptr;
-    loops_.clear();
-    for (auto& [text, at] : strings) {
-      std::string name = cat("<build string ", ++build_string_count_, " from ", sm_.describe(at), ">");
-      uint32_t id = sm_.add(name, text, at);
-      prog_.files.push_back({id, 0, name});  // (a file of the main program: a .FILE message)
-      std::vector<Stmt*> stmts = parse_source_stmts(ast_, sm_, id, true);
-      scope_ = global_;
-      size_t before = global_order_.size();
-      collect(stmts, false);
-      auto& tl = prog_.modules[0].top_level;
-      tl.insert(tl.end(), stmts.begin(), stmts.end());
-      for (size_t i = before; i < global_order_.size(); ++i) resolve(global_order_[i]);
-      for (; directives_done_ < top_directives_.size(); ++directives_done_) {
-        auto [stmt, sc] = top_directives_[directives_done_];
-        auto* d = static_cast<DirectiveExpr*>(static_cast<ExprStmt*>(stmt)->expr);
-        if (d->name == "run" && d->stallable) fail(d->loc, "#run,stallable cannot be added by add_build_string");
-        scope_ = sc;
-        check_directive_stmt(stmt);
+  // Compiles the build strings and files added so far as top-level code of
+  // the main program (its declarations are resolved and checked like the
+  // others; the modules it imports are added).
+  void compile_build_strings(bool check_bodies = true) {
+    while (!build_strings_.empty()) {
+      std::vector<BuildSource> sources = std::move(build_strings_);
+      build_strings_.clear();
+      ContextGuard guard(*this);
+      ComptimeMode mode(*this, false, nullptr, false);
+      std::vector<MacroCtx> saved_macros = std::move(macros_);
+      macros_.clear();
+      proc_ = nullptr;
+      loops_.clear();
+      for (auto& [is_file, text, at] : sources) {
+        size_t before = global_order_.size();
+        size_t units_before = prog_.modules.size();
+        std::vector<Stmt*> stmts;
+        if (opts_.load_source) {
+          std::string name = is_file ? text : cat("<build string ", ++build_string_count_, " from ", sm_.describe(at), ">");
+          stmts = opts_.load_source(is_file, text, name, at);
+        } else {
+          if (is_file) fail(at, "add_build_file: this compilation cannot load files");
+          std::string name = cat("<build string ", ++build_string_count_, " from ", sm_.describe(at), ">");
+          uint32_t id = sm_.add(name, text, at);
+          prog_.files.push_back({id, 0, name});  // (a file of the main program: a .FILE message)
+          stmts = parse_source_stmts(ast_, sm_, id, true);
+          auto& tl = prog_.modules[0].top_level;
+          tl.insert(tl.end(), stmts.begin(), stmts.end());
+        }
+        size_t directives_before = top_directives_.size();
+        add_units(units_before);
+        scope_ = global_;
+        collect(stmts, false);
+        for (size_t i = before; i < global_order_.size(); ++i) resolve(global_order_[i]);
+        run_top_directives(directives_before, false);
+        scope_ = global_;
+        if (!in_stallable_ && check_bodies) finish_checking();
       }
-      scope_ = global_;
-      if (!in_stallable_) finish_checking();
+      macros_ = std::move(saved_macros);
     }
-    macros_ = std::move(saved_macros);
+  }
+
+  // The modules (prog_.modules[from..]) that code added while compiling
+  // imports: their scopes and declarations, as at the start.
+  void add_units(size_t from) {
+    if (from >= prog_.modules.size()) return;
+    for (size_t i = from; i < prog_.modules.size(); ++i) {
+      auto& m = prog_.modules[i];
+      m.scope = new_scope(universe_, nullptr);
+      m.scope->is_module = true;
+      if (m.kind == ModuleUnit::Kind::Builtin) add_module_builtins(m.scope, m.name);
+    }
+    for (size_t i = from; i < prog_.modules.size(); ++i)
+      if (prog_.modules[i].kind == ModuleUnit::Kind::Builtin) add_module_source(prog_.modules[i].scope, prog_.modules[i].name);
+    Scope* saved = scope_;
+    for (size_t i = prog_.modules.size(); i-- > from;) {
+      if (prog_.modules[i].kind == ModuleUnit::Kind::Builtin) continue;
+      scope_ = prog_.modules[i].scope;
+      scope_->imports.push_back(preload_);
+      scope_->imports.push_back(core_);
+      collect(prog_.modules[i].top_level, false);
+      auto& im = scope_->imports;
+      std::erase(im, preload_);
+      std::erase(im, core_);
+      im.push_back(preload_);
+      im.push_back(core_);
+    }
+    scope_ = saved;
   }
 
   // ------------------------------------------------------------------ symbol resolution
@@ -3257,7 +3392,8 @@ class Checker : public InterpHost {
                            "Code_Return", "Code_Break_Continue", "Code_Defer", "Code_Note", "Code_Struct",
                            "Code_Procedure_Header", "Code_Struct_Literal_Info", "Code_Array_Literal_Info",
                            "Code_Case", "Code_Directive", "Code_Directive_Insert", "Code_Directive_Assert",
-                           "Code_Procedure_Body", "Code_Type_Instantiation", "Message", "Message_Typechecked", "Message_Phase",
+                           "Code_Procedure_Body", "Code_Type_Instantiation", "Code_Enum", "Code_Using",
+                           "Code_Push_Context", "Message", "Message_Typechecked", "Message_Phase",
                            "Message_Import", "Message_File", "Message_Complete"}) {
       Found f = find(tn, loc);
       if (!f.sym || f.sym->kind != SymKind::Type) fail(loc, "internal error: module Compiler has no '", tn, "'");
@@ -7480,9 +7616,10 @@ class Checker : public InterpHost {
         return T.void_ptr;
       }
       case Builtin::CompilerIntercept: {
-        auto& a = positional(c, 1, 1, "__ojay_compiler_intercept");
+        auto& a = positional(c, 2, 2, "__ojay_compiler_intercept");
         if (!comptime_) fail(c->loc, "compiler_begin_intercept only runs at compile time");
-        check_value(a[0], T.bool_t);
+        check_value(a[0], T.s64);
+        check_value(a[1], T.bool_t);
         return T.void_t;
       }
       case Builtin::CompilerWaitForMessage: {
@@ -7507,10 +7644,11 @@ class Checker : public InterpHost {
         return T.string_t;
       }
       case Builtin::AddBuildString: {
-        auto& a = positional(c, 2, 2, "__ojay_add_build_string");
+        auto& a = positional(c, 3, 3, "__ojay_add_build_string");
         if (!comptime_) fail(c->loc, "add_build_string only runs at compile time");
         check_value(a[0], T.string_t);
-        check_value(a[1], nullptr);
+        check_value(a[1], T.bool_t);
+        check_value(a[2], nullptr);
         return T.void_t;
       }
       case Builtin::CodeToNodes:
@@ -7684,9 +7822,28 @@ class Checker : public InterpHost {
 
 }  // namespace
 
+struct SemaSession::Impl {
+  Checker c;
+  Impl(AstContext& ast, SourceManager& sm, TypeTable& types, Program& prog, const SemaOptions& opts)
+      : c(ast, sm, types, prog, opts) {}
+};
+
+SemaSession::SemaSession(AstContext& ast, SourceManager& sm, TypeTable& types, Program& prog, const SemaOptions& opts)
+    : impl_(std::make_unique<Impl>(ast, sm, types, prog, opts)) {}
+SemaSession::~SemaSession() = default;
+void SemaSession::run() { impl_->c.run(); }
+CompilerMessage SemaSession::next_message(SourceLoc loc) { return impl_->c.external_next_message(loc); }
+void SemaSession::add_build_string(const std::string& text, SourceLoc loc) {
+  impl_->c.external_add(text, false, loc);
+}
+void SemaSession::add_build_file(const std::string& path, SourceLoc loc) {
+  impl_->c.external_add(path, true, loc);
+}
+void SemaSession::finish() { impl_->c.external_finish(); }
+bool SemaSession::complete() const { return impl_->c.external_complete(); }
+
 void analyze(AstContext& ast, SourceManager& sm, TypeTable& types, Program& prog, const SemaOptions& opts) {
-  Checker c(ast, sm, types, prog, opts);
-  c.run();
+  SemaSession(ast, sm, types, prog, opts).run();
 }
 
 }  // namespace ojay

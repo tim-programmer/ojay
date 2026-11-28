@@ -702,7 +702,8 @@ Implemented:
     `Message_Import`, `Message_File`, `Message_Typechecked`,
     `Message_Phase`, `Message_Complete`) and workspaces
     (`compiler_create_workspace`, `add_build_file`, `Build_Options`,
-    `get_build_options`, `set_build_options`); see "Metaprogramming".
+    `get_build_options`, `set_build_options`, and intercepting another
+    workspace's messages); see "Metaprogramming".
     Program_Print (`src/modules/Program_Print.jai`): `print_expression`,
     `expression_to_string`, `operator_to_string`.
   * POSIX (all Jai, `src/modules/POSIX.jai`; Linux on x86-64 and AArch64,
@@ -1500,13 +1501,29 @@ add :: (a: $T, b: T) -> T #modify { if T == s16  T = s64; return true; } { retur
   `.C_CALL` / `.COMPILER`, `arguments` and `returns` as `Code_Declaration`s
   (an argument's `flags` say `.USING`, `.VARARGS`, `.BAKED` for `$x`,
   `.AUTO_BAKED` for `$$x`; its default value is the `expression`) and
-  `body_or_null`, a `Code_Procedure_Body` with its `header` and `block`).
+  `body_or_null`, a `Code_Procedure_Body` with its `header` and `block`;
+  a short lambda `(x) => x * 2` has the ojay flag `.SHORT_LAMBDA` and a body
+  whose block is one `Code_Return` of the expression, and its arguments may
+  have neither `type_inst` nor `expression`),
+  `Code_Struct` for `struct { ... }` / `union { ... }` (`block`: the
+  members, as `Code_Declaration`s with `.IS_CONSTANT` for constants,
+  `.USING` for `using` members and their `notes`; `arguments_block`: a
+  polymorphic struct's parameters; `struct_flags` `.UNION`, `notes`,
+  `defined_type`), `Code_Enum` for `enum` / `enum_flags` (`internal_type`,
+  `enum_type_flags` `.FLAGS`, `notes`, `defined_type`, and a `block` of
+  `Code_Declaration`s: each member's name, the value written as
+  `expression`, its notes), `#if` as a `Code_If` with the ojay flag
+  `.STATIC` (its branches are `Code_Block`s, which open no scope there;
+  `else #if` is an `else_block` holding the next `Code_If`), `Code_Using`
+  for `using x;` (`using x := ...;` is a `Code_Declaration` with `.USING`)
+  and `Code_Push_Context` (`context_expression`, `block`).
   What the nodes do not show (`#foreign`'s library, `#modify`,
-  `#program_export`, ...) `compiler_get_code` takes from the procedure the
-  header was made from. Other syntax (struct and enum definitions, short
-  lambdas `(x) => x * 2`, `#if`, `using`, `push_context`, ...) is a
-  `Code_Node` of kind `.OTHER`, which `compiler_get_code` gives back
-  unchanged.
+  `#program_export`, ...) `compiler_get_code` takes from the procedure or
+  struct the header was made from. The remaining syntax (declarations of
+  several names, parallel assignments, `..` arguments, `remove`, `#asm`,
+  backtick names, `#as` / `#place` / `#align` / `#insert` / anonymous struct
+  members) is a `Code_Node` of kind `.OTHER`, which `compiler_get_code`
+  gives back unchanged.
   `get_children(node)` lists a node's children. The nodes are typechecked
   where the code was written: each has its `type` (constants their default
   type: `s64`, `float32`), and an identifier's `resolved_declaration` is the
@@ -1552,12 +1569,19 @@ add :: (a: $T, b: T) -> T #modify { if T == s16  T = s64; return true; } { retur
     the message loop has not added yet waits for it, and the bodies still
     waiting when a round adds nothing are checked then (and reported, with
     another `TYPECHECKED_ALL_WE_CAN`).
-    `add_build_string(source)` adds top-level code to the program; it is
-    compiled before the next message and reported in the next `.FILE` (its
-    `<build string N from ...>` file) and `.TYPECHECKED`, so procedure bodies
-    can use what a metaprogram generates
+    `add_build_string(source)` adds top-level code to the program, and
+    `add_build_file(path)` a file (relative to the file of the call); either
+    is compiled before the next message and reported in the next `.IMPORT`s
+    (for the modules it imports that were not imported yet), `.FILE`s (its
+    `<build string N from ...>` file, or the file and what it `#load`s) and
+    `.TYPECHECKED`, so procedure bodies can use what a metaprogram generates
     (a test runner for the `@test` procedures, a serializer per
-    `@serialize` struct);
+    `@serialize` struct). Both also work in a plain top-level `#run`: the
+    code is compiled right after that `#run`. Their `#import` and `#load`
+    work as in any file (a build string's are relative to the main
+    program's directory); a module that adds to the `Context`
+    (`#add_context`) can only be imported that way before the context is
+    first used;
   * once a round adds nothing: the rest of the program is checked and its
     code generated, `.PHASE` `ALL_TARGET_CODE_BUILT`; then
     `PRE_WRITE_EXECUTABLE` and, after the output file is written,
@@ -1568,8 +1592,8 @@ add :: (a: $T, b: T) -> T #modify { if T == s16  T = s64; return true; } { retur
 
   A loop that stops reading early leaves the rest to the compiler, which
   then generates and writes the program as usual. Differences from Jai:
-  the message loop intercepts only the current workspace; `#run,host` is
-  not supported.
+  a program intercepts one workspace at a time; `#run,host` is not
+  supported.
 * Workspaces: `compiler_create_workspace(name)` (in any compile-time code)
   makes another program, which `add_build_string(source, w)` and
   `add_build_file(path, w)` fill (a relative path is relative to the file
@@ -1585,6 +1609,39 @@ add :: (a: $T, b: T) -> T #modify { if T == s16  T = s64; return true; } { retur
   for the program on the command line and the workspace's number inside
   one (which can have its own message loop). An error in a workspace is
   reported with the place that created it.
+* Intercepting a workspace from the program that made it: after
+  `compiler_begin_intercept(w)` (from any compile-time code, typically a
+  plain `#run`, as in Jai's build programs), `compiler_wait_for_message()`
+  gives workspace `w`'s messages (`message.workspace` is `w`), in the order
+  described above, while `w` is compiled: the first message starts its
+  compilation, and each one after that continues it. `add_build_string(s,
+  w)` and `add_build_file(path, w)` add code to it, compiled before its
+  next message, so a metaprogram can generate code from the declarations
+  of the program it builds. `w` is still compiled into its own object file
+  (`PRE_WRITE_EXECUTABLE` / `POST_WRITE_EXECUTABLE` give its name). Its
+  messages point to the compiler's own data: its `Type_Info`s are the ones
+  the metaprogram sees (`proc.argument_types[0] == type_info(s32)`), and
+  its `Code_Node`s work like the current workspace's. A loop that ends
+  early (`compiler_end_intercept`) leaves the rest to the compiler, which
+  finishes `w` after the current program, with what was added meanwhile.
+  An error in `w` stops the compilation (reported with the place that made
+  `w`). One workspace is intercepted at a time; `w` cannot have a message
+  loop of its own then, and its build options must be set before its first
+  message.
+
+  ```jai
+  #run {
+      w := compiler_create_workspace("Target");
+      compiler_begin_intercept(w);
+      add_build_file("main.jai", w);
+      while true {
+          message := compiler_wait_for_message();
+          if message.kind == .TYPECHECKED { ... add_build_string(generated, w); ... }
+          if message.kind == .COMPLETE  break;
+      }
+      compiler_end_intercept(w);
+  }
+  ```
 
   ```jai
   #run {

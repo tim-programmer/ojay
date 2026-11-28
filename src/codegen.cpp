@@ -2678,6 +2678,7 @@ class CodeGen {
 std::unique_ptr<llvm::Module> generate_module(llvm::LLVMContext& ctx, const llvm::DataLayout& dl,
                                               const std::string& triple, Program& prog, TypeTable& types,
                                               const SourceManager& sm, const CodegenOptions& opts) {
+  types.reset_backend_caches();
   CodeGen cg(ctx, dl, triple, prog, types, sm, opts);
   return cg.run();
 }

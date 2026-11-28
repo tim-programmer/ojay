@@ -128,18 +128,45 @@ struct Program {
   std::vector<std::unique_ptr<Symbol>> symbols;
 };
 
+// A message of the message loop (module Compiler's Message; kind:
+// Message.Kind; for TYPECHECKED the declarations, for PHASE the phase).
+struct CompilerMessage {
+  int kind = 0;
+  int phase = 0;
+  std::vector<Symbol*> declarations;
+  std::vector<ProcLit*> bodies;  // TYPECHECKED: the procedure bodies checked since the last one
+  // IMPORT: the module (unit index, name, main file's path); FILE: the file
+  // (SourceManager id, path) and its unit (0: the main program).
+  int unit = 0;
+  uint32_t file = 0;
+  std::string name, path;
+  // PRE_ / POST_WRITE_EXECUTABLE: the output file, and whether writing it failed.
+  std::string executable_name;
+  bool write_failed = false;
+  int64_t workspace = 1;
+  int error_code = 0;  // COMPLETE
+};
+
 // The workspaces a metaprogram creates (compiler_create_workspace): each is
 // another program, compiled by the driver into its own object file after the
-// current one. Ids start at 1 (the program on the command line); a method
-// returns an error message (empty: done).
+// current one, or while the program that made it intercepts its messages
+// (compiler_begin_intercept(w)). Ids start at 1 (the program on the command
+// line); a method returns an error message (empty: done).
 struct WorkspaceHost {
   virtual ~WorkspaceHost() = default;
   virtual int64_t create(const std::string& name, const std::string& where) = 0;
-  virtual std::string add_string(int64_t w, const std::string& text) = 0;
-  virtual std::string add_file(int64_t w, const std::string& path) = 0;
+  // Adding to a workspace: before its compilation starts, or while it is
+  // intercepted (then compiled before its next message).
+  virtual std::string add_string(int64_t w, const std::string& text, SourceLoc at) = 0;
+  virtual std::string add_file(int64_t w, const std::string& path, SourceLoc at) = 0;
   // Build options: 0 output_executable_name, 1 output_path.
   virtual std::string set_option(int64_t w, int option, const std::string& value) = 0;
   virtual std::string get_option(int64_t w, int option, std::string* value) = 0;
+  // Interception by the program that made workspace w: on starts its
+  // compilation (when the first message is asked for), whose messages
+  // next_message then gives one by one; off leaves the rest to the driver.
+  virtual std::string intercept(int64_t w, bool on) = 0;
+  virtual CompilerMessage next_message(int64_t w, SourceLoc loc) = 0;
 };
 
 struct SemaOptions {
@@ -158,10 +185,40 @@ struct SemaOptions {
   std::string output_name;
   int64_t workspace = 1;              // the workspace being compiled (get_current_workspace)
   WorkspaceHost* workspaces = nullptr;  // compiler_create_workspace and its build options
+  // Loads source added while compiling (add_build_string, add_build_file):
+  // a file (`text` its path) or text (named `name`), with the #loads and
+  // #imports in it, into `prog` (new files and modules are appended to
+  // prog.files / prog.modules); returns its top-level statements, which go
+  // into the main program. Relative paths are relative to the main program's
+  // directory (a file's own #loads: to its directory).
+  std::function<std::vector<Stmt*>(bool is_file, const std::string& text, const std::string& name, SourceLoc at)>
+      load_source;
 };
 
-// Runs semantic analysis over `prog`. Throws CompileError on the first error.
-// Text inserted with `#insert` is registered with `sm` as a new source file.
+// Semantic analysis of `prog`. Throws CompileError on the first error. Text
+// inserted with `#insert` is registered with `sm` as a new source file.
+class SemaSession {
+ public:
+  SemaSession(AstContext& ast, SourceManager& sm, TypeTable& types, Program& prog, const SemaOptions& opts);
+  ~SemaSession();
+  // All of it.
+  void run();
+  // A workspace intercepted by the program that made it: the first message
+  // checks the declarations (as far as `run` does before a message loop),
+  // each one after that compiles what was added since; `finish` does the
+  // rest of the analysis (the driver then builds and writes what is left).
+  CompilerMessage next_message(SourceLoc loc);
+  void add_build_string(const std::string& text, SourceLoc loc);
+  void add_build_file(const std::string& path, SourceLoc loc);
+  void finish();
+  bool complete() const;  // COMPLETE was given
+
+  struct Impl;
+
+ private:
+  std::unique_ptr<Impl> impl_;
+};
+
 void analyze(AstContext& ast, SourceManager& sm, TypeTable& types, Program& prog, const SemaOptions& opts);
 
 }  // namespace ojay
