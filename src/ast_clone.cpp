@@ -142,6 +142,7 @@ class Cloner {
         auto* n = ast_.make<DirectiveExpr>(e->loc, d->name, expr(d->operand));
         n->insert_scope = d->insert_scope;
         n->stallable = d->stallable;
+        n->host = d->host;
         n->scope_target = expr(d->scope_target);
         n->module_id = d->module_id;
         n->message = expr(d->message);

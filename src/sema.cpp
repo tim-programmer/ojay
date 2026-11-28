@@ -111,10 +111,40 @@ struct CodeEntry {
   int macro_id = 0;  // the expansion it was written in (0: none)
 };
 
+struct HostSide;
+
+// The machine the compiler runs on, as CPU_Tag / Operating_System_Tag names
+// (#run,host code is checked and run with them).
+const char* host_cpu() {
+#if defined(__x86_64__) || defined(_M_X64)
+  return "X64";
+#elif defined(__aarch64__) || defined(_M_ARM64)
+  return "ARM64";
+#elif defined(__arm__)
+  return "ARM32";
+#elif defined(__riscv)
+  return "RISCV32";
+#else
+  return "X64";
+#endif
+}
+const char* host_os() {
+#if defined(__linux__)
+  return "LINUX";
+#elif defined(__APPLE__)
+  return "MACOS";
+#elif defined(_WIN32)
+  return "WINDOWS";
+#else
+  return "NONE";
+#endif
+}
+
 class Checker : public InterpHost {
  public:
   Checker(AstContext& ast, SourceManager& sm, TypeTable& types, Program& prog, const SemaOptions& opts)
       : ast_(ast), sm_(sm), T(types), prog_(prog), opts_(opts), interp_(types, sm, *this) {}
+  ~Checker() override;
 
   void run() {
     prepare();
@@ -169,6 +199,16 @@ class Checker : public InterpHost {
   // the declarations, resolved, and the other top-level directives, run.
   std::vector<std::pair<Stmt*, Scope*>> stallable_;
   void prepare() {
+    declare_program();
+    for (size_t i = 0; i < global_order_.size(); ++i) resolve(global_order_[i]);
+    // Top-level #assert and #run, in order (#run,stallable: once the rest is
+    // typechecked). Code a #run adds (add_build_string / add_build_file) is
+    // compiled after it.
+    run_top_directives(0, true);
+    scope_ = global_;
+  }
+  // The scopes and the declarations of every unit (top-level #if decided).
+  void declare_program() {
     universe_ = new_scope(nullptr, nullptr);
     setup_universe();
     setup_type_info();
@@ -198,13 +238,6 @@ class Checker : public InterpHost {
       im.push_back(preload_);
       im.push_back(core_);
     }
-    scope_ = global_;
-
-    for (size_t i = 0; i < global_order_.size(); ++i) resolve(global_order_[i]);
-    // Top-level #assert and #run, in order (#run,stallable: once the rest is
-    // typechecked). Code a #run adds (add_build_string / add_build_file) is
-    // compiled after it.
-    run_top_directives(0, true);
     scope_ = global_;
   }
 
@@ -1351,6 +1384,7 @@ class Checker : public InterpHost {
   // As an expression, the result becomes the constant value of the #run; as
   // a statement, it is run for its side effects and its value is discarded.
   Type* check_run(DirectiveExpr* d, Type* hint, bool statement) {
+    if (d->host && !host_mode_ && !host_is_target()) return check_host_run(d, hint, statement);
     Type* t;
     {
       ComptimeMode mode(*this, true, nullptr, true);
@@ -1379,6 +1413,248 @@ class Checker : public InterpHost {
     want_const_procs(d->cv);
     if (d->cv.kind == ConstValue::None) fail(d->loc, "#run expression does not produce a value");
     return t;
+  }
+
+
+  // ------------------------------------------------------------------ #run,host
+
+  // `#run,host expr`: checked and run in a second check of the program (a
+  // HostSide), made with the host's settings: its CPU and OS, and its own
+  // type table laid out for the host's pointer size. Where host and target
+  // are the same it is a plain #run. The host's check sees the program's
+  // declarations (top-level #if decided for the host) but checks only what
+  // the code reaches; the result comes back by value when the target has the
+  // same type (numbers, bools, strings, enums, and fixed arrays and structs
+  // of them).
+  bool host_mode_ = false;  // this is the host's check
+  std::unique_ptr<HostSide> host_;
+  std::unordered_map<const Type*, SourceLoc> def_locs_;  // a struct, enum or distinct type -> its definition
+
+  bool host_is_target() const {
+    return opts_.cpu == host_cpu() && opts_.os == host_os() && T.target().pointer_size == (int)sizeof(void*);
+  }
+  static std::string host_note() {
+    return cat("in #run,host (checked and run again with the host's settings: CPU .", host_cpu(), ", OS .",
+               host_os(), ", ", sizeof(void*), "-byte pointers)");
+  }
+
+  HostSide& host_side();
+
+  // The host's check: its scopes and declarations, nothing resolved yet.
+  void prepare_host() {
+    host_mode_ = true;
+    declare_program();
+  }
+  // The scope a #run,host written at `site` (in the target's sources) is
+  // checked in: its file's.
+  Scope* host_site_scope(SourceLoc site) {
+    SourceLoc l = site;
+    for (int guard = 0; guard < 1000; ++guard) {
+      for (auto& f : prog_.files)
+        if (f.id == l.file) {
+          scope_ = prog_.modules[(size_t)f.unit].scope;
+          Scope* fs = file_scope_for(l.file);
+          return fs;
+        }
+      if (l.file < sm_.count() && sm_.get(l.file).origin.line != 0) l = sm_.get(l.file).origin;
+      else break;
+    }
+    return global_;
+  }
+  // Checks the operand `x` (in this host check) and returns its type.
+  Type* host_check(Expr*& x, SourceLoc site, Type* hint, bool statement, bool speculative) {
+    ContextGuard guard(*this);
+    Scope* sc = host_site_scope(site);
+    scope_ = sc;
+    proc_ = nullptr;
+    loops_.clear();
+    macros_.clear();
+    defer_depth_ = 0;
+    push_depth_ = 0;
+    bool saved_speculative = speculative_;
+    speculative_ = speculative;
+    struct Restore {
+      bool& b;
+      bool v;
+      ~Restore() { b = v; }
+    } restore_speculative{speculative_, saved_speculative};
+    ComptimeMode mode(*this, true, nullptr, true);
+    Type* t;
+    if (statement) {
+      t = check(x, nullptr);
+      if (t->is_untyped()) default_untyped(x);
+    } else {
+      t = check_rv(x, hint);
+    }
+    return t;
+  }
+  // Runs the checked operand `x` of type t.
+  ConstValue host_eval(Expr* x, SourceLoc loc, Type* t, bool statement) {
+    ContextGuard guard(*this);
+    if (statement) {
+      if (!x->is_const()) interp_.run(x, loc, false);
+      return ConstValue{};
+    }
+    if (x->is_const()) return x->cv;
+    complete_type(t, loc);
+    ConstValue v = interp_.run(x, loc, true);
+    if (v.kind == ConstValue::None) fail(loc, "#run expression does not produce a value");
+    return v;
+  }
+
+  Type* check_host_run(DirectiveExpr* d, Type* hint, bool statement) {
+    HostSide& h = host_side();
+    CloneMap copies;
+    Expr* x = clone_expr(host_ast(h), d->operand, &copies);
+    Checker& hc = host_checker(h);
+    std::string note = host_note();
+    Type* ht = with_note(note, [&] { return hc.host_check(x, d->loc, host_hint(h, hint), statement, speculative_); });
+    check_host_names(copies);
+    Type* tt = statement ? T.void_t : host_type_to_target(hc, ht, d->loc, "");
+    if (speculative_) {  // (typecheck_code: typed, not run)
+      if (statement) d->type = T.void_t;
+      return tt;
+    }
+    ConstValue v = with_note(note, [&] { return hc.host_eval(x, d->loc, ht, statement); });
+    // (The operand stays unchecked here: it is the host's code. It gets the result.)
+    d->operand->type = tt;
+    if (statement) {
+      d->type = T.void_t;
+      return T.void_t;
+    }
+    d->cv = host_value_to_target(v, ht, tt);
+    d->operand->cv = d->cv;
+    if (!tt->is_untyped()) complete_type(tt, d->loc);
+    return tt;
+  }
+
+  // The target's hint for a #run,host result, as a host type (scalars only).
+  Type* host_hint(HostSide& h, Type* hint);
+  AstContext& host_ast(HostSide& h);
+  Checker& host_checker(HostSide& h);
+
+  // A name the host's check found outside procedures, which here (where the
+  // #run,host is written) means something local: the host would silently use
+  // another declaration.
+  void check_host_names(const CloneMap& copies) {
+    for (auto& [orig, copy] : copies) {
+      if (copy->kind != NK::Ident) continue;
+      auto* id = static_cast<Ident*>(copy);
+      if (!id->sym || !id->sym->is_global) continue;
+      Found f;
+      try {
+        f = find_from(scope_, id->name, id->loc);
+      } catch (const CompileError&) {
+        continue;
+      }
+      if ((f.sym && !f.sym->is_global) || f.via || f.enum_type)
+        fail(id->loc, "#run,host cannot use '", id->name, "' here: it is ",
+             f.sym ? "declared inside the procedure (or struct)" : "brought in by 'using'",
+             ", but #run,host code is checked again with the host's settings and sees only the declarations "
+             "outside procedures (there '", id->name, "' is the one at ", sm_.describe(id->sym->loc), ")");
+    }
+  }
+
+  // Where a type is defined, as (path, line, col): the same in the host's
+  // check (which parsed the sources again; built-in sources get new file ids).
+  std::tuple<std::string, uint32_t, uint32_t> def_key(SourceLoc l) const {
+    return {l.file < sm_.count() ? sm_.get(l.file).path : std::string(), l.line, l.col};
+  }
+  // The target's type defined where the host's type `ht` is (null if none).
+  Type* target_def(Checker& hc, Type* ht) {
+    auto it = hc.def_locs_.find(ht);
+    if (it == hc.def_locs_.end()) return nullptr;
+    auto key = def_key(it->second);
+    for (auto& up : prog_.symbols) {
+      Symbol* s = up.get();
+      if (!s->is_global || !s->decl || !s->decl->is_const || s->name != ht->name) continue;
+      if ((size_t)s->decl_index >= s->decl->values.size()) continue;
+      if (def_key(s->decl->values[(size_t)s->decl_index]->loc) != key) continue;
+      resolve(s);
+      if (s->kind == SymKind::Type && s->cv.kind == ConstValue::TypeV) return s->cv.t;
+    }
+    return nullptr;
+  }
+
+  // The target's type for the host's type of a #run,host result (`what`:
+  // which part of the result); an error if the value cannot come back.
+  Type* host_type_to_target(Checker& hc, Type* ht, SourceLoc loc, const std::string& what) {
+    auto no = [&](const std::string& why) -> Type* {
+      fail(loc, "#run,host result", what.empty() ? "" : "'s " + what, " has type ", type_name(ht),
+           ", which cannot come back from the host (", why, "; only numbers, bools, strings, enums, and fixed "
+           "arrays and structs of them can)");
+    };
+    if (ht->is_poly_source || ht->poly_source) return no("an instance of a polymorphic struct");
+    if (ht->distinct_of || ht->kind == TypeKind::Enum || ht->kind == TypeKind::Struct) {
+      if (ht->kind == TypeKind::Struct && ht->is_union) return no("a union");
+      if (ht->kind == TypeKind::Struct && ht->has_place) return no("a struct with #place members");
+      Type* tt = target_def(hc, ht);
+      if (!tt)
+        return no(cat("the program has no such type: it is declared inside a procedure, or only for the host"));
+      if (ht->distinct_of) {
+        Type* base = host_type_to_target(hc, ht->distinct_of, loc, what);
+        if (tt->distinct_of != base) return no(cat("on the target ", type_name(tt), " is a distinct ", type_name(tt->distinct_of)));
+        return tt;
+      }
+      if (tt->kind != ht->kind) return no(cat("on the target ", type_name(tt), " is not the same kind of type"));
+      if (ht->kind == TypeKind::Enum) {
+        if (host_type_to_target(hc, ht->elem, loc, what) != tt->elem)
+          return no(cat("on the target its base type is ", type_name(tt->elem)));
+        return tt;
+      }
+      hc.complete_type(ht, loc);
+      complete_type(tt, loc);
+      if (tt->fields.size() != ht->fields.size()) return no("it has other members on the target");
+      for (size_t i = 0; i < ht->fields.size(); ++i) {
+        const StructField& hf = ht->fields[i];
+        const StructField& tf = tt->fields[i];
+        std::string sub = what.empty() ? hf.name : what + "." + hf.name;
+        if (hf.name != tf.name) return no("it has other members on the target");
+        if (hf.type->kind == TypeKind::Void && tf.type->kind == TypeKind::Void) continue;
+        if (host_type_to_target(hc, hf.type, loc, sub) != tf.type)
+          return no(cat("member ", hf.name, " has type ", type_name(tf.type), " on the target"));
+      }
+      return tt;
+    }
+    switch (ht->kind) {
+      case TypeKind::UntypedInt: return T.untyped_int;
+      case TypeKind::UntypedFloat: return T.untyped_float;
+      case TypeKind::Bool: return T.bool_t;
+      case TypeKind::Int: return T.int_type(ht->bits, ht->is_signed);
+      case TypeKind::Float: return ht->bits == 32 ? T.f32 : T.f64;
+      case TypeKind::String: return T.string_t;
+      case TypeKind::Array:
+        if (ht->is_fixed_array())
+          return T.array_of(host_type_to_target(hc, ht->elem, loc, what.empty() ? "items" : what + " items"),
+                            ArrayKind::Fixed, ht->count);
+        return no("an array view or dynamic array points to memory of the host's run");
+      case TypeKind::Pointer: return no("a pointer into the host's compile-time memory");
+      case TypeKind::Null: return no("a pointer");
+      case TypeKind::Proc: return no("a procedure of the host's check");
+      case TypeKind::Any: return no("an Any points to memory of the host's run");
+      case TypeKind::TypeT: return no("a Type of the host's check");
+      case TypeKind::Code: return no("Code of the host's check");
+      default: return no("not a value");
+    }
+  }
+
+  // A #run,host result `v` (host type ht) as a value of target type tt.
+  ConstValue host_value_to_target(const ConstValue& v, Type* ht, Type* tt) {
+    ht = const_cast<Type*>(ht->underlying());
+    tt = const_cast<Type*>(tt->underlying());
+    if (v.kind != ConstValue::Aggregate || !v.elems) return v;
+    std::vector<ConstValue> es;
+    if (ht->kind == TypeKind::Struct) {
+      for (size_t i = 0; i < v.elems->size() && i < ht->fields.size(); ++i)
+        es.push_back(ht->fields[i].type->kind == TypeKind::Void
+                         ? (*v.elems)[i]
+                         : host_value_to_target((*v.elems)[i], ht->fields[i].type, tt->fields[i].type));
+    } else if (ht->is_fixed_array()) {
+      for (auto& e : *v.elems) es.push_back(host_value_to_target(e, ht->elem, tt->elem));
+    } else {
+      return v;
+    }
+    return ConstValue::aggregate(std::move(es));
   }
 
   // Laying out a struct can register procedures (its constants), and
@@ -1684,6 +1960,8 @@ class Checker : public InterpHost {
 
   // ---- other workspaces (compiler_create_workspace): handed to the driver.
   WorkspaceHost& workspaces(SourceLoc loc) {
+    if (host_mode_)
+      fail(loc, "workspaces (compiler_create_workspace, build options) are not available to #run,host code");
     if (!opts_.workspaces) fail(loc, "compiler_create_workspace: this compilation has no other workspaces");
     return *opts_.workspaces;
   }
@@ -1729,6 +2007,9 @@ class Checker : public InterpHost {
 
   void compiler_add_build_string(const std::string& text, bool is_file, SourceLoc loc) override {
     const char* what = is_file ? "add_build_file" : "add_build_string";
+    if (host_mode_)
+      fail(loc, what, ": #run,host code cannot add code to the program (it runs in a separate check with the "
+           "host's settings)");
     if (!in_stallable_ && !top_run_)
       fail(loc, what, ": only a top-level #run (or a message loop, #run,stallable) can add code to the current "
            "workspace");
@@ -2005,6 +2286,7 @@ class Checker : public InterpHost {
     t->is_union = sd->is_union;
     t->struct_notes = sd->notes;
     sd->struct_type = t;
+    def_locs_[t] = sd->loc;
     // The body's own scope holds its constants; #this names the struct there.
     Scope* ss = new_scope(scope_, scope_->proc);
     ss->this_type = t;
@@ -2069,6 +2351,7 @@ class Checker : public InterpHost {
         break;
     }
     Type* t = T.new_distinct(name, base, de->name == "isa");
+    def_locs_[t] = de->loc;
     if (t->kind == TypeKind::Struct) all_structs_.push_back(t);  // laid out as its base is
     return t;
   }
@@ -2081,6 +2364,7 @@ class Checker : public InterpHost {
       if (base->kind != TypeKind::Int) fail(ed->base_type->loc, "enum base type must be an integer type");
     }
     Type* t = T.new_enum(name.empty() ? "enum" : name, base, ed->is_flags);
+    def_locs_[t] = ed->loc;
     t->struct_notes = ed->notes;
     ed->enum_type = t;
     i128 next = ed->is_flags ? 1 : 0;
@@ -7819,6 +8103,98 @@ class Checker : public InterpHost {
     }
   }
 };
+
+// The host's check of the program for #run,host: the same sources parsed
+// again into an AST of its own, checked with the host's settings and type
+// layout. Made when the first #run,host runs (again once the program has
+// more files).
+struct HostSide {
+  AstContext ast;
+  Program prog;
+  std::unique_ptr<TypeTable> types;
+  std::unique_ptr<Checker> checker;  // (destroyed first)
+  size_t files = 0;
+};
+
+Checker::~Checker() = default;
+
+AstContext& Checker::host_ast(HostSide& h) { return h.ast; }
+Checker& Checker::host_checker(HostSide& h) { return *h.checker; }
+
+Type* Checker::host_hint(HostSide& h, Type* hint) {
+  if (!hint) return nullptr;
+  TypeTable& ht = *h.types;
+  switch (hint->kind) {
+    case TypeKind::Bool: return hint->distinct_of ? nullptr : ht.bool_t;
+    case TypeKind::Int: return hint->distinct_of ? nullptr : ht.int_type(hint->bits, hint->is_signed);
+    case TypeKind::Float: return hint->distinct_of ? nullptr : hint->bits == 32 ? ht.f32 : ht.f64;
+    case TypeKind::String: return hint->distinct_of ? nullptr : ht.string_t;
+    default: return nullptr;
+  }
+}
+
+// The module ids of the imports in `stmts` (and their #if branches), by location.
+using ImportIds = std::map<std::tuple<uint32_t, uint32_t, uint32_t>, int>;
+void import_ids(const std::vector<Stmt*>& stmts, ImportIds& ids, bool set) {
+  for (Stmt* s : stmts) {
+    int* id = nullptr;
+    if (s->kind == NK::Import) {
+      id = &static_cast<Import*>(s)->module_id;
+    } else if (s->kind == NK::Decl) {
+      auto* d = static_cast<Decl*>(s);
+      if (d->is_const && d->values.size() == 1 && d->values[0]->kind == NK::Directive) {
+        auto* de = static_cast<DirectiveExpr*>(d->values[0]);
+        if (de->name.rfind("import:", 0) == 0) id = &de->module_id;
+      }
+    } else if (s->kind == NK::StaticIf) {
+      auto* si = static_cast<StaticIf*>(s);
+      import_ids(si->then_s, ids, set);
+      import_ids(si->else_s, ids, set);
+    }
+    if (!id) continue;
+    auto key = std::make_tuple(s->loc.file, s->loc.line, s->loc.col);
+    if (!set) {
+      ids[key] = *id;
+    } else if (auto it = ids.find(key); it != ids.end()) {
+      *id = it->second;
+    }
+  }
+}
+
+HostSide& Checker::host_side() {
+  if (host_ && host_->files == prog_.files.size()) return *host_;
+  auto h = std::make_unique<HostSide>();
+  h->types = std::make_unique<TypeTable>(TargetLayout{(int)sizeof(void*)});
+  Program& hp = h->prog;
+  for (auto& m : prog_.modules) hp.modules.push_back({m.name, m.kind, {}});
+  hp.import_basic = prog_.import_basic;
+  hp.import_math = prog_.import_math;
+  hp.import_hardware = prog_.import_hardware;
+  hp.uses_threads = prog_.uses_threads;
+  ImportIds ids;
+  for (auto& m : prog_.modules) import_ids(m.top_level, ids, false);
+  for (auto& f : prog_.files) {
+    hp.files.push_back(f);
+    std::vector<Stmt*> stmts = parse_file(h->ast, sm_, f.id);
+    import_ids(stmts, ids, true);
+    auto& tl = hp.modules[(size_t)f.unit].top_level;
+    tl.insert(tl.end(), stmts.begin(), stmts.end());
+  }
+  SemaOptions ho;
+  ho.cpu = host_cpu();
+  ho.os = host_os();
+  ho.output_name = opts_.output_name;
+  ho.workspace = opts_.workspace;
+  h->checker = std::make_unique<Checker>(h->ast, sm_, *h->types, hp, ho);
+  Checker& hc = *h->checker;
+  with_note(host_note(), [&] {
+    hc.prepare_host();
+    return 0;
+  });
+  h->files = prog_.files.size();
+  host_ = std::move(h);
+  return *host_;
+}
 
 }  // namespace
 

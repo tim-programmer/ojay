@@ -1085,9 +1085,59 @@ buffer: [#run compute_size()]u8;        // anywhere a constant is needed
   context, can `push_context`, and can use allocators written in Jai, also
   ones that hand out memory from a buffer of the `#run` code (every access
   is still checked).
+* `#run,host expr` (also `#run,host { ... }` and as a statement, at top
+  level or in a procedure body) runs with the host's settings instead of the
+  target's: `CPU`, `OS` and the layout of the machine the compiler runs on
+  (`size_of(*void)` is 8 on x86-64 while the target is the 32-bit Cortex-M33
+  or RISC-V).
+
+  ```jai
+  HOST_POINTER :: #run,host size_of(*void);  // 8 on an x86-64 host, for any target
+  #run,host print("compiled on %\n", OS);
+  ```
+
+  * The code is checked a second time, in a separate check of the program:
+    the same source files, parsed again, with the host's `CPU` / `OS` and a
+    type table laid out for the host's pointer size. Top-level `#if` is
+    decided for the host there, so code the host reaches may be different
+    code (`#if CPU == .X64 { ... }`). Only what the `#run,host` code reaches
+    is checked (and run) there; the program's other top-level `#run` and
+    `#assert` do not run again. The host's check is made at the first
+    `#run,host` and reused (made again when the program has gained files,
+    from `add_build_file` / `add_build_string`).
+  * The code sees the declarations of its file and module and what they
+    import, not the names local to a procedure or struct around it: a local
+    name that the host's check would resolve to another (global) declaration
+    is an error, and one with no global of that name is undeclared there.
+  * The result comes back by value when the program has the same type:
+    integers, floats, bools, strings, enums (by value: the program's enum
+    declared at the same place, e.g. `CPU_Tag`), distinct types of these, and
+    fixed arrays and structs of them (each member the same name and type on
+    both sides: a member whose type `#if` decides differently is an error).
+    Pointers, array views, dynamic arrays, `Any`, procedures, `Type`s,
+    `Code`, unions, `#place` structs, polymorphic struct instances and types
+    the program does not have (declared in a procedure or only for the host)
+    are errors at the `#run,host`. The result is a constant like any `#run`
+    result (array sizes, `#if`, typed by a declaration's type).
+  * Where host and target are the same (`CPU`, `OS` and pointer size, e.g.
+    ojay-x86_64 compiling for x86-64 Linux) `#run,host` is exactly `#run`
+    (its results can then also be pointers and other memory).
+  * `#run,host,stallable` is an error: a message loop reads the messages of
+    the target's compilation, so it runs with the target's settings. The
+    modifiers can be given in either order (`#run,stallable` must be at top
+    level). `#run,host` code cannot add code to the program
+    (`add_build_string` / `add_build_file`) or use other workspaces
+    (`compiler_create_workspace`, build options).
+  * Errors in the host's check or run name the `#run,host` they come from
+    (with the host's settings).
 * Differences from Jai: `sin`, `pow` and other transcendental functions use
   the host's math library, whose last-bit rounding can differ from the
-  target's libm.
+  target's libm. Jai's exact rules for `#run,host` are not public; the
+  choices above (a second check that sees only declarations outside
+  procedures, results by value, no `,stallable`) are ojay's. The compiler's
+  host is detected when ojay is built (x86-64 / AArch64, Linux / macOS /
+  Windows); the `Code` of a `#run,host` (`compiler_get_nodes`) is a
+  `#run` directive without the modifier.
 
 ### The context and allocators
 
@@ -1592,8 +1642,8 @@ add :: (a: $T, b: T) -> T #modify { if T == s16  T = s64; return true; } { retur
 
   A loop that stops reading early leaves the rest to the compiler, which
   then generates and writes the program as usual. Differences from Jai:
-  a program intercepts one workspace at a time; `#run,host` is not
-  supported.
+  a program intercepts one workspace at a time; a message loop cannot be
+  `#run,host` (see *Compile-time execution*).
 * Workspaces: `compiler_create_workspace(name)` (in any compile-time code)
   makes another program, which `add_build_string(source, w)` and
   `add_build_file(path, w)` fill (a relative path is relative to the file

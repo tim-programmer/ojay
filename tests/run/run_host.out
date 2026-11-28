@@ -1,0 +1,7 @@
+#run like the program: true
+#run,host like the host: true
+the same exactly when the program is 64-bit Linux on the host's CPU: true
+constants: 8 LINUX 64 u8 4
+#if HOST_POINTER == 8: taken
+name has the host's OS: true
+16 16

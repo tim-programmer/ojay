@@ -359,7 +359,7 @@ class Parser {
     if (d == "run") {
       // `#run expr;`: executed during compilation for its side effects.
       advance();
-      bool stallable = parse_run_modifiers(top_level);
+      RunModifiers mods = parse_run_modifiers(top_level, true);
       Expr* e;
       if (at(Tok::LBrace)) {  // `#run { ... }`: `#run () { ... }();`
         e = run_block();
@@ -369,7 +369,8 @@ class Parser {
         expect(Tok::Semi, "after #run statement");
       }
       auto* d = ast_.make<DirectiveExpr>(loc, "run", e);
-      d->stallable = stallable;
+      d->stallable = mods.stallable;
+      d->host = mods.host;
       return ast_.make<ExprStmt>(loc, d);
     }
     if (d == "insert") {
@@ -443,19 +444,31 @@ class Parser {
     return ast_.make<Call>(loc, p);
   }
 
-  // `#run,stallable` (a top-level statement): returns whether it was given.
-  bool parse_run_modifiers(bool top_level) {
-    if (!at(Tok::Comma)) return false;
-    if (!(peek().kind == Tok::Ident && peek().text == "stallable"))
-      fail(cur().loc, "#run,", peek().kind == Tok::Ident ? peek().text : "...", " is not supported (only #run,stallable)");
-    if (!top_level) fail(cur().loc, "#run,stallable is only allowed at top level");
-    advance();
-    advance();
-    return true;
-  }
-  void reject_run_modifiers() {
-    if (at(Tok::Comma))
-      fail(cur().loc, "#run,", peek().kind == Tok::Ident ? peek().text : "...", " is not supported yet");
+  // `#run,stallable` (a top-level statement) and `#run,host` (in any order).
+  struct RunModifiers {
+    bool stallable = false;
+    bool host = false;
+  };
+  RunModifiers parse_run_modifiers(bool top_level, bool statement) {
+    RunModifiers m;
+    while (at(Tok::Comma)) {
+      const Token& name = peek();
+      bool* flag = name.kind != Tok::Ident ? nullptr : name.text == "stallable" ? &m.stallable
+                   : name.text == "host" ? &m.host : nullptr;
+      if (!flag)
+        fail(cur().loc, "#run,", name.kind == Tok::Ident ? name.text : "...",
+             " is not supported (the modifiers are stallable and host)");
+      if (*flag) fail(name.loc, "#run,", name.text, " is given twice");
+      if (flag == &m.stallable && !(statement && top_level))
+        fail(cur().loc, "#run,stallable is only allowed at top level");
+      *flag = true;
+      advance();
+      advance();
+    }
+    if (m.stallable && m.host)
+      fail(cur().loc, "#run,host cannot be stallable (a message loop reads the messages of the target's "
+           "compilation, so it runs with the target's settings)");
+    return m;
   }
 
   // `#insert,scope(target)` / `#insert,scope()`: sets *given and *target.
@@ -1116,9 +1129,10 @@ class Parser {
       return ast_.make<DirectiveExpr>(loc, "import:" + n, nullptr);
     }
     if (d == "run") {
-      reject_run_modifiers();
-      if (at(Tok::LBrace)) return ast_.make<DirectiveExpr>(loc, "run", run_block());
-      return ast_.make<DirectiveExpr>(loc, "run", parse_unary());
+      RunModifiers mods = parse_run_modifiers(false, false);
+      auto* d = ast_.make<DirectiveExpr>(loc, "run", at(Tok::LBrace) ? run_block() : parse_unary());
+      d->host = mods.host;
+      return d;
     }
     if (d == "code") {
       auto* c = ast_.make<CodeLit>(loc);

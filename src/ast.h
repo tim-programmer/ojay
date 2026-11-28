@@ -379,6 +379,7 @@ struct DirectiveExpr : Expr {
   bool insert_scope = false;
   Expr* scope_target = nullptr;
   bool stallable = false;  // `#run,stallable`: runs once the rest of the program is typechecked (message loop)
+  bool host = false;       // `#run,host`: checked and run with the host's settings (CPU, OS, pointer size)
   DirectiveExpr(SourceLoc l, std::string n, Expr* e) : Expr(NK::Directive, l), name(std::move(n)), operand(e) {}
 };
 
