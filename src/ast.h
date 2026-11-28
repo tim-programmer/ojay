@@ -182,6 +182,7 @@ enum class Builtin {
   // Module Compiler (compile time only): Code <-> Code_Node trees
   CodeToNodes, NodesToCode,
   CompilerIntercept, CompilerWaitForMessage, AddBuildString,
+  WorkspaceCall, WorkspaceString,  // (op, workspace, text) -> s64; (op, workspace) -> string
 };
 
 struct Call : Expr {

@@ -1,5 +1,6 @@
 // #asm register declarations (`name: gpr;`, `name: vec;`), pinning (`=== reg`)
 // and registers named in the block (clobbered: the compiler keeps nothing there).
+// SKIP: aarch64
 #import "Basic";
 
 #if CPU == .X64  Word :: s64;

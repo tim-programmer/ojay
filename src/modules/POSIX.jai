@@ -1,15 +1,17 @@
-// Module POSIX: the common C library and POSIX calls of Linux on x86-64, as
-// #foreign declarations of the C library's functions with its types, struct
-// layouts and constants (glibc's, which musl shares on x86-64). The names are
-// C's, except `struct stat`, which is stat_t here (stat is the function).
-// tools/check_c_abi.py checks every declaration here against the C headers:
-// the functions' signatures, the structs' sizes and member offsets, and the
-// constants' values.
+// Module POSIX: the common C library and POSIX calls of Linux on x86-64 and
+// AArch64, as #foreign declarations of the C library's functions with its
+// types, struct layouts and constants (glibc's). Where the two differ
+// (struct stat, nlink_t, blksize_t, O_DIRECTORY, O_NOFOLLOW) the `#if CPU`
+// blocks give each its own. The names are C's, except `struct stat`, which is
+// stat_t here (stat is the function). tools/check_c_abi.py checks every
+// declaration here against each target's C headers: the functions'
+// signatures, the structs' sizes and member offsets, and the constants'
+// values.
 //
 // C macros are procedures: S_ISDIR(mode), WEXITSTATUS(status), ...; errno is
 // errno() (and set_errno(value)).
 
-#assert OS == .LINUX && CPU == .X64, "the POSIX module is for Linux on x86-64 (its struct layouts and constants are that target's)";
+#assert OS == .LINUX && (CPU == .X64 || CPU == .ARM64), "the POSIX module is for Linux on x86-64 and AArch64 (its struct layouts and constants are those targets')";
 
 libc :: #system_library "libc";
 
@@ -26,8 +28,6 @@ time_t    :: s64;
 clockid_t :: s32;
 dev_t     :: u64;
 ino_t     :: u64;
-nlink_t   :: u64;
-blksize_t :: s64;
 blkcnt_t  :: s64;
 nfds_t    :: u64;
 suseconds_t :: s64;
@@ -42,23 +42,51 @@ timeval :: struct {
     tv_usec: suseconds_t;
 }
 
-// struct stat
-stat_t :: struct {
-    st_dev: dev_t;
-    st_ino: ino_t;
-    st_nlink: nlink_t;
-    st_mode: mode_t;
-    st_uid: uid_t;
-    st_gid: gid_t;
-    __pad0: s32;
-    st_rdev: dev_t;
-    st_size: off_t;
-    st_blksize: blksize_t;
-    st_blocks: blkcnt_t;
-    st_atim: timespec;
-    st_mtim: timespec;
-    st_ctim: timespec;
-    __glibc_reserved: [3] s64;
+#if CPU == .ARM64 {
+    nlink_t   :: u32;
+    blksize_t :: s32;
+
+    // struct stat (the generic layout of AArch64)
+    stat_t :: struct {
+        st_dev: dev_t;
+        st_ino: ino_t;
+        st_mode: mode_t;
+        st_nlink: nlink_t;
+        st_uid: uid_t;
+        st_gid: gid_t;
+        st_rdev: dev_t;
+        __pad1: u64;
+        st_size: off_t;
+        st_blksize: blksize_t;
+        __pad2: s32;
+        st_blocks: blkcnt_t;
+        st_atim: timespec;
+        st_mtim: timespec;
+        st_ctim: timespec;
+        __glibc_reserved: [2] s32;
+    }
+} else {
+    nlink_t   :: u64;
+    blksize_t :: s64;
+
+    // struct stat
+    stat_t :: struct {
+        st_dev: dev_t;
+        st_ino: ino_t;
+        st_nlink: nlink_t;
+        st_mode: mode_t;
+        st_uid: uid_t;
+        st_gid: gid_t;
+        __pad0: s32;
+        st_rdev: dev_t;
+        st_size: off_t;
+        st_blksize: blksize_t;
+        st_blocks: blkcnt_t;
+        st_atim: timespec;
+        st_mtim: timespec;
+        st_ctim: timespec;
+        __glibc_reserved: [3] s64;
+    }
 }
 
 // struct tm (localtime_r, gmtime_r, mktime, strftime)
@@ -236,9 +264,14 @@ O_NOCTTY    :: 0x100;
 O_TRUNC     :: 0x200;
 O_APPEND    :: 0x400;
 O_NONBLOCK  :: 0x800;
-O_DIRECTORY :: 0x10000;
-O_NOFOLLOW  :: 0x20000;
 O_CLOEXEC   :: 0x80000;
+#if CPU == .ARM64 {
+    O_DIRECTORY :: 0x4000;
+    O_NOFOLLOW  :: 0x8000;
+} else {
+    O_DIRECTORY :: 0x10000;
+    O_NOFOLLOW  :: 0x20000;
+}
 
 AT_FDCWD :: -100;
 

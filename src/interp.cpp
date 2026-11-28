@@ -1086,8 +1086,13 @@ class Machine {
   enum NodeKind : u64 {
     NK_OTHER = 0, NK_LITERAL, NK_IDENT, NK_UNARY, NK_BINARY, NK_CALL, NK_CAST, NK_BLOCK, NK_DECLARATION, NK_IF,
     NK_WHILE, NK_FOR, NK_RETURN, NK_SUBSCRIPT, NK_IFX, NK_BREAK, NK_CONTINUE, NK_DEFER,
-    NK_NOTE, NK_STRUCT, NK_PROCEDURE_HEADER, NK_CASE, NK_DIRECTIVE,
+    NK_NOTE, NK_STRUCT, NK_PROCEDURE_HEADER, NK_CASE, NK_DIRECTIVE, NK_PROCEDURE_BODY, NK_TYPE_INST,
   };
+  // Code_Type_Instantiation.inst_flags, Code_Declaration.flags, Code_Procedure_Header.procedure_flags.
+  static constexpr u64 TI_POINTER = 1, TI_VIEW = 2, TI_FIXED = 4, TI_DYNAMIC = 8, TI_PROCEDURE = 0x10, TI_C_CALL = 0x20;
+  static constexpr u64 DECL_CONSTANT = 1, DECL_UNINIT = 2, DECL_USING = 4, DECL_VARARGS = 8, DECL_BAKED = 0x10,
+                       DECL_AUTO_BAKED = 0x20;
+  static constexpr u64 PH_POLY = 1, PH_MACRO = 2, PH_FOREIGN = 4, PH_C_CALL = 8, PH_COMPILER = 0x10;
   // Type_Info_Tag values of Code_Literal.value_type.
   static constexpr u64 TAG_STRUCT = 7, TAG_ARRAY = 8;
   // Code_If.if_flags, Code_Case.flags.
@@ -1336,14 +1341,16 @@ class Machine {
         {"run", true, false}, {"insert", true, false}, {"code", true, false}, {"location", true, false},
         {"exists", true, false}, {"procedure_of_call", true, true}, {"bake_arguments", true, true},
         {"bake_constants", true, true}, {"distinct", true, false}, {"isa", true, false},
-        {"caller_location", false, false}, {"procedure_name", false, false}, {"this", false, false}};
+        {"caller_location", false, false}, {"procedure_name", false, false}, {"this", false, false},
+        {"assert", true, false}};
     for (const DirectiveInfo& d : table)
       if (name == d.name) return &d;
     return nullptr;
   }
 
   u64 directive_node(const std::string& name, const Node* src, u64 operand, int64_t code, SourceLoc loc) {
-    u64 a = new_node("Code_Directive", NK_DIRECTIVE, src, code, loc);
+    const char* tn = name == "insert" ? "Code_Directive_Insert" : name == "assert" ? "Code_Directive_Assert" : "Code_Directive";
+    u64 a = new_node(tn, NK_DIRECTIVE, src, code, loc);
     Type* t = node_type("Code_Directive");
     put_str(a, t, "name", name, loc);
     put_u(a, t, "expression", ps_, operand, loc);
@@ -1354,6 +1361,100 @@ class Machine {
     u64 a = new_node("Code_Ident", NK_IDENT, src, code, loc);
     put_str(a, node_type("Code_Ident"), "name", name, loc);
     return a;
+  }
+
+  // The type a type expression denotes, as a Type_Info pointer (0: not checked).
+  u64 denoted_type(const Node* src) {
+    const Node* c = checked_twin(src);
+    if (!c || c->kind >= NK::Block) return 0;
+    auto* e = static_cast<const Expr*>(c);
+    return e->cv.kind == ConstValue::TypeV && e->cv.t ? in_.type_id(e->cv.t) : 0;
+  }
+
+  // `*T`, `[]T`, `[N]T`, `[..]T` or a procedure type as a Code_Type_Instantiation.
+  u64 type_inst_node(const Expr* e, int64_t code, SourceLoc loc) {
+    u64 a = new_node("Code_Type_Instantiation", NK_TYPE_INST, e, code, loc);
+    Type* t = node_type("Code_Type_Instantiation");
+    u64 flags = 0;
+    put_u(a, t, "variadic_index", 4, (u64)(uint32_t)-1, loc);
+    if (e->kind == NK::PtrType) {
+      flags = TI_POINTER;
+      put_u(a, t, "pointer_to", ps_, expr_nodes(static_cast<const PtrType*>(e)->elem, code, loc), loc);
+    } else if (e->kind == NK::ArrType) {
+      auto* at = static_cast<const ArrType*>(e);
+      flags = at->akind == ArrayKind::Fixed ? TI_FIXED : at->akind == ArrayKind::View ? TI_VIEW : TI_DYNAMIC;
+      put_u(a, t, "array_element_type", ps_, expr_nodes(at->elem, code, loc), loc);
+      put_u(a, t, "array_dimension", ps_, expr_nodes(at->count, code, loc), loc);
+    } else {
+      auto* pt = static_cast<const ProcTypeExpr*>(e);
+      flags = TI_PROCEDURE | (pt->c_call ? TI_C_CALL : 0);
+      std::vector<u64> params, returns;
+      for (const Expr* x : pt->params) params.push_back(expr_nodes(x, code, loc));
+      for (const Expr* x : pt->returns) returns.push_back(expr_nodes(x, code, loc));
+      put_node_view(a, t, "argument_types", params, loc);
+      put_node_view(a, t, "return_types", returns, loc);
+      put_u(a, t, "variadic_index", 4, (u64)(uint32_t)pt->vararg, loc);
+    }
+    put_u(a, t, "inst_flags", 4, flags, loc);
+    put_u(a, t, "result", ps_, denoted_type(e), loc);
+    return a;
+  }
+
+  // A parameter as a Code_Declaration (its flags say using / ..T / $ / $$).
+  u64 param_node(const Decl* d, int64_t code, SourceLoc loc) {
+    u64 a = new_node("Code_Declaration", NK_DECLARATION, d, code, loc);
+    if (const Node* c = checked_twin(d))
+      for (Symbol* sym : static_cast<const Decl*>(c)->syms)
+        if (sym) decl_nodes_[sym] = a;
+    Type* t = node_type("Code_Declaration");
+    put_str(a, t, "name", d->names.empty() ? std::string() : d->names[0].name, loc);
+    put_u(a, t, "type_inst", ps_, expr_nodes(d->type_expr, code, loc), loc);
+    if (!d->values.empty()) put_u(a, t, "expression", ps_, expr_nodes(d->values[0], code, loc), loc);
+    put_u(a, t, "flags", 4, (d->is_using ? DECL_USING : 0) | (d->is_vararg ? DECL_VARARGS : 0) |
+          (d->is_baked ? DECL_BAKED : 0) | (d->auto_bake ? DECL_AUTO_BAKED : 0), loc);
+    return a;
+  }
+
+  // The Code_Procedure_Header of procedure p (named `name`), with its body when `with_body`.
+  u64 header_node(const ProcLit* p, const std::string& name, int64_t code, SourceLoc loc, bool with_body) {
+    u64 h = new_node("Code_Procedure_Header", NK_PROCEDURE_HEADER, p, code, loc);
+    Type* ht = node_type("Code_Procedure_Header");
+    Type* dt = node_type("Code_Declaration");
+    put_str(h, ht, "name", name, loc);
+    put_u(h, ht, "procedure_flags", 4, (p->is_poly || p->poly_returns ? PH_POLY : 0) | (p->is_macro ? PH_MACRO : 0) |
+          (p->is_foreign ? PH_FOREIGN : 0) | (p->c_call ? PH_C_CALL : 0) | (p->is_compiler ? PH_COMPILER : 0), loc);
+    put_notes(h, ht, "notes", p->notes, loc);
+    std::vector<u64> args, rets;
+    const Node* twin = checked_twin(p);
+    Type* ptype = twin && static_cast<const Expr*>(twin)->type && static_cast<const Expr*>(twin)->type->kind == TypeKind::Proc
+                      ? static_cast<const Expr*>(twin)->type : nullptr;
+    for (size_t i = 0; i < p->params.size(); ++i) {
+      u64 x = param_node(p->params[i], code, loc);
+      Type* base = node_type("Code_Node");
+      if (ptype && i < ptype->params.size() && !get_u(x, base, "type", ps_, loc))
+        put_u(x, base, "type", ps_, in_.type_id(ptype->params[i]), loc);
+      args.push_back(x);
+    }
+    for (size_t i = 0; i < p->returns.size(); ++i) {
+      const ReturnSpec& r = p->returns[i];
+      u64 x = new_node("Code_Declaration", NK_DECLARATION, nullptr, code, r.loc);
+      put_str(x, dt, "name", r.name, loc);
+      put_u(x, dt, "type_inst", ps_, expr_nodes(r.type_expr, code, loc), loc);
+      if (ptype && i < ptype->returns.size()) put_u(x, node_type("Code_Node"), "type", ps_, in_.type_id(ptype->returns[i]), loc);
+      rets.push_back(x);
+    }
+    put_node_view(h, ht, "arguments", args, loc);
+    put_node_view(h, ht, "returns", rets, loc);
+    if (with_body && p->body) put_u(h, ht, "body_or_null", ps_, body_node(h, p->body, code, loc), loc);
+    return h;
+  }
+
+  u64 body_node(u64 header, const Block* body, int64_t code, SourceLoc loc) {
+    u64 b = new_node("Code_Procedure_Body", NK_PROCEDURE_BODY, nullptr, code, body->loc);
+    Type* bt = node_type("Code_Procedure_Body");
+    put_u(b, bt, "header", ps_, header, loc);
+    put_u(b, bt, "block", ps_, stmt_nodes(body, code, loc), loc);
+    return b;
   }
 
   u64 expr_nodes(const Expr* e, int64_t code, SourceLoc loc) {
@@ -1469,8 +1570,11 @@ class Machine {
       case NK::Directive: {
         auto* d = static_cast<const DirectiveExpr*>(e);
         const DirectiveInfo* di = directive_info(d->name);
-        if (!di || d->stallable || d->message || (di->operand != (d->operand != nullptr))) break;
-        return directive_node(d->name, e, expr_nodes(d->operand, code, loc), code, loc);
+        if (!di || d->stallable || (d->message && d->name != "assert") || (di->operand != (d->operand != nullptr)))
+          break;
+        u64 a = directive_node(d->name, e, expr_nodes(d->operand, code, loc), code, loc);
+        if (d->message) put_u(a, node_type("Code_Directive_Assert"), "message", ps_, expr_nodes(d->message, code, loc), loc);
+        return a;
       }
       case NK::CodeLit: {
         auto* c = static_cast<const CodeLit*>(e);
@@ -1498,6 +1602,12 @@ class Machine {
         put_u(a, t, "array_or_pointer_expression", ps_, expr_nodes(ix->base, code, loc), loc);
         put_u(a, t, "subscript_expression", ps_, expr_nodes(ix->index, code, loc), loc);
         return a;
+      }
+      case NK::PtrType: case NK::ArrType: case NK::ProcType: return type_inst_node(e, code, loc);
+      case NK::ProcLit: {
+        auto* p = static_cast<const ProcLit*>(e);
+        if (p->short_expr) break;  // (a short lambda: .OTHER)
+        return header_node(p, p->name, code, loc, true);
       }
       case NK::Ifx: {
         auto* x = static_cast<const Ifx*>(e);
@@ -1602,8 +1712,12 @@ class Machine {
       }
       case NK::Insert: {
         auto* ins = static_cast<const Insert*>(s);
-        if (ins->remove_code || ins->break_code || ins->continue_code) break;
-        return directive_node("insert", s, expr_nodes(ins->operand, code, loc), code, loc);
+        u64 a = directive_node("insert", s, expr_nodes(ins->operand, code, loc), code, loc);
+        Type* t = node_type("Code_Directive_Insert");
+        put_u(a, t, "remove_block", ps_, stmt_nodes(ins->remove_code, code, loc), loc);
+        put_u(a, t, "break_block", ps_, stmt_nodes(ins->break_code, code, loc), loc);
+        put_u(a, t, "continue_block", ps_, stmt_nodes(ins->continue_code, code, loc), loc);
+        return a;
       }
       case NK::While: {
         auto* w = static_cast<const While*>(s);
@@ -1691,7 +1805,7 @@ class Machine {
     } else {
       n.loc = loc;
     }
-    if (n.kind > NK_DIRECTIVE) err(loc, "compiler_get_code: a Code_Node has kind ", n.kind, ", which is not a Code_Node.Kind");
+    if (n.kind > NK_TYPE_INST) err(loc, "compiler_get_code: a Code_Node has kind ", n.kind, ", which is not a Code_Node.Kind");
     return n;
   }
   AstContext& ast() { return in_.host.ast_context(); }
@@ -1805,6 +1919,9 @@ class Machine {
                                need_expr(get_u(a, t, "else_expression", ps_, loc), loc, "else_expression"));
       }
       case NK_DIRECTIVE: return directive_expr(a, n, loc);
+      case NK_TYPE_INST: return type_inst_expr(a, l, loc);
+      case NK_PROCEDURE_HEADER: return proc_from_header(a, n, loc);
+      case NK_PROCEDURE_BODY: err(loc, "compiler_get_code: a Code_Procedure_Body outside a Code_Procedure_Header (body_or_null)");
       default:
         err(loc, "compiler_get_code: a statement node (kind ", n.kind, ") where an expression is needed");
     }
@@ -1842,6 +1959,8 @@ class Machine {
     if (di->call && operand->kind != NK::Call)
       err(loc, "compiler_get_code: the expression of #", name, " must be a Code_Procedure_Call");
     auto* d = ast().make<DirectiveExpr>(n.loc, name, operand);
+    if (name == "assert")
+      if (u64 m = get_u(a, node_type("Code_Directive_Assert"), "message", ps_, loc)) d->message = node_expr(m, loc);
     if (n.src && n.src->kind == NK::Directive) {  // (what the node does not show: #insert,scope(...))
       auto* from = static_cast<const DirectiveExpr*>(n.src);
       d->insert_scope = from->insert_scope;
@@ -1856,7 +1975,11 @@ class Machine {
         n.kind == NK_FOR || n.kind == NK_RETURN || n.kind == NK_BREAK || n.kind == NK_CONTINUE ||
         n.kind == NK_DEFER || n.kind == NK_CASE || (n.kind == NK_OTHER && n.src && n.src->kind >= NK::Block))
       return true;
-    if (n.kind == NK_DIRECTIVE) return n.src && n.src->kind == NK::Insert;
+    if (n.kind == NK_DIRECTIVE) {
+      if (n.src && n.src->kind == NK::Insert) return true;
+      std::string name = get_str(a, node_type("Code_Directive"), "name", SourceLoc{});
+      return name == "assert" || (name == "insert" && insert_has_options(a));
+    }
     if (n.kind == NK_BINARY) {  // an assignment is a statement
       u64 op = get_u(a, node_type("Code_Binary_Operator"), "operator_type", 4, SourceLoc{});
       BinOp ignored;
@@ -1864,6 +1987,125 @@ class Machine {
     }
     return false;
   }
+  bool insert_has_options(u64 a) {
+    Type* t = node_type("Code_Directive_Insert");
+    return get_u(a, t, "remove_block", ps_, SourceLoc{}) || get_u(a, t, "break_block", ps_, SourceLoc{}) ||
+           get_u(a, t, "continue_block", ps_, SourceLoc{});
+  }
+  // An #insert option (remove / break / continue) as a block, or null.
+  Block* option_block(u64 a, const char* what, SourceLoc loc) {
+    if (!a) return nullptr;
+    Stmt* s = node_stmt(a, loc);
+    if (s->kind == NK::Block) return static_cast<Block*>(s);
+    auto* b = ast().make<Block>(s->loc);
+    b->stmts.push_back(s);
+    (void)what;
+    return b;
+  }
+
+  // A Code_Type_Instantiation as a type expression.
+  Expr* type_inst_expr(u64 a, SourceLoc l, SourceLoc loc) {
+    Type* t = node_type("Code_Type_Instantiation");
+    u64 flags = get_u(a, t, "inst_flags", 4, loc);
+    if (flags & TI_POINTER) return ast().make<PtrType>(l, need_expr(get_u(a, t, "pointer_to", ps_, loc), loc, "Code_Type_Instantiation.pointer_to"));
+    if (flags & (TI_VIEW | TI_FIXED | TI_DYNAMIC)) {
+      ArrayKind k = flags & TI_FIXED ? ArrayKind::Fixed : flags & TI_VIEW ? ArrayKind::View : ArrayKind::Dynamic;
+      Expr* count = nullptr;
+      if (k == ArrayKind::Fixed)
+        count = need_expr(get_u(a, t, "array_dimension", ps_, loc), loc, "Code_Type_Instantiation.array_dimension");
+      return ast().make<ArrType>(l, k, count, need_expr(get_u(a, t, "array_element_type", ps_, loc), loc,
+                                                        "Code_Type_Instantiation.array_element_type"));
+    }
+    if (flags & TI_PROCEDURE) {
+      auto* pt = ast().make<ProcTypeExpr>(l);
+      for (u64 x : get_node_view(a, t, "argument_types", loc)) pt->params.push_back(need_expr(x, loc, "an argument type"));
+      for (u64 x : get_node_view(a, t, "return_types", loc)) pt->returns.push_back(need_expr(x, loc, "a return type"));
+      pt->c_call = flags & TI_C_CALL;
+      int32_t v = (int32_t)get_u(a, t, "variadic_index", 4, loc);
+      if (v >= (int32_t)pt->params.size()) err(loc, "compiler_get_code: Code_Type_Instantiation.variadic_index is ", v,
+                                              ", but there are ", pt->params.size(), " argument types");
+      pt->vararg = v < 0 ? -1 : v;
+      return pt;
+    }
+    err(loc, "compiler_get_code: a Code_Type_Instantiation without POINTER, ARRAY_VIEW, ARRAY_FIXED, ARRAY_DYNAMIC or "
+        "PROCEDURE in inst_flags");
+  }
+
+  // A Code_Procedure_Header as a procedure literal. What the nodes do not
+  // show (#foreign's library, #modify, #program_export, ...) comes from the
+  // procedure the header was made from.
+  Expr* proc_from_header(u64 a, const NodeIn& n, SourceLoc loc) {
+    Type* t = node_type("Code_Procedure_Header");
+    Type* dt = node_type("Code_Declaration");
+    auto* p = ast().make<ProcLit>(n.loc);
+    const ProcLit* from = n.src && n.src->kind == NK::ProcLit ? static_cast<const ProcLit*>(n.src) : nullptr;
+    if (from) {
+      p->foreign_lib = from->foreign_lib;
+      p->foreign_name = from->foreign_name;
+      p->symmetric = from->symmetric;
+      p->poly_returns = from->poly_returns;
+      p->no_context = from->no_context;
+      p->program_export = from->program_export;
+      p->export_name = from->export_name;
+      p->no_abc = from->no_abc;
+      p->always_inline = from->always_inline;
+      p->must = from->must;
+      p->deprecated = from->deprecated;
+      p->deprecated_note = from->deprecated_note;
+      p->modify = from->modify;
+      p->notes = from->notes;
+      p->is_poly = from->is_poly;
+    }
+    p->name = get_str(a, t, "name", loc);
+    u64 flags = get_u(a, t, "procedure_flags", 4, loc);
+    p->is_macro = flags & PH_MACRO;
+    p->is_foreign = flags & PH_FOREIGN;
+    p->c_call = (flags & PH_C_CALL) || p->is_foreign;
+    p->is_compiler = flags & PH_COMPILER;
+    for (u64 x : get_node_view(a, t, "arguments", loc)) {
+      if (!x || read_node(x, loc).kind != NK_DECLARATION)
+        err(loc, "compiler_get_code: Code_Procedure_Header.arguments must be Code_Declarations");
+      auto* d = ast().make<Decl>(read_node(x, loc).loc);
+      std::string name = get_str(x, dt, "name", loc);
+      if (name.empty()) err(loc, "compiler_get_code: an argument (Code_Declaration) without a name");
+      d->names.push_back(DeclName{name, d->loc});
+      u64 df = get_u(x, dt, "flags", 4, loc);
+      d->is_using = df & DECL_USING;
+      d->is_vararg = df & DECL_VARARGS;
+      d->is_baked = df & DECL_BAKED;
+      d->auto_bake = df & DECL_AUTO_BAKED;
+      if (d->is_vararg) p->variadic = true;
+      if (d->is_baked || d->auto_bake) p->is_poly = true;
+      u64 ti = get_u(x, dt, "type_inst", ps_, loc), ex = get_u(x, dt, "expression", ps_, loc);
+      if (ti) d->type_expr = node_expr(ti, loc);
+      if (ex) d->values.push_back(node_expr(ex, loc));
+      if (!ti && !ex) err(loc, "compiler_get_code: argument '", name, "' has neither a type_inst nor an expression");
+      p->params.push_back(d);
+    }
+    for (u64 x : get_node_view(a, t, "returns", loc)) {
+      if (!x || read_node(x, loc).kind != NK_DECLARATION)
+        err(loc, "compiler_get_code: Code_Procedure_Header.returns must be Code_Declarations");
+      ReturnSpec r;
+      r.loc = read_node(x, loc).loc;
+      r.name = get_str(x, dt, "name", loc);
+      r.type_expr = need_expr(get_u(x, dt, "type_inst", ps_, loc), loc, "a result's type_inst");
+      p->returns.push_back(r);
+    }
+    u64 body = get_u(a, t, "body_or_null", ps_, loc);
+    if (body) {
+      if (p->is_foreign) err(loc, "compiler_get_code: a #foreign procedure (procedure_flags .FOREIGN) has a body");
+      if (read_node(body, loc).kind != NK_PROCEDURE_BODY)
+        err(loc, "compiler_get_code: Code_Procedure_Header.body_or_null must be a Code_Procedure_Body");
+      u64 block = get_u(body, node_type("Code_Procedure_Body"), "block", ps_, loc);
+      if (!block || read_node(block, loc).kind != NK_BLOCK)
+        err(loc, "compiler_get_code: Code_Procedure_Body.block must be a Code_Block");
+      p->body = static_cast<Block*>(node_stmt(block, loc));
+    } else if (!p->is_foreign) {
+      err(loc, "compiler_get_code: a Code_Procedure_Header without a body (body_or_null) that is not .FOREIGN");
+    }
+    return p;
+  }
+
   Expr* need_expr(u64 a, SourceLoc loc, const char* what) {
     if (!a) err(loc, "compiler_get_code: ", what, " is null");
     return node_expr(a, loc);
@@ -2013,6 +2255,10 @@ class Machine {
         Type* t = node_type("Code_Directive");
         if (get_str(a, t, "name", loc) != "insert") break;
         auto* ins = ast().make<Insert>(l, need_expr(get_u(a, t, "expression", ps_, loc), loc, "#insert's expression"));
+        Type* it = node_type("Code_Directive_Insert");
+        ins->remove_code = option_block(get_u(a, it, "remove_block", ps_, loc), "remove", loc);
+        ins->break_code = option_block(get_u(a, it, "break_block", ps_, loc), "break", loc);
+        ins->continue_code = option_block(get_u(a, it, "continue_block", ps_, loc), "continue", loc);
         if (n.src && n.src->kind == NK::Insert) {
           auto* from = static_cast<const Insert*>(n.src);
           ins->insert_scope = from->insert_scope;
@@ -2064,6 +2310,39 @@ class Machine {
     put_node_view(a, t, f, ns, loc);
   }
 
+  // Messages: one Code_Procedure_Header per procedure (a declaration's
+  // expression, and the header of its body once that is checked).
+  std::unordered_map<const ProcLit*, u64> header_nodes_;
+  void put_enclosing_load(u64 a, SourceLoc at, SourceLoc loc) {
+    if (auto f = file_messages_.find(at.file); f != file_messages_.end() && at.line)
+      put_u(a, node_type("Code_Node"), "enclosing_load", ps_, f->second, loc);
+  }
+  u64 message_header(const ProcLit* p, const std::string& name, SourceLoc loc) {
+    auto it = header_nodes_.find(p);
+    if (it != header_nodes_.end()) return it->second;
+    TypingMode mode(*this, nullptr, true);
+    u64 h = header_node(p, name, 0, loc, false);
+    put_enclosing_load(h, p->loc, loc);
+    header_nodes_[p] = h;
+    return h;
+  }
+  // A checked procedure body (for .TYPECHECKED), as typechecked nodes.
+  u64 message_body(const ProcLit* p, SourceLoc loc) {
+    TypingMode mode(*this, nullptr, true);
+    u64 h = message_header(p, p->name, loc);
+    Type* ht = node_type("Code_Procedure_Header");
+    if (u64 b = get_u(h, ht, "body_or_null", ps_, loc)) return b;
+    // The parameters (now declared) resolve to the header's arguments.
+    std::vector<u64> args = get_node_view(h, ht, "arguments", loc);
+    for (size_t i = 0; i < p->params.size() && i < args.size(); ++i)
+      for (Symbol* sym : p->params[i]->syms)
+        if (sym) decl_nodes_[sym] = args[i];
+    u64 b = body_node(h, p->body, 0, loc);
+    put_enclosing_load(b, p->body->loc, loc);
+    put_u(h, ht, "body_or_null", ps_, b, loc);
+    return b;
+  }
+
   // A top-level declaration as a Code_Declaration (for .TYPECHECKED).
   u64 declaration_node(Symbol* s, SourceLoc loc) {
     Decl* d = s->decl;
@@ -2076,8 +2355,7 @@ class Machine {
       put_u(a, base, "l0", 4, s->loc.line, loc);
       put_u(a, base, "c0", 4, s->loc.col, loc);
     }
-    if (auto f = file_messages_.find(s->loc.file); f != file_messages_.end() && s->loc.line)
-      put_u(a, base, "enclosing_load", ps_, f->second, loc);
+    put_enclosing_load(a, s->loc, loc);
     put_str(a, t, "name", s->name, loc);
     bool is_const = d && d->is_const;
     put_u(a, t, "flags", 4, is_const ? 1 : 0, loc);
@@ -2087,16 +2365,17 @@ class Machine {
     switch (s->kind) {
       case SymKind::Proc: case SymKind::PolyProc: {
         ProcLit* p = s->kind == SymKind::Proc ? s->proc : (value && value->kind == NK::ProcLit ? static_cast<ProcLit*>(value) : nullptr);
-        u64 h = new_node("Code_Procedure_Header", 20, p, 0, loc);
+        u64 h;
         Type* ht = node_type("Code_Procedure_Header");
-        put_str(h, ht, "name", s->name, loc);
-        uint32_t flags = s->kind == SymKind::PolyProc ? 1 : 0;
         if (p) {
-          flags |= (p->is_macro ? 2 : 0) | (p->is_foreign ? 4 : 0) | (p->c_call ? 8 : 0) | (p->is_compiler ? 0x10 : 0);
+          h = message_header(p, s->name, loc);
           notes.insert(notes.end(), p->notes.begin(), p->notes.end());
-          put_notes(h, ht, "notes", p->notes, loc);
+        } else {
+          h = new_node("Code_Procedure_Header", NK_PROCEDURE_HEADER, nullptr, 0, loc);
+          put_str(h, ht, "name", s->name, loc);
         }
-        put_u(h, ht, "procedure_flags", 4, flags, loc);
+        if (s->kind == SymKind::PolyProc)
+          put_u(h, ht, "procedure_flags", 4, get_u(h, ht, "procedure_flags", 4, loc) | PH_POLY, loc);
         if (s->kind == SymKind::Proc && s->type) {
           put_u(h, base, "type", ps_, in_.type_id(s->type), loc);
           put_u(a, base, "type", ps_, in_.type_id(s->type), loc);
@@ -2143,7 +2422,7 @@ class Machine {
     std::memset(at(a, sz(t), loc), 0, (size_t)sz(t));
     Type* base = node_type("Message");
     put_u(a, base, "kind", 4, (u64)m.kind, loc);
-    put_u(a, base, "workspace", 8, 1, loc);
+    put_u(a, base, "workspace", 8, (u64)m.workspace, loc);
     if (m.kind == 3) {
       put_u(a, t, "phase", 4, (u64)m.phase, loc);
       put_str(a, t, "executable_name", m.executable_name, loc);
@@ -2173,6 +2452,18 @@ class Machine {
       u64 p = a + (u64)field(t, "declarations");
       store_u(at(p, 8, loc), 8, m.declarations.size());
       store_u(at(p + 8, ps_, loc), ps_, items);
+      Type* bitem = conc(field_type(t, "procedure_bodies"))->elem;  // Typechecked(Code_Procedure_Body)
+      in_.host.prepare_type(bitem);
+      int64_t bsz = sz(bitem);
+      u64 bodies = m.bodies.empty() ? 0 : heap_alloc((i64)m.bodies.size() * bsz, loc, al(bitem));
+      for (size_t i = 0; i < m.bodies.size(); ++i) {
+        u64 ip = bodies + i * (u64)bsz;
+        std::memset(at(ip, bsz, loc), 0, (size_t)bsz);
+        put_u(ip, bitem, "expression", ps_, message_body(m.bodies[i], loc), loc);
+      }
+      u64 q = a + (u64)field(t, "procedure_bodies");
+      store_u(at(q, 8, loc), 8, m.bodies.size());
+      store_u(at(q + 8, ps_, loc), ps_, bodies);
     }
     return make_ptr(a);
   }
@@ -3556,6 +3847,23 @@ class Machine {
         in_.host.compiler_intercept(load_u(eval(a[0]).data(), 1) != 0, loc);
         return Val();
       case Builtin::CompilerWaitForMessage: return wait_for_message(loc);
+      case Builtin::WorkspaceCall: {
+        int op = (int)get_int(eval(a[0]), a[0]->type);
+        int64_t w = (int64_t)get_int(eval(a[1]), a[1]->type);
+        Val v = eval(a[2]);
+        i64 n = (i64)load_u(v.data(), 8);
+        u64 d = load_u(v.data() + 8, ps_);
+        std::string text = n > 0 ? std::string((const char*)at(d, n, loc), (size_t)n) : std::string();
+        Val r(8);
+        store_u(r.data(), 8, (u64)in_.host.workspace_call(op, w, text, loc));
+        return r;
+      }
+      case Builtin::WorkspaceString: {
+        int op = (int)get_int(eval(a[0]), a[0]->type);
+        int64_t w = (int64_t)get_int(eval(a[1]), a[1]->type);
+        std::string text = in_.host.workspace_string(op, w, loc);
+        return make_string((i64)text.size(), text.empty() ? 0 : intern(text, loc));
+      }
       case Builtin::AddBuildString: {
         Val v = eval(a[0]);
         i64 n = (i64)load_u(v.data(), 8);

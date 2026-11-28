@@ -20,6 +20,7 @@
 #include <llvm/TargetParser/Triple.h>
 
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <set>
@@ -146,6 +147,27 @@ class Loader {
     load_file(path, SourceLoc{}, 0);
   }
 
+  // A workspace made by compiler_create_workspace: its files and build
+  // strings (`#load` / `#import` in a string are relative to `dir`).
+  void load_workspace(const std::vector<std::pair<bool, std::string>>& sources, const std::string& name,
+                      const std::string& dir) {
+    prog_.modules.push_back({"", ModuleUnit::Kind::Main, {}});
+    int count = 0;
+    for (auto& [is_file, text] : sources) {
+      if (is_file) {
+        load_file(text, SourceLoc{}, 0);
+        continue;
+      }
+      std::string file = "<workspace " + name + ", build string " + std::to_string(++count) + ">";
+      uint32_t id = sm_.add(file, text);
+      prog_.files.push_back({id, 0, file});
+      std::vector<Stmt*> stmts = parse_file(ast_, sm_, id);
+      scan(stmts, dir, 0);
+      auto& tl = prog_.modules[0].top_level;
+      tl.insert(tl.end(), stmts.begin(), stmts.end());
+    }
+  }
+
  private:
   AstContext& ast_;
   SourceManager& sm_;
@@ -241,6 +263,67 @@ class Loader {
   }
 };
 
+// The workspaces made by compiler_create_workspace (ids 2, 3, ...): what
+// was added to each and its build options. The driver compiles each after
+// the program that made it.
+class Workspaces : public WorkspaceHost {
+ public:
+  struct Entry {
+    std::string name, where;
+    std::vector<std::pair<bool, std::string>> sources;  // (is a file, path or text)
+    std::string output_name, output_path;
+    bool compiled = false;
+  };
+  std::vector<Entry> list;
+
+  int64_t create(const std::string& name, const std::string& where) override {
+    list.push_back(Entry{name, where, {}, "", "", false});
+    return (int64_t)list.size() + 1;
+  }
+  std::string add_string(int64_t w, const std::string& text) override {
+    return add(w, false, text, "add_build_string");
+  }
+  std::string add_file(int64_t w, const std::string& path) override {
+    if (!file_exists(path)) return "add_build_file: cannot open file '" + path + "'";
+    return add(w, true, path, "add_build_file");
+  }
+  std::string set_option(int64_t w, int option, const std::string& value) override {
+    Entry* e = find(w);
+    if (!e) return bad(w, "set_build_options");
+    if (e->compiled) return compiled(w, "set_build_options");
+    if (option == 0) {
+      if (value.find('/') != std::string::npos)
+        return "set_build_options: output_executable_name '" + value + "' has a '/' (the directory is output_path)";
+      e->output_name = value;
+    } else {
+      e->output_path = value;
+    }
+    return "";
+  }
+  std::string get_option(int64_t w, int option, std::string* value) override {
+    Entry* e = find(w);
+    if (!e) return bad(w, "get_build_options");
+    *value = option == 0 ? e->output_name : e->output_path;
+    return "";
+  }
+  Entry* find(int64_t w) { return w >= 2 && w - 2 < (int64_t)list.size() ? &list[(size_t)(w - 2)] : nullptr; }
+
+ private:
+  std::string add(int64_t w, bool file, const std::string& text, const char* what) {
+    Entry* e = find(w);
+    if (!e) return bad(w, what);
+    if (e->compiled) return compiled(w, what);
+    e->sources.push_back({file, text});
+    return "";
+  }
+  static std::string bad(int64_t w, const char* what) {
+    return std::string(what) + ": " + std::to_string(w) + " is not a workspace made by compiler_create_workspace";
+  }
+  static std::string compiled(int64_t w, const char* what) {
+    return std::string(what) + ": workspace " + std::to_string(w) + " is already compiled";
+  }
+};
+
 std::string default_output(const Options& o) {
   std::string stem(llvm::sys::path::stem(o.input));
   switch (o.emit) {
@@ -251,111 +334,20 @@ std::string default_output(const Options& o) {
   return stem;
 }
 
-}  // namespace
-
-int driver_main(int argc, char** argv, const TargetDesc& target) {
-  Options o;
-  o.triple = target.triple;
-  o.cpu = target.cpu;
-  o.features = target.features;
-  o.pic = target.pic_by_default;
-
-  for (int i = 1; i < argc; ++i) {
-    std::string a = argv[i];
-    auto need = [&](const char* what) -> std::string {
-      if (i + 1 >= argc) {
-        std::cerr << target.tool_name << ": missing argument for " << what << "\n";
-        std::exit(2);
-      }
-      return argv[++i];
-    };
-    if (a == "-h" || a == "--help") {
-      usage(target, std::cout);
-      return 0;
-    } else if (a == "--version") {
-      std::cout << target.tool_name << " " << OJAY_VERSION << " (Jai frontend, LLVM backend; target " << target.triple
-                << ")\n";
-      return 0;
-    } else if (a == "-o") {
-      o.output = need("-o");
-    } else if (a == "-c") {
-      o.emit = Emit::Object;
-    } else if (a == "-S") {
-      o.emit = Emit::Assembly;
-    } else if (a == "--emit-llvm") {
-      o.emit = Emit::LLVMIR;
-    } else if (a.size() == 3 && a[0] == '-' && a[1] == 'O' && a[2] >= '0' && a[2] <= '3') {
-      o.opt_level = a[2] - '0';
-    } else if (a == "--target") {
-      o.triple = need("--target");
-    } else if (a == "--cpu") {
-      o.cpu = need("--cpu");
-    } else if (a == "--features") {
-      o.features = need("--features");
-    } else if (a == "--abi") {
-      o.abi = need("--abi");
-    } else if (a == "--pic") {
-      o.pic = true;
-    } else if (a == "--no-pic") {
-      o.pic = false;
-    } else if (a == "-I") {
-      o.import_dirs.push_back(need("-I"));
-    } else if (a.rfind("-I", 0) == 0 && a.size() > 2) {
-      o.import_dirs.push_back(a.substr(2));
-    } else if (a == "--no-bounds-check") {
-      o.bounds_checks = false;
-    } else if (!a.empty() && a[0] == '-') {
-      std::cerr << target.tool_name << ": unknown option '" << a << "' (see --help)\n";
-      return 2;
-    } else if (o.input.empty()) {
-      o.input = a;
-    } else {
-      std::cerr << target.tool_name << ": only one input file is supported (got '" << o.input << "' and '" << a
-                << "')\n";
-      return 2;
-    }
-  }
-  if (o.input.empty()) {
-    usage(target, std::cerr);
-    return 2;
-  }
-  if (o.output.empty()) o.output = default_output(o);
-
-  // ---------------------------------------------------------------- backend setup
-  llvm::InitializeAllTargetInfos();
-  llvm::InitializeAllTargets();
-  llvm::InitializeAllTargetMCs();
-  llvm::InitializeAllAsmPrinters();
-  llvm::InitializeAllAsmParsers();
-
-  o.triple = llvm::Triple::normalize(o.triple);
-  llvm::Triple triple(o.triple);
-  std::string err;
-  const llvm::Target* tgt = llvm::TargetRegistry::lookupTarget(triple, err);
-  if (!tgt) {
-    std::cerr << target.tool_name << ": unknown target '" << o.triple << "': " << err << "\n";
-    return 1;
-  }
-  llvm::TargetOptions topts;
-  topts.MCOptions.ABIName = o.abi;
-  if (triple.getEnvironment() == llvm::Triple::EABIHF || triple.getEnvironment() == llvm::Triple::GNUEABIHF)
-    topts.FloatABIType = llvm::FloatABI::Hard;
-  llvm::Reloc::Model reloc = o.pic ? llvm::Reloc::PIC_ : llvm::Reloc::Static;
-  llvm::CodeGenOptLevel cg_level = o.opt_level == 0   ? llvm::CodeGenOptLevel::None
-                                   : o.opt_level == 1 ? llvm::CodeGenOptLevel::Less
-                                   : o.opt_level == 2 ? llvm::CodeGenOptLevel::Default
-                                                      : llvm::CodeGenOptLevel::Aggressive;
-  std::unique_ptr<llvm::TargetMachine> tm(
-      tgt->createTargetMachine(triple, o.cpu, o.features, topts, reloc, std::nullopt, cg_level));
-  if (!tm) {
-    std::cerr << target.tool_name << ": could not create target machine for '" << o.triple << "'\n";
-    return 1;
-  }
-
+// Compiles one program (what `load` loads) into o.output. Returns the exit status.
+int compile_program(const Options& o, const TargetDesc& target, llvm::TargetMachine* tm_, const llvm::Triple& triple,
+                    const std::function<void(Loader&)>& load, const std::string& module_name, int64_t workspace,
+                    Workspaces& workspaces) {
+  struct TmRef {
+    llvm::TargetMachine* p;
+    llvm::TargetMachine* get() const { return p; }
+    llvm::TargetMachine* operator->() const { return p; }
+  } tm{tm_};
   SourceManager sm;
   AstContext ast;
   Program prog;
-  TypeTable types(TargetLayout{target.pointer_size});
+  // (The triple's pointer size: --target may name another architecture.)
+  TypeTable types(TargetLayout{triple.isArch64Bit() ? 8 : triple.isArch32Bit() ? 4 : target.pointer_size});
 
   llvm::LLVMContext ctx;
   // Errors LLVM reports while emitting code (e.g. a bad #asm instruction) fail the compilation.
@@ -401,7 +393,7 @@ int driver_main(int argc, char** argv, const TargetDesc& target) {
     built = true;
     CodegenOptions copts;
     copts.bounds_checks = o.bounds_checks;
-    copts.module_name = o.input;
+    copts.module_name = module_name;
     copts.abi = o.abi;
     // Match the AAPCS bare-metal ABI used by arm-none-eabi libraries.
     copts.short_enums = target.platform == Platform::BareMetal && (triple.isARM() || triple.isThumb());
@@ -457,7 +449,7 @@ int driver_main(int argc, char** argv, const TargetDesc& target) {
   bool write_ok = true;
   try {
     Loader loader(ast, sm, prog, o.import_dirs);
-    loader.load_main(o.input);
+    load(loader);
     SemaOptions so;
     llvm::Triple tr(llvm::Triple::normalize(o.triple));
     so.cpu = tr.isX86() ? "X64" : tr.isAArch64() ? "ARM64" : tr.isARM() || tr.isThumb() ? "ARM32"
@@ -466,6 +458,8 @@ int driver_main(int argc, char** argv, const TargetDesc& target) {
     so.build_target_code = build;
     so.write_output = [&] { return write_ok = write(); };
     so.output_name = o.output;
+    so.workspace = workspace;
+    so.workspaces = &workspaces;
     analyze(ast, sm, types, prog, so);
   } catch (const CompileError& e) {
     print_warnings(sm, prog);
@@ -485,6 +479,145 @@ int driver_main(int argc, char** argv, const TargetDesc& target) {
   }
   if (!written) write_ok = write();
   return write_ok ? 0 : 1;
+}
+
+}  // namespace
+
+int driver_main(int argc, char** argv, const TargetDesc& target) {
+  Options o;
+  o.triple = target.triple;
+  o.cpu = target.cpu;
+  o.features = target.features;
+  o.pic = target.pic_by_default;
+  bool cpu_given = false, features_given = false;
+
+  for (int i = 1; i < argc; ++i) {
+    std::string a = argv[i];
+    auto need = [&](const char* what) -> std::string {
+      if (i + 1 >= argc) {
+        std::cerr << target.tool_name << ": missing argument for " << what << "\n";
+        std::exit(2);
+      }
+      return argv[++i];
+    };
+    if (a == "-h" || a == "--help") {
+      usage(target, std::cout);
+      return 0;
+    } else if (a == "--version") {
+      std::cout << target.tool_name << " " << OJAY_VERSION << " (Jai frontend, LLVM backend; target " << target.triple
+                << ")\n";
+      return 0;
+    } else if (a == "-o") {
+      o.output = need("-o");
+    } else if (a == "-c") {
+      o.emit = Emit::Object;
+    } else if (a == "-S") {
+      o.emit = Emit::Assembly;
+    } else if (a == "--emit-llvm") {
+      o.emit = Emit::LLVMIR;
+    } else if (a.size() == 3 && a[0] == '-' && a[1] == 'O' && a[2] >= '0' && a[2] <= '3') {
+      o.opt_level = a[2] - '0';
+    } else if (a == "--target") {
+      o.triple = need("--target");
+    } else if (a == "--cpu") {
+      o.cpu = need("--cpu");
+      cpu_given = true;
+    } else if (a == "--features") {
+      o.features = need("--features");
+      features_given = true;
+    } else if (a == "--abi") {
+      o.abi = need("--abi");
+    } else if (a == "--pic") {
+      o.pic = true;
+    } else if (a == "--no-pic") {
+      o.pic = false;
+    } else if (a == "-I") {
+      o.import_dirs.push_back(need("-I"));
+    } else if (a.rfind("-I", 0) == 0 && a.size() > 2) {
+      o.import_dirs.push_back(a.substr(2));
+    } else if (a == "--no-bounds-check") {
+      o.bounds_checks = false;
+    } else if (!a.empty() && a[0] == '-') {
+      std::cerr << target.tool_name << ": unknown option '" << a << "' (see --help)\n";
+      return 2;
+    } else if (o.input.empty()) {
+      o.input = a;
+    } else {
+      std::cerr << target.tool_name << ": only one input file is supported (got '" << o.input << "' and '" << a
+                << "')\n";
+      return 2;
+    }
+  }
+  if (o.input.empty()) {
+    usage(target, std::cerr);
+    return 2;
+  }
+  if (o.output.empty()) o.output = default_output(o);
+
+  // ---------------------------------------------------------------- backend setup
+  llvm::InitializeAllTargetInfos();
+  llvm::InitializeAllTargets();
+  llvm::InitializeAllTargetMCs();
+  llvm::InitializeAllAsmPrinters();
+  llvm::InitializeAllAsmParsers();
+
+  o.triple = llvm::Triple::normalize(o.triple);
+  llvm::Triple triple(o.triple);
+  // Another architecture (--target): its generic CPU, unless --cpu / --features say otherwise.
+  if (triple.getArch() != llvm::Triple(llvm::Triple::normalize(target.triple)).getArch()) {
+    if (!cpu_given) o.cpu = "generic";
+    if (!features_given) o.features = "";
+  }
+  std::string err;
+  const llvm::Target* tgt = llvm::TargetRegistry::lookupTarget(triple, err);
+  if (!tgt) {
+    std::cerr << target.tool_name << ": unknown target '" << o.triple << "': " << err << "\n";
+    return 1;
+  }
+  llvm::TargetOptions topts;
+  topts.MCOptions.ABIName = o.abi;
+  if (triple.getEnvironment() == llvm::Triple::EABIHF || triple.getEnvironment() == llvm::Triple::GNUEABIHF)
+    topts.FloatABIType = llvm::FloatABI::Hard;
+  llvm::Reloc::Model reloc = o.pic ? llvm::Reloc::PIC_ : llvm::Reloc::Static;
+  llvm::CodeGenOptLevel cg_level = o.opt_level == 0   ? llvm::CodeGenOptLevel::None
+                                   : o.opt_level == 1 ? llvm::CodeGenOptLevel::Less
+                                   : o.opt_level == 2 ? llvm::CodeGenOptLevel::Default
+                                                      : llvm::CodeGenOptLevel::Aggressive;
+  std::unique_ptr<llvm::TargetMachine> tm(
+      tgt->createTargetMachine(triple, o.cpu, o.features, topts, reloc, std::nullopt, cg_level));
+  if (!tm) {
+    std::cerr << target.tool_name << ": could not create target machine for '" << o.triple << "'\n";
+    return 1;
+  }
+
+  Workspaces workspaces;
+  std::string main_dir(llvm::sys::path::parent_path(o.input));
+  int rc = compile_program(o, target, tm.get(), triple, [&](Loader& l) { l.load_main(o.input); }, o.input, 1,
+                           workspaces);
+  if (rc != 0) return rc;
+  // The workspaces the program made (and those they made), each into its own file.
+  for (size_t i = 0; i < workspaces.list.size(); ++i) {
+    Workspaces::Entry& e = workspaces.list[i];
+    e.compiled = true;
+    if (e.sources.empty()) continue;  // (nothing was added: no output)
+    int64_t id = (int64_t)i + 2;
+    Options wo = o;
+    std::string name = e.output_name;
+    if (name.empty()) name = std::string(llvm::sys::path::stem(o.output)) + "_workspace" + std::to_string(id);
+    std::string dir = e.output_path.empty() ? std::string(llvm::sys::path::parent_path(o.output)) : e.output_path;
+    wo.output = (dir.empty() ? "" : dir + "/") + name + (o.emit == Emit::Object ? ".o" : o.emit == Emit::Assembly ? ".s" : ".ll");
+    std::vector<std::pair<bool, std::string>> sources = e.sources;
+    std::string label = e.name.empty() ? std::to_string(id) : e.name;
+    std::string where = e.where, wname = e.name;
+    rc = compile_program(wo, target, tm.get(), triple,
+                         [&](Loader& l) { l.load_workspace(sources, label, main_dir); }, label, id, workspaces);
+    if (rc != 0) {
+      std::cerr << "note: in workspace " << id << (wname.empty() ? "" : " (\"" + wname + "\")")
+                << ", made by compiler_create_workspace at " << where << "\n";
+      return rc;
+    }
+  }
+  return 0;
 }
 
 }  // namespace ojay

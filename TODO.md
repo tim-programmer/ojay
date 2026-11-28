@@ -4,24 +4,25 @@ What is implemented is documented in `README.md`; this file lists only what is n
 
 ## Language
 
-- [ ] Compiler integration: `#run,host`; the message loop's other workspaces
-      (`compiler_create_workspace`); `.TYPECHECKED` messages for imported modules' declarations and
-      for procedure bodies; node types for the syntax that is still `.OTHER` (type expressions,
-      procedure literals, `#insert` with options, `#assert`, ...)
+- [ ] Compiler integration: `#run,host`; intercepting a workspace made by
+      `compiler_create_workspace` from the program that made it (its messages); node types for the
+      syntax that is still `.OTHER` (struct and enum definitions, short lambdas, `#if`, `using`,
+      `push_context`, ...); `add_build_file` into the current workspace
 - [ ] Threads: preemptive scheduling on bare metal (an RTOS; the scheduler is cooperative), wait
       timeouts measured against a clock there
 
 ## C ABI
 
 - [ ] Other targets' C ABIs (only scalars cross the C boundary there): Apple's AArch64 variant,
-      Windows x64; a runtime library for AArch64 Linux
+      Windows x64
+- [ ] AArch64 Linux: `#asm` (its registers and syntax), a static runtime without libc
 - [ ] RISC-V ilp32f / ilp32d runtimes on real hardware (verified under QEMU `virt` only), with a
       chip's UART console
 
 ## Runtime and modules
 
-- [ ] More modules: `POSIX` for other targets (AArch64 Linux, macOS); `File` on bare metal without a
-      debugger (flash storage)
+- [ ] More modules: `POSIX` for other targets (macOS); `File` on bare metal without a debugger
+      (flash storage)
 
 ## Targets and boards
 

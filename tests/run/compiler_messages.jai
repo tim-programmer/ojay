@@ -54,6 +54,7 @@ base_name :: (path: string) -> string #compiler { return path_filename(path); }
                 tc := cast(*Message_Typechecked) message;
                 for tc.declarations {
                     decl := it.expression;
+                    if decl.enclosing_load && decl.enclosing_load.enclosing_import  continue;  // (the modules')
                     print("declared % in %", decl.name, base_name(decl.enclosing_load.fully_pathed_filename));
                     value := decl.expression;
                     if value && value.kind != .PROCEDURE_HEADER {

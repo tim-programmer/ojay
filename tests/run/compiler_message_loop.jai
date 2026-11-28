@@ -38,6 +38,7 @@ counter := 10;
                 tc := cast(*Message_Typechecked) message;
                 for tc.declarations {
                     decl := it.expression;
+                    if decl.enclosing_load && decl.enclosing_load.enclosing_import  continue;  // (the modules')
                     notes: [..] string;
                     for decl.notes  array_add(*notes, it.text);
                     print("declared % (kind %, type %) notes %\n", decl.name, decl.expression.kind,

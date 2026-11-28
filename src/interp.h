@@ -64,6 +64,7 @@ class InterpHost {
     int kind = 0;
     int phase = 0;
     std::vector<Symbol*> declarations;
+    std::vector<ProcLit*> bodies;  // TYPECHECKED: the procedure bodies checked since the last one
     // IMPORT: the module (unit index, name, main file's path); FILE: the file
     // (SourceManager id, path) and its unit (0: the main program).
     int unit = 0;
@@ -72,10 +73,17 @@ class InterpHost {
     // PRE_ / POST_WRITE_EXECUTABLE: the output file, and whether writing it failed.
     std::string executable_name;
     bool write_failed = false;
+    int64_t workspace = 1;
   };
   virtual void compiler_intercept(bool on, SourceLoc loc) = 0;
   virtual CompilerMessage compiler_next_message(SourceLoc loc) = 0;
   virtual void compiler_add_build_string(const std::string& text, SourceLoc loc) = 0;
+  // compiler_create_workspace and the other workspaces' build strings, files
+  // and options (op: 0 create, 1 current workspace, 2 add_build_string,
+  // 3 add_build_file, 4 / 5 set output_executable_name / output_path); and
+  // the options as strings (op 0 / 1).
+  virtual int64_t workspace_call(int op, int64_t w, const std::string& text, SourceLoc loc) = 0;
+  virtual std::string workspace_string(int op, int64_t w, SourceLoc loc) = 0;
 };
 
 class Interpreter {

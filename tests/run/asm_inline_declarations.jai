@@ -1,5 +1,6 @@
 // #asm registers declared where they are first used (`mov t:, x`: a gpr;
 // `t: vec`, `=== reg` may follow), and #bytes (raw instruction bytes).
+// SKIP: aarch64
 #import "Basic";
 
 #if CPU == .X64  Word :: s64;

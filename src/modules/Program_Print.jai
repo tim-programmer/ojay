@@ -75,6 +75,10 @@ operand :: (b: *String_Builder, node: *Code_Node, depth: int, outer := 6, right 
         paren = p < outer || (right && p == outer);
     } else if node && node.kind == .IF_EXPRESSION {
         paren = true;
+    } else if node && (node.kind == .CAST || node.kind == .PROCEDURE_HEADER ||
+                       (node.kind == .UNARY_OPERATOR &&
+                        (cast(*Code_Unary_Operator) node).operator_type != xx Operator_Type.DEREFERENCE)) {
+        paren = outer >= 7;  // (the operand of a postfix operator: `(cast(T) x).y`, `(-x).*`)
     }
     if paren  append(b, "(");
     print_node(b, node, depth);
@@ -125,7 +129,7 @@ print_node :: (b: *String_Builder, node: *Code_Node, depth: int) #compiler {
         case .UNARY_OPERATOR;
             u := cast(*Code_Unary_Operator) node;
             if u.operator_type == xx Operator_Type.DEREFERENCE {
-                operand(b, u.subexpression, depth);
+                operand(b, u.subexpression, depth, 7);
                 append(b, ".*");
             } else {
                 append(b, operator_to_string(u.operator_type));
@@ -134,7 +138,7 @@ print_node :: (b: *String_Builder, node: *Code_Node, depth: int) #compiler {
         case .BINARY_OPERATOR;
             o := cast(*Code_Binary_Operator) node;
             if o.operator_type == #char "." {
-                if o.left  operand(b, o.left, depth);
+                if o.left  operand(b, o.left, depth, 7);
                 append(b, ".");
                 print_node(b, o.right, depth);
             } else {
@@ -145,7 +149,7 @@ print_node :: (b: *String_Builder, node: *Code_Node, depth: int) #compiler {
             }
         case .PROCEDURE_CALL;
             c := cast(*Code_Procedure_Call) node;
-            print_node(b, c.procedure_expression, depth);
+            operand(b, c.procedure_expression, depth, 7);
             append(b, "(");
             for c.arguments_unsorted {
                 if it_index  append(b, ", ");
@@ -168,7 +172,7 @@ print_node :: (b: *String_Builder, node: *Code_Node, depth: int) #compiler {
             operand(b, c.expression, depth);
         case .ARRAY_SUBSCRIPT;
             s := cast(*Code_Array_Subscript) node;
-            operand(b, s.array_or_pointer_expression, depth);
+            operand(b, s.array_or_pointer_expression, depth, 7);
             append(b, "[");
             print_node(b, s.subscript_expression, depth);
             append(b, "]");
@@ -295,6 +299,33 @@ print_node :: (b: *String_Builder, node: *Code_Node, depth: int) #compiler {
                 case "isa";
                     print_to_builder(b, "#type,% ", d.name);
                     print_node(b, d.expression, depth);
+                case "insert";
+                    append(b, "#insert ");
+                    i := cast(*Code_Directive_Insert) node;
+                    if i.remove_block || i.break_block || i.continue_block {
+                        append(b, "(");
+                        first := true;
+                        option :: (b: *String_Builder, name: string, block: *Code_Block, first: *bool, depth: int) #compiler {
+                            if !block  return;
+                            if !first.*  append(b, ", ");
+                            first.* = false;
+                            print_to_builder(b, "% = ", name);
+                            print_node(b, block, depth);
+                        }
+                        option(b, "remove", i.remove_block, *first, depth);
+                        option(b, "break", i.break_block, *first, depth);
+                        option(b, "continue", i.continue_block, *first, depth);
+                        append(b, ") ");
+                    }
+                    print_node(b, d.expression, depth);
+                case "assert";
+                    append(b, "#assert ");
+                    print_node(b, d.expression, depth);
+                    m := (cast(*Code_Directive_Assert) node).message;
+                    if m {
+                        append(b, ", ");
+                        print_node(b, m, depth);
+                    }
                 case;
                     print_to_builder(b, "#%", d.name);
                     if d.expression {
@@ -302,6 +333,87 @@ print_node :: (b: *String_Builder, node: *Code_Node, depth: int) #compiler {
                         print_node(b, d.expression, depth);
                     }
             }
+        case .TYPE_INSTANTIATION;
+            t := cast(*Code_Type_Instantiation) node;
+            if t.inst_flags & .POINTER {
+                append(b, "*");
+                print_node(b, t.pointer_to, depth);
+            } else if t.inst_flags & .PROCEDURE {
+                append(b, "(");
+                for t.argument_types {
+                    if it_index  append(b, ", ");
+                    if it_index == t.variadic_index && it.kind == .TYPE_INSTANTIATION {
+                        append(b, "..");  // (its type is the view `[] T`)
+                        print_node(b, (cast(*Code_Type_Instantiation) it).array_element_type, depth);
+                    } else {
+                        print_node(b, it, depth);
+                    }
+                }
+                append(b, ")");
+                if t.return_types.count == 1 {
+                    append(b, " -> ");
+                    print_node(b, t.return_types[0], depth);
+                } else if t.return_types.count {
+                    append(b, " -> (");
+                    for t.return_types {
+                        if it_index  append(b, ", ");
+                        print_node(b, it, depth);
+                    }
+                    append(b, ")");
+                }
+                if t.inst_flags & .C_CALL  append(b, " #c_call");
+            } else {
+                if t.inst_flags & .ARRAY_FIXED {
+                    append(b, "[");
+                    print_node(b, t.array_dimension, depth);
+                    append(b, "] ");
+                } else {
+                    append(b, ifx t.inst_flags & .ARRAY_DYNAMIC then "[..] " else "[] ");
+                }
+                print_node(b, t.array_element_type, depth);
+            }
+        case .PROCEDURE_HEADER;
+            h := cast(*Code_Procedure_Header) node;
+            append(b, "(");
+            for h.arguments {
+                if it_index  append(b, ", ");
+                if it.flags & .USING       append(b, "using ");
+                if it.flags & .BAKED       append(b, "$");
+                if it.flags & .AUTO_BAKED  append(b, "$$");
+                append(b, it.name);
+                if it.type_inst {
+                    append(b, ": ");
+                    if it.flags & .VARARGS  append(b, "..");
+                    print_node(b, it.type_inst, depth);
+                    if it.expression  append(b, " = ");
+                } else if it.expression {
+                    append(b, " := ");
+                }
+                if it.expression  print_node(b, it.expression, depth);
+            }
+            append(b, ")");
+            if h.returns.count {
+                append(b, " -> ");
+                named := false;
+                for h.returns  if it.name.count  named = true;
+                if named || h.returns.count > 1  append(b, "(");
+                for h.returns {
+                    if it_index  append(b, ", ");
+                    if it.name.count  print_to_builder(b, "%: ", it.name);
+                    print_node(b, it.type_inst, depth);
+                }
+                if named || h.returns.count > 1  append(b, ")");
+            }
+            if h.procedure_flags & .MACRO     append(b, " #expand");
+            if h.procedure_flags & .FOREIGN   append(b, " #foreign");
+            else if h.procedure_flags & .C_CALL  append(b, " #c_call");
+            if h.procedure_flags & .COMPILER  append(b, " #compiler");
+            if h.body_or_null {
+                append(b, " ");
+                print_node(b, h.body_or_null, depth);
+            }
+        case .PROCEDURE_BODY;
+            print_node(b, (cast(*Code_Procedure_Body) node).block, depth);
         case;
             append(b, "<...>");  // syntax without a node type of its own
     }

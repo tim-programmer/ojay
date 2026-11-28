@@ -883,6 +883,8 @@ class Checker : public InterpHost {
     add_builtin(core_, "__ojay_compiler_intercept", Builtin::CompilerIntercept);
     add_builtin(core_, "__ojay_compiler_wait_for_message", Builtin::CompilerWaitForMessage);
     add_builtin(core_, "__ojay_add_build_string", Builtin::AddBuildString);
+    add_builtin(core_, "__ojay_workspace_call", Builtin::WorkspaceCall);
+    add_builtin(core_, "__ojay_workspace_string", Builtin::WorkspaceString);
     auto get = [&](const char* name) {
       Symbol* sym = core_->syms.at(name);
       resolve(sym);
@@ -1365,18 +1367,97 @@ class Checker : public InterpHost {
     intercepting_ = on;
   }
 
-  // The top-level declarations of the main program from global_order_[from..].
-  std::vector<Symbol*> main_declarations(size_t from) {
+  // The top-level declarations of the main program and its modules from
+  // global_order_[from..].
+  std::vector<Symbol*> unit_declarations(size_t from) {
+    std::unordered_set<Scope*> units;
+    for (auto& m : prog_.modules) units.insert(m.scope);
     std::vector<Symbol*> out;
     for (size_t i = from; i < global_order_.size(); ++i) {
       Symbol* s = global_order_[i];
-      bool in_main = false;  // (the program's scope, or one of its files' scopes)
-      for (Scope* sc = s->scope; sc && !in_main; sc = sc->parent) in_main = sc == global_;
-      if (!in_main) continue;
+      bool in_unit = false;  // (a unit's scope, or one of its files' scopes)
+      for (Scope* sc = s->scope; sc && !in_unit; sc = sc->parent) in_unit = units.count(sc) > 0;
+      if (!in_unit) continue;
       if (s->kind == SymKind::Builtin || s->kind == SymKind::Library || s->kind == SymKind::Module) continue;
       out.push_back(s);
     }
     return out;
+  }
+
+  // The procedure bodies checked since the last call.
+  std::vector<ProcLit*> checked_bodies_;
+  size_t bodies_reported_ = 0;
+  std::vector<ProcLit*> new_bodies() {
+    std::vector<ProcLit*> out(checked_bodies_.begin() + (long)bodies_reported_, checked_bodies_.end());
+    bodies_reported_ = checked_bodies_.size();
+    return out;
+  }
+
+  // Whether `name` can be found from scope `s` (without resolving anything;
+  // names that a `using` may provide count as found).
+  bool name_visible(Scope* s, const std::string& name) {
+    for (; s; s = s->parent) {
+      if (s->syms.count(name) || !s->usings.empty()) return true;
+      for (Scope* im : s->imports) {
+        auto it = im->syms.find(name);
+        if (it != im->syms.end() && exported_sym(it->second)) return true;
+      }
+      if (s->also && name_visible(s->also, name)) return true;
+    }
+    return false;
+  }
+
+  // Whether every name procedure p's body uses is declared (in the body, as
+  // a parameter, or visible where p is): a body that uses names a message
+  // loop has not added yet waits for them.
+  bool body_ready(ProcLit* p) {
+    CloneMap map;
+    clone_stmt(ast_, p->body, &map);
+    for (Decl* d : p->params) clone_stmt(ast_, d, &map);
+    std::unordered_set<std::string> local{"it", "it_index"};
+    std::vector<const Ident*> used;
+    for (auto& [orig, copy] : map) {
+      switch (orig->kind) {
+        case NK::Ident: {
+          auto* id = static_cast<const Ident*>(orig);
+          if (id->poly) local.insert(id->name);
+          else if (!id->backtick) used.push_back(id);
+          break;
+        }
+        case NK::Decl:
+          for (const DeclName& n : static_cast<const Decl*>(orig)->names) local.insert(n.name);
+          break;
+        case NK::For:
+          local.insert(static_cast<const For*>(orig)->it_name);
+          local.insert(static_cast<const For*>(orig)->index_name);
+          break;
+        default:
+          break;
+      }
+    }
+    for (const Ident* id : used)
+      if (!local.count(id->name) && !name_visible(p->scope, id->name)) return false;
+    return true;
+  }
+
+  // Checks the procedure bodies (and lays out the structs) that can be
+  // checked now: those whose names are all declared.
+  void check_ready_bodies() {
+    ContextGuard guard(*this);
+    ComptimeMode mode(*this, false, nullptr, false);
+    std::vector<MacroCtx> saved_macros = std::move(macros_);
+    macros_.clear();
+    for (bool progress = true; progress;) {
+      progress = false;
+      for (; structs_done_ < all_structs_.size(); ++structs_done_) complete_type(all_structs_[structs_done_], SourceLoc{});
+      for (size_t i = pending_done_; i < pending_.size(); ++i) {
+        ProcLit* p = pending_[i];
+        if (p->body_checked || !body_ready(p)) continue;
+        check_proc_body(p);
+        progress = true;
+      }
+    }
+    macros_ = std::move(saved_macros);
   }
 
   CompilerMessage compiler_next_message(SourceLoc loc) override {
@@ -1386,9 +1467,11 @@ class Checker : public InterpHost {
     MessageState& st = message_state_;
     if (st.queue.empty()) {
       auto typechecked = [&](std::vector<Symbol*> decls) {
+        check_ready_bodies();
         CompilerMessage m;
         m.kind = 4;  // TYPECHECKED
         m.declarations = std::move(decls);
+        m.bodies = new_bodies();
         st.queue.push_back(std::move(m));
         CompilerMessage p;
         p.kind = 3;  // PHASE
@@ -1437,11 +1520,42 @@ class Checker : public InterpHost {
           st.queue.push_back(fm);
         }
         st.queue.push_back(phase(0));  // ALL_SOURCE_CODE_PARSED
-        typechecked(main_declarations(0));
+        typechecked(unit_declarations(0));
       } else if (!build_strings_.empty()) {
         size_t before = global_order_.size();
+        size_t files_before = prog_.files.size();
         compile_build_strings();
-        typechecked(main_declarations(before));
+        for (size_t i = files_before; i < prog_.files.size(); ++i) {
+          CompilerMessage fm;
+          fm.kind = 1;  // FILE
+          fm.unit = 0;
+          fm.file = prog_.files[i].id;
+          fm.path = prog_.files[i].path;
+          st.queue.push_back(fm);
+        }
+        typechecked(unit_declarations(before));
+      } else if (backend_stage_ == 0 && [&] {
+                   // The bodies that waited for names: checked now (or the errors are reported).
+                   ContextGuard guard(*this);
+                   ComptimeMode mode(*this, false, nullptr, false);
+                   std::vector<MacroCtx> saved_macros = std::move(macros_);
+                   macros_.clear();
+                   size_t before = checked_bodies_.size();
+                   finish_checking();
+                   macros_ = std::move(saved_macros);
+                   bool waited = checked_bodies_.size() > before;
+                   // The bodies checked since the last message (also those the
+                   // message loop's own calls needed): reported; after the ones
+                   // that waited, the compiler is out of work again.
+                   if (checked_bodies_.size() > bodies_reported_) {
+                     CompilerMessage m;
+                     m.kind = 4;  // TYPECHECKED
+                     m.bodies = new_bodies();
+                     st.queue.push_back(std::move(m));
+                     if (waited) st.queue.push_back(phase(1));  // TYPECHECKED_ALL_WE_CAN
+                   }
+                   return !st.queue.empty();
+                 }()) {
       } else if (backend_stage_ == 0 && opts_.build_target_code) {
         // Nothing more to add: the rest of the program is checked and its code generated.
         finish_program();
@@ -1465,7 +1579,54 @@ class Checker : public InterpHost {
     }
     CompilerMessage m = st.queue.front();
     if (!(st.complete && st.queue.size() == 1)) st.queue.pop_front();  // (COMPLETE stays)
+    m.workspace = opts_.workspace;
     return m;
+  }
+
+  // ---- other workspaces (compiler_create_workspace): handed to the driver.
+  WorkspaceHost& workspaces(SourceLoc loc) {
+    if (!opts_.workspaces) fail(loc, "compiler_create_workspace: this compilation has no other workspaces");
+    return *opts_.workspaces;
+  }
+  int64_t workspace_call(int op, int64_t w, const std::string& text, SourceLoc loc) override {
+    if (op == 1) return opts_.workspace;
+    if (op == 0) {  // (text: the name, a newline, and where the call is)
+      size_t nl = text.rfind('\n');
+      return workspaces(loc).create(text.substr(0, nl), nl == std::string::npos ? sm_.describe(loc) : text.substr(nl + 1));
+    }
+    if (w == opts_.workspace)
+      fail(loc, op == 2   ? "add_build_string: internal error (the current workspace)"
+                : op == 3 ? "add_build_file: the current workspace's files are the ones it #loads (add_build_file adds "
+                            "files to a workspace made by compiler_create_workspace)"
+                          : "set_build_options: the current workspace's output is given on the command line (-o); "
+                            "set_build_options changes a workspace made by compiler_create_workspace");
+    std::string e = op == 2 ? workspaces(loc).add_string(w, text)
+                    : op == 3 ? workspaces(loc).add_file(w, text)
+                    : op == 4 || op == 5 ? workspaces(loc).set_option(w, op - 4, text)
+                                         : cat("internal error: workspace operation ", op);
+    if (!e.empty()) fail(loc, e);
+    return 0;
+  }
+  std::string workspace_string(int op, int64_t w, SourceLoc loc) override {
+    if (w == opts_.workspace) {
+      if (op == 0) return std::string(llvm_stem(opts_.output_name));
+      return llvm_parent(opts_.output_name);
+    }
+    std::string v;
+    std::string e = workspaces(loc).get_option(w, op, &v);
+    if (!e.empty()) fail(loc, e);
+    return v;
+  }
+  // (The output file's name without directory and extension, and its directory.)
+  static std::string llvm_stem(const std::string& path) {
+    size_t slash = path.find_last_of('/');
+    std::string base = slash == std::string::npos ? path : path.substr(slash + 1);
+    size_t dot = base.find_last_of('.');
+    return dot == std::string::npos || dot == 0 ? base : base.substr(0, dot);
+  }
+  static std::string llvm_parent(const std::string& path) {
+    size_t slash = path.find_last_of('/');
+    return slash == std::string::npos ? std::string() : path.substr(0, slash);
   }
 
   void compiler_add_build_string(const std::string& text, SourceLoc loc) override {
@@ -1489,7 +1650,9 @@ class Checker : public InterpHost {
     proc_ = nullptr;
     loops_.clear();
     for (auto& [text, at] : strings) {
-      uint32_t id = sm_.add(cat("<build string ", ++build_string_count_, " from ", sm_.describe(at), ">"), text, at);
+      std::string name = cat("<build string ", ++build_string_count_, " from ", sm_.describe(at), ">");
+      uint32_t id = sm_.add(name, text, at);
+      prog_.files.push_back({id, 0, name});  // (a file of the main program: a .FILE message)
       std::vector<Stmt*> stmts = parse_source_stmts(ast_, sm_, id, true);
       scope_ = global_;
       size_t before = global_order_.size();
@@ -2184,13 +2347,18 @@ class Checker : public InterpHost {
     if (p->body_checked) return;
     p->body_checked = true;
     auto inst = poly_instances_.find(p);
-    if (inst == poly_instances_.end()) return check_proc_body_inner(p);
+    if (inst == poly_instances_.end()) {
+      check_proc_body_inner(p);
+      checked_bodies_.push_back(p);
+      return;
+    }
     try {
       check_proc_body_inner(p);
     } catch (const CompileError& e) {
       throw CompileError(e.loc, cat(e.what(), "\n    in polymorphic procedure '", p->name, "' with ",
                                     inst->second.desc, ", first called at ", sm_.describe(inst->second.use)));
     }
+    checked_bodies_.push_back(p);
   }
 
   void check_proc_body_inner(ProcLit* p) {
@@ -3088,7 +3256,8 @@ class Checker : public InterpHost {
                            "Code_If_Expression", "Code_Block", "Code_Declaration", "Code_If", "Code_While", "Code_For",
                            "Code_Return", "Code_Break_Continue", "Code_Defer", "Code_Note", "Code_Struct",
                            "Code_Procedure_Header", "Code_Struct_Literal_Info", "Code_Array_Literal_Info",
-                           "Code_Case", "Code_Directive", "Message", "Message_Typechecked", "Message_Phase",
+                           "Code_Case", "Code_Directive", "Code_Directive_Insert", "Code_Directive_Assert",
+                           "Code_Procedure_Body", "Code_Type_Instantiation", "Message", "Message_Typechecked", "Message_Phase",
                            "Message_Import", "Message_File", "Message_Complete"}) {
       Found f = find(tn, loc);
       if (!f.sym || f.sym->kind != SymKind::Type) fail(loc, "internal error: module Compiler has no '", tn, "'");
@@ -7321,6 +7490,21 @@ class Checker : public InterpHost {
         if (!comptime_) fail(c->loc, "compiler_wait_for_message only runs at compile time");
         load_code_node_types(c->loc);
         return T.void_ptr;
+      }
+      case Builtin::WorkspaceCall: {
+        auto& a = positional(c, 3, 3, "__ojay_workspace_call");
+        if (!comptime_) fail(c->loc, "workspaces are only handled at compile time");
+        check_value(a[0], T.s64);
+        check_value(a[1], T.s64);
+        check_value(a[2], T.string_t);
+        return T.s64;
+      }
+      case Builtin::WorkspaceString: {
+        auto& a = positional(c, 2, 2, "__ojay_workspace_string");
+        if (!comptime_) fail(c->loc, "workspaces are only handled at compile time");
+        check_value(a[0], T.s64);
+        check_value(a[1], T.s64);
+        return T.string_t;
       }
       case Builtin::AddBuildString: {
         auto& a = positional(c, 2, 2, "__ojay_add_build_string");

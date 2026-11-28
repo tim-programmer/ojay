@@ -1,6 +1,7 @@
 // Threads on bare metal: cooperative tasks, each with its own stack and
 // context, switched by thread_yield and the waits.
 // SKIP: x86_64
+// SKIP: aarch64
 #import "Basic";
 #import "Thread";
 

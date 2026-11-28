@@ -22,10 +22,12 @@ declares must have the signature the runtime defines it with. That covers the
 RISC-V ilp32f / ilp32d libraries, whose floating-point ABI differs.
 
 Finally it checks the POSIX module (src/modules/POSIX.jai) against the C
-headers of the x86-64 Linux host: every struct's size and its members'
-offsets and sizes (printed by a C program and by the module's own type
-information at compile time), every constant's value, and every #foreign
-function's signature (clang's declaration from the headers against ojay's).
+headers, for each target it supports: x86-64 Linux (the host's headers) and
+AArch64 Linux (the aarch64-linux-gnu cross C library's): every struct's size
+and its members' offsets and sizes (from clang's IR of a C file, and from the
+module's own type information at compile time for that target), every
+constant's value, and every #foreign function's signature (clang's
+declaration from the headers against ojay's).
 
 This is a development check, separate from the compilers; the run tests
 (tests/run/c_abi*.jai with their .c files) check the same lowering by
@@ -350,10 +352,41 @@ POSIX_HEADERS = ["fcntl.h", "unistd.h", "sys/types.h", "sys/stat.h", "sys/time.h
 POSIX_C_STRUCT = {"stat_t": "struct stat"}  # Jai name -> C type (else `struct <name>`)
 
 
-def posix_declarations():
-    """(structs {name: [members]}, functions [names], constants [names]) of POSIX.jai."""
+# The targets the POSIX module supports: ojay's CPU name, clang's target, the
+# C library's sysroot (None: the host's), ojay's flags.
+POSIX_TARGETS = [
+    ("X64", "x86_64-pc-linux-gnu", None, []),
+    ("ARM64", "aarch64-linux-gnu", "aarch64", ["--target", "aarch64-unknown-linux-gnu"]),
+]
+
+
+def posix_source(cpu):
+    """POSIX.jai as seen on CPU `cpu`: each top-level `#if CPU == .X {` ...
+    `} else {` ... `}` block replaced by the branch taken (dedented)."""
     with open(os.path.join(REPO, "src", "modules", "POSIX.jai")) as f:
-        src = f.read()
+        lines = f.read().split("\n")
+    out, mode = [], None  # mode: None outside a block, else whether the current branch is taken
+    for line in lines:
+        m = re.match(r"^#if CPU == \.(\w+) \{$", line)
+        if m:
+            mode = m.group(1) == cpu
+            continue
+        if mode is not None and line == "} else {":
+            mode = not mode
+            continue
+        if mode is not None and line == "}":
+            mode = None
+            continue
+        if mode is None:
+            out.append(line)
+        elif mode:
+            out.append(line[4:] if line.startswith("    ") else line)
+    return "\n".join(out)
+
+
+def posix_declarations(cpu):
+    """(structs {name: [members]}, functions [names], constants [names]) of POSIX.jai on `cpu`."""
+    src = posix_source(cpu)
     structs = {}
     for m in re.finditer(r"^(\w+) :: struct \{([^{}]*)\}", src, re.M):
         members = re.findall(r"^\s+(\w+)\s*:", re.sub(r"//.*", "", m.group(2)), re.M)
@@ -364,39 +397,73 @@ def posix_declarations():
     return structs, functions, constants
 
 
+def cross_sysroot(arch):
+    """The sysroot of the <arch>-linux-gnu cross C library (its gcc's, else /usr/<arch>-linux-gnu)."""
+    gcc = shutil.which(f"{arch}-linux-gnu-gcc")
+    root = subprocess.run([gcc, "-print-sysroot"], capture_output=True, text=True).stdout.strip() if gcc else ""
+    if not root or root == "/":
+        root = f"/usr/{arch}-linux-gnu"
+    return root if os.path.isdir(os.path.join(root, "include")) else None
+
+
 def check_posix(build_dir, clang, tmp, verbose):
-    """Returns the number of differences (or None when the check cannot run here)."""
-    if os.uname().machine != "x86_64" or sys.platform != "linux":
-        print("POSIX module: not checked (needs an x86-64 Linux host)")
+    """Returns the number of differences over the POSIX module's targets."""
+    if sys.platform != "linux":
+        print("POSIX module: not checked (needs a Linux host)")
         return None
-    structs, functions, constants = posix_declarations()
-    # C: the layouts and constants (printed by a program run here) and the functions' declarations.
-    c = ["#define _GNU_SOURCE"] + [f"#include <{h}>" for h in POSIX_HEADERS] + ["#include <stdio.h>",
-                                                                                 "#include <stddef.h>"]
-    c.append("void *refs[] = {" + ", ".join(f"(void *)&{fn}" for fn in functions) + "};")
-    c.append("int main(void) {")
+    total = 0
+    for cpu, triple, cross, ojay_flags in POSIX_TARGETS:
+        flags = ["--target=" + triple]
+        if cross:
+            root = cross_sysroot(cross)
+            if not root:
+                print(f"POSIX module ({triple}): not checked (no {cross}-linux-gnu C library found)")
+                continue
+            flags.append("--sysroot=" + root)
+        total += check_posix_target(build_dir, clang, tmp, verbose, cpu, triple, flags, ojay_flags)
+    return total
+
+
+def check_posix_target(build_dir, clang, tmp, verbose, cpu, triple, clang_flags, ojay_flags):
+    structs, functions, constants = posix_declarations(cpu)
+    # C: the layouts and constants (as an array of values in clang's IR) and the functions' declarations.
+    keys, exprs = [], []
     for name, members in structs.items():
         ct = POSIX_C_STRUCT.get(name, "struct " + name)
-        c.append(f'    printf("struct {name} %zu\\n", sizeof({ct}));')
+        keys.append(f"struct {name}")
+        exprs.append(f"sizeof({ct})")
         for m in members:
-            c.append(f'    printf("member {name}.{m} %zu %zu\\n", offsetof({ct}, {m}), sizeof((({ct} *)0)->{m}));')
+            keys.append(f"member {name}.{m}")
+            exprs.append(f"offsetof({ct}, {m})")
+            keys.append(f"size {name}.{m}")
+            exprs.append(f"sizeof((({ct} *)0)->{m})")
     for k in constants:
-        c.append(f'    printf("const {k} %lld\\n", (long long)({k}));')
-    c.append("    return refs[0] == 0;\n}")
-    c_path = os.path.join(tmp, "posix_layout.c")
+        keys.append(f"const {k}")
+        exprs.append(f"(long long)({k})")
+    c = ["#define _GNU_SOURCE"] + [f"#include <{h}>" for h in POSIX_HEADERS] + ["#include <stdio.h>", "#include <stddef.h>"]
+    c.append("void *refs[] = {" + ", ".join(f"(void *)&{fn}" for fn in functions) + "};")
+    c.append("long long layout_values[] = {" + ", ".join(exprs) + "};")
+    c_path = os.path.join(tmp, f"posix_layout_{cpu}.c")
     with open(c_path, "w") as f:
         f.write("\n".join(c) + "\n")
-    exe = os.path.join(tmp, "posix_layout")
-    r = subprocess.run([clang, "-O0", "-w", "-o", exe, c_path], capture_output=True, text=True)
-    if r.returncode:
-        print(r.stderr)
-        return 1
-    want_layout = subprocess.run([exe], capture_output=True, text=True).stdout.splitlines()
-    r = subprocess.run([clang, "--target=x86_64-pc-linux-gnu", "-O0", "-w", "-S", "-emit-llvm", "-o", "-", c_path],
+    r = subprocess.run([clang] + clang_flags + ["-O0", "-w", "-S", "-emit-llvm", "-o", "-", c_path],
                        capture_output=True, text=True)
     if r.returncode:
         print(r.stderr)
         return 1
+    m = re.search(r"^@layout_values = .*?\[\d+ x i64\] \[(.*)\]", r.stdout, re.M)
+    values = re.findall(r"i64 (-?\d+)", m.group(1)) if m else []
+    if len(values) != len(keys):
+        print(f"POSIX module ({triple}): could not read the layout values from clang's IR")
+        return 1
+    want = {}
+    for key, v in zip(keys, values):
+        kind, name = key.split(" ", 1)
+        if kind == "size":
+            want["member " + name] = want["member " + name] + " " + v
+        else:
+            want[key] = v
+    want_layout = [f"{k} {v}" for k, v in want.items()]
     want_sigs = signatures("\n".join(l for l in r.stdout.splitlines()
                                      if l.startswith("declare") or re.match(r"^%\S+ = type ", l)))
     # Jai: the same, from the module's type information at compile time, and its declarations.
@@ -409,11 +476,12 @@ def check_posix(build_dir, clang, tmp, verbose):
     jai += [f'    show({name}, "{name}");' for name in structs]
     jai += [f'    print("const {k} %\\n", {k});' for k in constants]
     jai += ["}", "main :: () {"] + [f"    ref_{i} := {fn};" for i, fn in enumerate(functions)] + ["}"]
-    jai_path = os.path.join(tmp, "posix_layout.jai")
+    jai_path = os.path.join(tmp, f"posix_layout_{cpu}.jai")
     with open(jai_path, "w") as f:
         f.write("\n".join(jai) + "\n")
-    ir_path = os.path.join(tmp, "posix_layout.ll")
-    r = subprocess.run([os.path.join(build_dir, "bin", "ojay-x86_64"), "--emit-llvm", "-o", ir_path, jai_path],
+    ir_path = os.path.join(tmp, f"posix_layout_{cpu}.ll")
+    r = subprocess.run([os.path.join(build_dir, "bin", "ojay-x86_64")] + ojay_flags + ["--emit-llvm", "-o", ir_path,
+                                                                                       jai_path],
                        capture_output=True, text=True)
     if r.returncode:
         print(r.stderr)
@@ -427,22 +495,21 @@ def check_posix(build_dir, clang, tmp, verbose):
         failures += 1
         key = " ".join(line.split()[:2])
         mine = [g for g in got_layout if g.startswith(key + " ")]
-        print(f"MISMATCH [POSIX] C headers: {line}\n   POSIX.jai: {mine[0] if mine else '(missing)'}")
+        print(f"MISMATCH [POSIX {triple}] C headers: {line}\n   POSIX.jai: {mine[0] if mine else '(missing)'}")
     for line in sorted(got - want):
         key = " ".join(line.split()[:2])
         if not any(w.startswith(key + " ") for w in want_layout):
             failures += 1
-            print(f"MISMATCH [POSIX] POSIX.jai: {line}\n   C headers: (missing)")
+            print(f"MISMATCH [POSIX {triple}] POSIX.jai: {line}\n   C headers: (missing)")
     for fn in functions:
         g, w = got_sigs.get(fn), want_sigs.get(fn)
         if g != w:
             failures += 1
-            print(f"MISMATCH [POSIX] {fn}\n   ojay:  {g}\n   clang: {w}")
+            print(f"MISMATCH [POSIX {triple}] {fn}\n   ojay:  {g}\n   clang: {w}")
         elif verbose:
-            print(f"ok [POSIX] {fn}: {g}")
-    n_layout = len(want_layout)
-    print(f"POSIX module: {len(functions)} functions, {len(structs)} structs and {len(constants)} constants "
-          f"({n_layout + len(functions)} checks), {failures} differ from the C headers")
+            print(f"ok [POSIX {triple}] {fn}: {g}")
+    print(f"POSIX module ({triple}): {len(functions)} functions, {len(structs)} structs and {len(constants)} "
+          f"constants ({len(want_layout) + len(functions)} checks), {failures} differ from the C headers")
     return failures
 
 

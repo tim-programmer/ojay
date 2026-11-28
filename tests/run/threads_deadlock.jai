@@ -1,5 +1,6 @@
 // Bare-metal threads: a wait that nothing can end stops the program.
 // SKIP: x86_64
+// SKIP: aarch64
 // SKIP: uart
 // EXIT: 1
 #import "Basic";

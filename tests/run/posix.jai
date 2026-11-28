@@ -1,4 +1,4 @@
-// Module POSIX (Linux on x86-64): files, directories, pipes, processes,
+// Module POSIX (Linux on x86-64 and AArch64): files, directories, pipes, processes,
 // time and errno through the C library.
 // SKIP: static
 // SKIP: arm32

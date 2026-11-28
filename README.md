@@ -8,7 +8,7 @@ Each target architecture has its own compiler executable:
 
 | Executable    | Target                                   | Output          |
 |---------------|------------------------------------------|-----------------|
-| `ojay-x86_64` | x86-64 Linux                             | ELF object file |
+| `ojay-x86_64` | x86-64 Linux (AArch64 Linux with `--target aarch64-unknown-linux-gnu`) | ELF object file |
 | `ojay-arm32`  | ARM Cortex-M33 (ARMv8-M Mainline, FPU), bare metal | ELF object file |
 | `ojay-riscv`  | RISC-V RV32IMAC (ESP32-C6), bare metal   | ELF object file |
 
@@ -32,6 +32,10 @@ as `$OJAY_QEMU_ARM`), otherwise they are only built
 `board-flash` programs every test into flash, through OpenOCD; `board-uart`
 and `qemu-uart` run them without semihosting, with the console on the UART).
 OpenOCD is needed for the board.
+AArch64 Linux tests (`ojay-x86_64 --target aarch64-unknown-linux-gnu`) link
+with `aarch64-linux-gnu-gcc` and its glibc and run under `qemu-aarch64` in
+user mode (on `PATH`, or `$OJAY_AARCH64_GCC` / `$OJAY_QEMU_AARCH64`); without
+QEMU they are only linked (`--aarch64=auto|none|skip`).
 RISC-V tests run on an attached ESP32-C6 (`--riscv=board|none|skip`). The
 RISC-V ilp32f / ilp32d tests (the generic RISC-V runtimes) run under
 `qemu-system-riscv32 -M virt` and link with `riscv-none-elf-gcc` (found on
@@ -73,6 +77,19 @@ x86-64 Linux, with libc:
 ```sh
 cc hello.o $OJAY/lib/ojay/libojayrt_x86_64_hosted.a -lm -o hello
 ```
+
+AArch64 Linux, with libc (`ojay-x86_64 --target aarch64-unknown-linux-gnu`; any
+AArch64 GCC with glibc links it, and `qemu-aarch64 -L <sysroot>` runs it on
+another machine):
+
+```sh
+build/bin/ojay-x86_64 --target aarch64-unknown-linux-gnu -O2 hello.jai -o hello.a64.o
+aarch64-linux-gnu-gcc hello.a64.o $OJAY/lib/ojay/libojayrt_aarch64_hosted.a -lm -o hello-a64
+qemu-aarch64 -L /usr/aarch64-linux-gnu ./hello-a64
+```
+
+A `--target` of another architecture uses that architecture's generic CPU
+unless `--cpu` / `--features` are given. `#asm` has no AArch64 support yet.
 
 x86-64 Linux, static without libc (compile with `--no-pic`):
 
@@ -683,11 +700,15 @@ Implemented:
     `compiler_begin_intercept`, `compiler_wait_for_message`,
     `compiler_end_intercept`, `add_build_string`, `Message`,
     `Message_Import`, `Message_File`, `Message_Typechecked`,
-    `Message_Phase`, `Message_Complete`); see "Metaprogramming".
+    `Message_Phase`, `Message_Complete`) and workspaces
+    (`compiler_create_workspace`, `add_build_file`, `Build_Options`,
+    `get_build_options`, `set_build_options`); see "Metaprogramming".
     Program_Print (`src/modules/Program_Print.jai`): `print_expression`,
     `expression_to_string`, `operator_to_string`.
-  * POSIX (all Jai, `src/modules/POSIX.jai`; Linux on x86-64, which it
-    `#assert`s): the common C library and POSIX calls as `#foreign`
+  * POSIX (all Jai, `src/modules/POSIX.jai`; Linux on x86-64 and AArch64,
+    which it `#assert`s; where their glibc differs, `struct stat`,
+    `nlink_t`, `blksize_t`, `O_DIRECTORY` and `O_NOFOLLOW`, each target
+    has its own): the common C library and POSIX calls as `#foreign`
     declarations: files (`open`, `openat`, `creat`, `read`, `write`,
     `pread`, `pwrite`, `readv`, `writev`, `lseek`, `close`, `fsync`,
     `ftruncate`, `dup`, `dup2`, `pipe`, `fcntl`, `isatty`, `stat`, `fstat`,
@@ -972,8 +993,8 @@ on_event :: (e: Event) -> s32 #c_call #program_export "app_on_event" { ... }  //
     compiler; AAPCS64): homogeneous aggregates of 1-4 floats or doubles in
     v0-v7, other structs of up to 16 bytes in one or two x registers (as
     pointers when they are only pointers), larger ones by reference to a
-    copy the caller makes and results through x8 (`sret`). The compilers
-    produce AArch64 objects, but ojay has no AArch64 runtime library yet.
+    copy the caller makes and results through x8 (`sret`). Programs link
+    with the hosted runtime `libojayrt_aarch64_hosted.a` (see *Linking*).
   * Integers narrower than 32 bits and `bool` are sign- or zero-extended as
     C expects (`signext` / `zeroext`; on AArch64 the callee extends them).
 * `#c_call` procedures have no context and no hidden parameter, so the C
@@ -984,11 +1005,12 @@ on_event :: (e: Event) -> s32 #c_call #program_export "app_on_event" { ... }  //
   clang for each runtime library (the CMake flags, ilp32f / ilp32d
   included) and checks that every `__ojay_*` entry point a program
   compiled with the matching ojay compiler and ABI declares has the
-  runtime's signature. Finally it checks module POSIX against the host's
-  C headers: each struct's size and member offsets and sizes, each
-  constant's value (a C program prints them, and a Jai program prints the
-  module's at compile time from its type information) and each function's
-  signature. `tests/run/c_abi.jai` with
+  runtime's signature. Finally it checks module POSIX against the C
+  headers of each of its targets (the host's for x86-64, the
+  aarch64-linux-gnu cross glibc's for AArch64): each struct's size and
+  member offsets and sizes, each constant's value (from clang's IR of a C
+  file, and from a Jai program that prints the module's at compile time
+  from its type information) and each function's signature. `tests/run/c_abi.jai` with
   `c_abi.c` runs both directions against GCC-compiled C.
 * On other targets (a `--target` triple not listed above) only scalars may
   cross the C boundary.
@@ -1461,12 +1483,30 @@ add :: (a: $T, b: T) -> T #modify { if T == s16  T = s64; return true; } { retur
   `then_block` of `Code_Case`s: `condition` (null for `case;`),
   `more_conditions` for `case a, b;`, `then_block`, `owning_if`, `flags`
   `.THROUGH`), `Code_While`, `Code_For`, `Code_Return`,
-  `Code_Break_Continue`, `Code_Defer` and `Code_Directive` (`name`,
+  `Code_Break_Continue`, `Code_Defer`, `Code_Directive` (`name`,
   `expression`: `#run`, `#insert`, `#code`, `#location`, `#exists`,
   `#procedure_of_call`, `#bake_arguments`, `#bake_constants`,
-  `#type,distinct` / `isa`, `#caller_location`, `#procedure_name`, `#this`);
-  other syntax (type expressions, procedure literals, ...) is a `Code_Node`
-  of kind `.OTHER`, which `compiler_get_code` gives back unchanged.
+  `#type,distinct` / `isa`, `#caller_location`, `#procedure_name`, `#this`;
+  every `#insert` is a `Code_Directive_Insert`, whose `remove_block`,
+  `break_block` and `continue_block` are the options of `#insert (remove =
+  ..., break = ..., continue = ...) body;`, and `#assert cond, "message";` a
+  `Code_Directive_Assert` with its `message`), `Code_Type_Instantiation`
+  for the type expressions other than names (`inst_flags` `.POINTER` with
+  `pointer_to`, `.ARRAY_VIEW` / `.ARRAY_FIXED` / `.ARRAY_DYNAMIC` with
+  `array_element_type` and `array_dimension`, `.PROCEDURE` (and `.C_CALL`)
+  with `argument_types`, `return_types` and `variadic_index`; `result` is
+  the type it denotes) and `Code_Procedure_Header` for procedure literals
+  (`name`, `procedure_flags` `.POLYMORPHIC` / `.MACRO` / `.FOREIGN` /
+  `.C_CALL` / `.COMPILER`, `arguments` and `returns` as `Code_Declaration`s
+  (an argument's `flags` say `.USING`, `.VARARGS`, `.BAKED` for `$x`,
+  `.AUTO_BAKED` for `$$x`; its default value is the `expression`) and
+  `body_or_null`, a `Code_Procedure_Body` with its `header` and `block`).
+  What the nodes do not show (`#foreign`'s library, `#modify`,
+  `#program_export`, ...) `compiler_get_code` takes from the procedure the
+  header was made from. Other syntax (struct and enum definitions, short
+  lambdas `(x) => x * 2`, `#if`, `using`, `push_context`, ...) is a
+  `Code_Node` of kind `.OTHER`, which `compiler_get_code` gives back
+  unchanged.
   `get_children(node)` lists a node's children. The nodes are typechecked
   where the code was written: each has its `type` (constants their default
   type: `s64`, `float32`), and an identifier's `resolved_declaration` is the
@@ -1492,16 +1532,30 @@ add :: (a: $T, b: T) -> T #modify { if T == s16  T = s64; return true; } { retur
     files) for each file of the program and the modules (the modules that
     come with ojay are named `<Basic>` etc.), then `.PHASE`
     `ALL_SOURCE_CODE_PARSED`;
-  * `.TYPECHECKED` (`Message_Typechecked.declarations`,
-    `Typechecked(Code_Declaration)`s: the main program's top-level
-    declarations, with `type`, `notes` (procedure notes, `test :: () @test {
-    }`, and struct notes), `enclosing_load` (its file's `Message_File`) and
-    as `expression` a `Code_Procedure_Header` (`name`, `procedure_flags`), a
-    `Code_Struct` (`defined_type: *Type_Info_Struct`) or the value, as
-    typechecked nodes), then `.PHASE` `TYPECHECKED_ALL_WE_CAN`.
+  * `.TYPECHECKED` (`Message_Typechecked`): `declarations`,
+    `Typechecked(Code_Declaration)`s: the top-level declarations of the main
+    program and of the modules it imports, with `type`, `notes` (procedure
+    notes, `test :: () @test { }`, and struct notes), `enclosing_load` (its
+    file's `Message_File`, whose `enclosing_import` tells a module's
+    declarations from the program's; null for the built-in modules Basic,
+    Math and Hardware) and as `expression` a `Code_Procedure_Header` (with
+    its `arguments` and `returns`), a `Code_Struct` (`defined_type:
+    *Type_Info_Struct`) or the value, as typechecked nodes; and
+    `procedure_bodies`, `Typechecked(Code_Procedure_Body)`s: each procedure
+    body checked since the previous message (the program's, its modules'
+    that are used, polymorphic instances, and the compile-time ones), with
+    its `header` (the same node as the declaration's, now with
+    `body_or_null` set; `enclosing_load` on the header and the body) and
+    its `block` as typechecked nodes, in which the parameters resolve to the
+    header's `arguments`. Then `.PHASE` `TYPECHECKED_ALL_WE_CAN`. Each round
+    checks the bodies whose names are all declared; a body that uses a name
+    the message loop has not added yet waits for it, and the bodies still
+    waiting when a round adds nothing are checked then (and reported, with
+    another `TYPECHECKED_ALL_WE_CAN`).
     `add_build_string(source)` adds top-level code to the program; it is
-    compiled before the next message and reported in the next
-    `.TYPECHECKED`, so procedure bodies can use what a metaprogram generates
+    compiled before the next message and reported in the next `.FILE` (its
+    `<build string N from ...>` file) and `.TYPECHECKED`, so procedure bodies
+    can use what a metaprogram generates
     (a test runner for the `@test` procedures, a serializer per
     `@serialize` struct);
   * once a round adds nothing: the rest of the program is checked and its
@@ -1513,11 +1567,35 @@ add :: (a: $T, b: T) -> T #modify { if T == s16  T = s64; return true; } { retur
     `ALL_TARGET_CODE_BUILT` is an error.
 
   A loop that stops reading early leaves the rest to the compiler, which
-  then generates and writes the program as usual. Differences from Jai: ojay
-  compiles one workspace into one object, so there is only the current
-  workspace (no `compiler_create_workspace`); `.TYPECHECKED` reports the
-  main program's top-level declarations, not those of imported modules or
-  the procedure bodies; `#run,host` is not supported.
+  then generates and writes the program as usual. Differences from Jai:
+  the message loop intercepts only the current workspace; `#run,host` is
+  not supported.
+* Workspaces: `compiler_create_workspace(name)` (in any compile-time code)
+  makes another program, which `add_build_string(source, w)` and
+  `add_build_file(path, w)` fill (a relative path is relative to the file
+  of the call; `#load` / `#import` in a build string are relative to the
+  main program's directory). After the current program's object file is
+  written, the compiler compiles each workspace that something was added to
+  into an object file of its own, with the same target and options:
+  `get_build_options(w)` / `set_build_options(options, w)` give its
+  `Build_Options` `output_executable_name` (the name without the extension;
+  default `<main object>_workspace<N>`) and `output_path` (default: the
+  main object's directory). The compiler still only writes object files;
+  linking them together is up to the build. `get_current_workspace()` is 1
+  for the program on the command line and the workspace's number inside
+  one (which can have its own message loop). An error in a workspace is
+  reported with the place that created it.
+
+  ```jai
+  #run {
+      w := compiler_create_workspace("Library");
+      options := get_build_options(w);
+      options.output_executable_name = "library";   // -> library.o next to the main object
+      set_build_options(options, w);
+      add_build_file("library_part.jai", w);
+      add_build_string("square :: (x: s32) -> s32 #c_call #program_export \"square\" { return x * x; }", w);
+  }
+  ```
 * Differences from Jai: `assert` is a built-in rather than a macro; the embedded modules report names rather than
   paths. A string inserted inside a macro
   resolves names in the macro's scope (the insertion point), while inserted

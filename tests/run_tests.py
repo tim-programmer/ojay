@@ -26,6 +26,9 @@ tests/run/*.jai     compiled, linked and executed; stdout must equal the .out
                     itself must print on stdout (compile-time `print` in
                     `#run`), one line each, for every target; without them
                     the compiler must print nothing.
+                    `// LINK_OBJECT: name` lines name more object files the
+                    compiler writes next to the test's (a workspace made by
+                    compiler_create_workspace): name.o is linked in too.
                     `// WARNING: text` lines give substrings the compiler's
                     stderr must contain (its warnings); without them it must
                     print no warnings.
@@ -51,6 +54,10 @@ each test into flash; board-uart runs RAM images without semihosting and reads
 their output from the board's UART, which also carries what they write to
 stderr; qemu-uart does the same under QEMU with mps2-an505-uart.ld, through
 tools/run_mps2.py).
+
+AArch64 Linux programs (ojay-x86_64 --target aarch64-unknown-linux-gnu, the
+hosted runtime) are linked with aarch64-linux-gnu-gcc and run under
+qemu-aarch64 in user mode when it is installed (--aarch64=auto|none|skip).
 
 RISC-V (ESP32-C6) images are run on an attached ESP32-C6 through its built-in
 USB-JTAG (RAM images, loaded with openocd-esp32 by tools/run_esp32c6.py) when
@@ -108,6 +115,14 @@ def find_qemu_arm():
     return found[-1] if found else None
 
 
+def find_aarch64_tools():
+    """aarch64-linux-gnu-gcc (with glibc) and qemu-aarch64 (user mode): PATH,
+    or $OJAY_AARCH64_GCC / $OJAY_QEMU_AARCH64."""
+    gcc = os.environ.get("OJAY_AARCH64_GCC") or shutil.which("aarch64-linux-gnu-gcc")
+    qemu = os.environ.get("OJAY_QEMU_AARCH64") or shutil.which("qemu-aarch64") or shutil.which("qemu-aarch64-static")
+    return gcc, qemu
+
+
 def esp_openocd_present():
     return bool(os.environ.get("OJAY_ESP_OPENOCD") or glob.glob(os.path.expanduser(
         "~/.espressif/tools/openocd-esp32/*/openocd-esp32/bin/openocd")))
@@ -148,7 +163,7 @@ class Config:
         self.cc = cc                    # C compiler + flags for a test's .c file (compile only)
 
 
-def make_configs(build_dir, arm_mode, riscv_mode, riscv_fpu_mode):
+def make_configs(build_dir, arm_mode, riscv_mode, riscv_fpu_mode, aarch64_mode="auto"):
     lib = os.path.join(build_dir, "lib", "ojay")
     x64 = os.path.join(build_dir, "bin", "ojay-x86_64")
     arm = os.path.join(build_dir, "bin", "ojay-arm32")
@@ -268,6 +283,31 @@ def make_configs(build_dir, arm_mode, riscv_mode, riscv_fpu_mode):
                             Config(f"riscv {abi} -O2", compile_cmd + ["-O2"], link_fpu, runner, cc + ["-O2"])]
         fpu_where = ", ".join(notes)
 
+    # AArch64 Linux (ojay-x86_64 --target aarch64-unknown-linux-gnu, the hosted
+    # runtime): linked with aarch64-linux-gnu-gcc, run under qemu-aarch64 (user
+    # mode, with the cross glibc as its sysroot).
+    configs_a64 = []
+    a64_where = "skipped"
+    if aarch64_mode != "skip":
+        a64_gcc, qemu_a64 = find_aarch64_tools()
+        if not a64_gcc:
+            a64_where = "no toolchain (aarch64-linux-gnu-gcc) found; skipped"
+        else:
+            sysroot = subprocess.run([a64_gcc, "-print-sysroot"], capture_output=True, text=True).stdout.strip()
+            if not sysroot or sysroot == "/":
+                sysroot = "/usr/aarch64-linux-gnu"
+
+            def link_a64(obj, exe):
+                return [a64_gcc, obj, os.path.join(lib, "libojayrt_aarch64_hosted.a"), "-lm", "-o", exe]
+
+            if qemu_a64 and aarch64_mode == "auto":
+                a64_run, a64_where = ["@user", qemu_a64, "-L", sysroot], "qemu-aarch64 (user mode)"
+            else:
+                a64_run, a64_where = False, "linked only, not executed"
+            a64 = [x64, "--target", "aarch64-unknown-linux-gnu"]
+            configs_a64 = [Config("aarch64 -O0", a64, link_a64, a64_run, [a64_gcc, "-c", "-O0"]),
+                           Config("aarch64 -O2", a64 + ["-O2"], link_a64, a64_run, [a64_gcc, "-c", "-O2"])]
+
     return [
         Config("x86_64 -O0", [x64], link_hosted, None, ["cc", "-c", "-O0"]),
         Config("x86_64 -O2", [x64, "-O2"], link_hosted, None, ["cc", "-c", "-O2"]),
@@ -277,7 +317,7 @@ def make_configs(build_dir, arm_mode, riscv_mode, riscv_fpu_mode):
                ["arm-none-eabi-gcc"] + ARM_GCC_FLAGS + ["-c", "-O0"]),
         Config("arm32 -O2" + arm_suffix, [arm, "-O2"], arm_link, arm_run,
                ["arm-none-eabi-gcc"] + ARM_GCC_FLAGS + ["-c", "-O2"]),
-    ] + configs_rv + configs_fpu, where, rv_where, fpu_where
+    ] + configs_rv + configs_fpu + configs_a64, where, rv_where, fpu_where, a64_where
 
 
 def runner_cmd(runner, exe, args):
@@ -285,6 +325,8 @@ def runner_cmd(runner, exe, args):
     (semihosting `arg=`), or with a board runner (`--arg`, semihosting)."""
     if runner is None:
         return [exe] + list(args)
+    if runner and runner[0] == "@user":  # a user-mode emulator: like a native run
+        return list(runner[1:]) + [exe] + list(args)
     if runner and runner[0] and os.path.basename(runner[0]).startswith("qemu"):
         cmd = list(runner)
         i = cmd.index("-semihosting-config") + 1
@@ -310,20 +352,24 @@ def main():
                     help="where to execute RISC-V tests (default: auto)")
     ap.add_argument("--riscv-fpu", choices=["auto", "none", "skip"], default="auto",
                     help="RISC-V ilp32f / ilp32d tests: under QEMU when found (auto), linked only (none), or not at all")
+    ap.add_argument("--aarch64", choices=["auto", "none", "skip"], default="auto",
+                    help="AArch64 Linux tests: under qemu-aarch64 when found (auto), linked only (none), or not at all")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args()
 
-    configs, where, rv_where, fpu_where = make_configs(args.build_dir, args.arm, args.riscv, args.riscv_fpu)
+    configs, where, rv_where, fpu_where, a64_where = make_configs(args.build_dir, args.arm, args.riscv,
+                                                                  args.riscv_fpu, args.aarch64)
     print(f"ARM32 tests: {where}")
     print(f"RISC-V tests: {rv_where}")
     print(f"RISC-V FPU tests: {fpu_where}")
+    print(f"AArch64 tests: {a64_where}")
     failures = []
     passed = 0
     not_run = 0
     tmp = tempfile.mkdtemp(prefix="ojay-tests-")
 
     def check_program(name, src, want_out, want_code, want_compile_out="", c_src=None, skip=(), prog_args=(),
-                      want_warnings=(), stdin=b""):
+                      want_warnings=(), stdin=b"", link_objects=()):
         nonlocal passed, not_run
         for cfg in configs:
             if any(s in cfg.label for s in skip):
@@ -344,6 +390,8 @@ def main():
                                                   f"--- want\n{want_compile_out}"))
                 continue
             link = cfg.link(obj, exe)
+            for extra in reversed(link_objects):
+                link.insert(link.index(obj) + 1, os.path.join(os.path.dirname(obj), extra + ".o"))
             if c_src:
                 c_obj = base + ".c.o"
                 r = run(cfg.cc + ["-Wall", c_src, "-o", c_obj])
@@ -389,8 +437,9 @@ def main():
         prog_args = shlex.split(" ".join(re.findall(r"^// ARGS:(.*)$", text, re.M)))
         warnings = [w.strip() for w in re.findall(r"^// WARNING:(.*)$", text, re.M)]
         stdin = "".join(line + "\n" for line in re.findall(r"^// STDIN: ?(.*)$", text, re.M)).encode()
+        link_objects = [o.strip() for o in re.findall(r"^// LINK_OBJECT:(.*)$", text, re.M)]
         check_program(name, src, want_out, int(m.group(1)) if m else 0, compile_out,
-                      c_src if os.path.exists(c_src) else None, skip, prog_args, warnings, stdin)
+                      c_src if os.path.exists(c_src) else None, skip, prog_args, warnings, stdin, link_objects)
 
     # tools/regs2jai.py: X_svd_test.jai #loads the conversion of X.svd (X_h_test.jai: of X.h)
     # as X_svd.jai. An optional `// REGS2JAI: args` line gives extra converter arguments.

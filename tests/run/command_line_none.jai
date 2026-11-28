@@ -1,6 +1,7 @@
 // Without arguments, a bare-metal program gets at most its name (from the
 // debugger or simulator, through semihosting; none without semihosting).
 // SKIP: x86_64
+// SKIP: aarch64
 #import "Basic";
 
 V :: #run get_command_line_arguments().count;  // none at compile time

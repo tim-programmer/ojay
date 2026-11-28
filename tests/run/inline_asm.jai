@@ -1,4 +1,5 @@
 // #asm: the target's instructions, with Jai variables as operands.
+// SKIP: aarch64
 #import "Basic";
 
 #if CPU == .X64  Word :: s64;

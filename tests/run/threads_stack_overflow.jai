@@ -1,6 +1,7 @@
 // A thread that overflows its stack stops the program (Cortex-M33: the stack
 // limit register faults, exit status 134, with a message on stderr).
 // SKIP: x86_64
+// SKIP: aarch64
 // SKIP: riscv
 // EXIT: 134
 #import "Basic";

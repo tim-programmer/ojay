@@ -10,9 +10,9 @@
 // the Code_Declaration of what it names (null for built-in names), as far as
 // the code checks there (code that uses names of a macro's caller, or is
 // otherwise incomplete, leaves the parts that do not check with a null
-// type). Kinds of syntax without a node type of their own (type expressions,
-// procedure literals, ...) are Code_Node with kind .OTHER: compiler_get_code
-// gives them back unchanged. The nodes live in compile-time memory
+// type). Kinds of syntax without a node type of their own (struct and enum
+// definitions, #if, using, push_context, ...) are Code_Node with kind .OTHER:
+// compiler_get_code gives them back unchanged. The nodes live in compile-time memory
 // (allocated with the heap, never freed).
 
 #import "Basic";
@@ -44,6 +44,8 @@ Code_Node :: struct {
         PROCEDURE_HEADER :: 20;  // Code_Procedure_Header (a procedure declaration's expression, in messages)
         CASE             :: 21;  // Code_Case (a `case` of a switch: `if x == { case 1; ... }`)
         DIRECTIVE        :: 22;  // Code_Directive (#run, #insert, #code, #location, ...)
+        PROCEDURE_BODY   :: 23;  // Code_Procedure_Body (a procedure's body: its header and block)
+        TYPE_INSTANTIATION :: 24;  // Code_Type_Instantiation (*T, []T, [N]T, [..]T, procedure types)
     }
 
     kind: Kind;
@@ -172,8 +174,13 @@ Code_Block :: struct {
 Code_Declaration :: struct {
     #as using base: Code_Node;
     Flags :: enum_flags u32 {
-        IS_CONSTANT :: 0x1;  // name :: value
-        UNINITIALIZED :: 0x2;  // = ---
+        IS_CONSTANT   :: 0x1;   // name :: value
+        UNINITIALIZED :: 0x2;   // = ---
+        // (parameters, in Code_Procedure_Header.arguments)
+        USING         :: 0x4;   // using p: T
+        VARARGS       :: 0x8;   // args: ..T
+        BAKED         :: 0x10;  // $N: int (a compile-time parameter)
+        AUTO_BAKED    :: 0x20;  // $$x: int (baked when the argument is a constant)
     }
     name: string;
     type_inst: *Code_Node;   // the declared type, or null
@@ -193,8 +200,10 @@ Code_Struct :: struct {
     defined_type: *Type_Info_Struct;
 }
 
-// The expression of a procedure declaration in a .TYPECHECKED message
-// (`type` is its Type_Info_Procedure; null for a polymorphic procedure).
+// A procedure literal `(a: int, b := 2) -> int { ... }`, also the expression
+// of a procedure declaration in a .TYPECHECKED message (`type` is its
+// Type_Info_Procedure; null for a polymorphic procedure). A short lambda
+// (`(x) => x * 2`) is a Code_Node of kind .OTHER.
 Code_Procedure_Header :: struct {
     #as using base: Code_Node;
     Flags :: enum_flags u32 {
@@ -207,6 +216,39 @@ Code_Procedure_Header :: struct {
     name: string;
     procedure_flags: Flags;
     notes: [] *Code_Note;
+    arguments: [] *Code_Declaration;  // the parameters (name, type_inst, default value as expression)
+    returns: [] *Code_Declaration;    // the results (type_inst; name for `-> (r: int)`)
+    body_or_null: *Code_Procedure_Body;  // null for #foreign (in messages: until the body is checked)
+}
+
+// A procedure's body: in a .TYPECHECKED message (procedure_bodies) once it is
+// checked, as typechecked nodes, and in a Code_Procedure_Header of code.
+Code_Procedure_Body :: struct {
+    #as using base: Code_Node;
+    header: *Code_Procedure_Header;
+    block: *Code_Block;
+}
+
+// A type expression other than a name: `*T`, `[]T`, `[N]T`, `[..]T` and
+// procedure types `(A, B) -> R`. (A type written as a name is a Code_Ident.)
+Code_Type_Instantiation :: struct {
+    #as using base: Code_Node;
+    Flags :: enum_flags u32 {
+        POINTER       :: 0x1;   // *T
+        ARRAY_VIEW    :: 0x2;   // []T
+        ARRAY_FIXED   :: 0x4;   // [N]T
+        ARRAY_DYNAMIC :: 0x8;   // [..]T
+        PROCEDURE     :: 0x10;  // (A, B) -> R
+        C_CALL        :: 0x20;  // #c_call procedure type
+    }
+    inst_flags: Flags;
+    pointer_to: *Code_Node;          // POINTER: the type pointed to
+    array_element_type: *Code_Node;  // ARRAY_*: the element type
+    array_dimension: *Code_Node;     // ARRAY_FIXED: the count
+    argument_types: [] *Code_Node;   // PROCEDURE: the parameter types
+    return_types: [] *Code_Node;     // PROCEDURE: the result types
+    variadic_index: s32 = -1;        // PROCEDURE: the `..T` parameter, or -1
+    result: *Type_Info;              // the type it denotes (null: not typechecked)
 }
 
 // Also a switch, `if x == { case 1; ... case; ... }` (if_flags .SWITCH):
@@ -244,6 +286,23 @@ Code_Directive :: struct {
     #as using base: Code_Node;
     name: string;            // without the '#'
     expression: *Code_Node;  // the operand (#code { ... }: a Code_Block), or null
+}
+
+// #insert (a Code_Directive named "insert"; all of them have this type), with
+// the options of `#insert (remove = ..., break = ..., continue = ...) body;`:
+// each a Code_Block, or null when not given.
+Code_Directive_Insert :: struct {
+    #as using directive: Code_Directive;
+    remove_block: *Code_Block;
+    break_block: *Code_Block;
+    continue_block: *Code_Block;
+}
+
+// `#assert condition, message;` (a Code_Directive named "assert": expression
+// is the condition).
+Code_Directive_Assert :: struct {
+    #as using directive: Code_Directive;
+    message: *Code_Node;  // or null
 }
 
 Code_While :: struct {
@@ -309,10 +368,22 @@ Code_Defer :: struct {
 //   writing the output file: ojay writes an object file, executable_name is
 //   its path), then .COMPLETE.
 // Code added with add_build_string is compiled into the program (and
-// reported in turn) until ALL_TARGET_CODE_BUILT. ojay compiles one workspace
-// into one object: there are no other workspaces.
+// reported in turn) until ALL_TARGET_CODE_BUILT.
+//
+// Other workspaces: compiler_create_workspace makes another program, which
+// add_build_string / add_build_file (with its Workspace) fill and which is
+// compiled after this one into its own object file, named by its
+// Build_Options (set_build_options): output_executable_name (default: this
+// object's name and the workspace's number) plus .o (or .s / .ll), in
+// output_path (default: this object's directory). It is compiled with the
+// same target and options; it can have its own message loop.
 
 Workspace :: s64;
+
+Build_Options :: struct {
+    output_executable_name: string;  // the object file's name, without the extension
+    output_path: string;             // its directory ("": the current workspace's object's)
+}
 
 Message :: struct {
     Kind :: enum u32 {
@@ -334,7 +405,8 @@ Typechecked :: struct (T: Type) {
 
 Message_Typechecked :: struct {
     #as using base: Message;
-    declarations: [] Typechecked(Code_Declaration);
+    declarations: [] Typechecked(Code_Declaration);        // top-level declarations (the program's and its modules')
+    procedure_bodies: [] Typechecked(Code_Procedure_Body);  // the bodies checked since the last message
 }
 
 Message_Phase :: struct {
@@ -370,11 +442,43 @@ Message_Complete :: struct {
     error_code: s32;  // 0
 }
 
-// The workspace being compiled (ojay has just the one).
-get_current_workspace :: () -> Workspace #compiler { return 1; }
+// The workspace being compiled (1: the program given on the command line).
+get_current_workspace :: () -> Workspace #compiler { return __ojay_workspace_call(1, 0, ""); }
+
+// A new, empty workspace (see above); `name` is for messages.
+compiler_create_workspace :: (name := "", loc := #caller_location) -> Workspace #compiler {
+    return __ojay_workspace_call(0, 0, tprint("%\n%:%", name, loc.fully_pathed_filename, loc.line_number));
+}
+
+// The output of workspace w (for the current workspace: its object file's name and directory).
+get_build_options :: (w: Workspace = -1) -> Build_Options #compiler {
+    if w < 0  w = get_current_workspace();
+    o: Build_Options;
+    o.output_executable_name = __ojay_workspace_string(0, w);
+    o.output_path = __ojay_workspace_string(1, w);
+    return o;
+}
+
+// Sets the output of a workspace made by compiler_create_workspace.
+set_build_options :: (options: Build_Options, w: Workspace) #compiler {
+    __ojay_workspace_call(4, w, options.output_executable_name);
+    __ojay_workspace_call(5, w, options.output_path);
+}
+
+// Adds a file to a workspace made by compiler_create_workspace (as if the
+// program #loaded it); a relative path is relative to the file of the call.
+add_build_file :: (path: string, w: Workspace, loc := #caller_location) #compiler {
+    full := path;
+    if path.count && path[0] != #char "/" {
+        dir := loc.fully_pathed_filename;
+        while dir.count && dir[dir.count - 1] != #char "/"  dir.count -= 1;
+        if dir.count  full = join(dir, path);
+    }
+    __ojay_workspace_call(3, w, full);
+}
 
 compiler_begin_intercept :: (w: Workspace, flags: u32 = 0) #compiler {
-    assert(w == 1, "compiler_begin_intercept: ojay has only the current workspace");
+    assert(w == get_current_workspace(), "compiler_begin_intercept: ojay intercepts only the current workspace");
     __ojay_compiler_intercept(true);
 }
 
@@ -388,9 +492,11 @@ compiler_wait_for_message :: () -> *Message #compiler {
     return cast(*Message) __ojay_compiler_wait_for_message();
 }
 
-// Adds `source` (top-level declarations) to the program being compiled.
-add_build_string :: (source: string, w: Workspace = 1, loc := #caller_location) #compiler {
-    __ojay_add_build_string(source, loc);
+// Adds `source` (top-level declarations) to the program being compiled, or
+// to workspace w (one made by compiler_create_workspace).
+add_build_string :: (source: string, w: Workspace = -1, loc := #caller_location) #compiler {
+    if w < 0 || w == get_current_workspace()  __ojay_add_build_string(source, loc);
+    else  __ojay_workspace_call(2, w, source);
 }
 
 // ------------------------------------------------------------------ Code <-> nodes
@@ -473,7 +579,30 @@ get_children :: (node: *Code_Node) -> [] *Code_Node #compiler {
             add(*children, c.condition);
             for c.more_conditions  add(*children, it);
             add(*children, c.then_block);
-        case .DIRECTIVE;  add(*children, (cast(*Code_Directive) node).expression);
+        case .DIRECTIVE;
+            d := cast(*Code_Directive) node;
+            add(*children, d.expression);
+            if d.name == "insert" {
+                i := cast(*Code_Directive_Insert) node;
+                add(*children, i.remove_block);
+                add(*children, i.break_block);
+                add(*children, i.continue_block);
+            } else if d.name == "assert" {
+                add(*children, (cast(*Code_Directive_Assert) node).message);
+            }
+        case .PROCEDURE_HEADER;
+            h := cast(*Code_Procedure_Header) node;
+            for h.arguments  add(*children, it);
+            for h.returns    add(*children, it);
+            add(*children, h.body_or_null);
+        case .PROCEDURE_BODY;  add(*children, (cast(*Code_Procedure_Body) node).block);
+        case .TYPE_INSTANTIATION;
+            t := cast(*Code_Type_Instantiation) node;
+            add(*children, t.pointer_to);
+            add(*children, t.array_element_type);
+            add(*children, t.array_dimension);
+            for t.argument_types  add(*children, it);
+            for t.return_types    add(*children, it);
     }
     return children;
 }

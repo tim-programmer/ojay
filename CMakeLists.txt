@@ -118,6 +118,8 @@ endfunction()
 
 ojay_add_runtime(x86_64 hosted x86_64-pc-linux-gnu -fPIC -DOJAY_PLATFORM_LINUX_HOSTED)
 ojay_add_runtime(x86_64 freestanding x86_64-pc-linux-gnu -fno-pic -DOJAY_PLATFORM_LINUX_FREESTANDING)
+# AArch64 Linux with libc, for ojay-x86_64 --target aarch64-unknown-linux-gnu.
+ojay_add_runtime(aarch64 hosted aarch64-unknown-linux-gnu -fPIC -DOJAY_PLATFORM_LINUX_HOSTED)
 ojay_add_runtime(arm32 baremetal thumbv8m.main-none-eabihf
   -mcpu=cortex-m33 -mfloat-abi=hard -mfpu=fpv5-sp-d16 -fshort-enums -ffunction-sections -fdata-sections
   -DOJAY_PLATFORM_CORTEXM)

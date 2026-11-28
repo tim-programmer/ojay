@@ -128,6 +128,20 @@ struct Program {
   std::vector<std::unique_ptr<Symbol>> symbols;
 };
 
+// The workspaces a metaprogram creates (compiler_create_workspace): each is
+// another program, compiled by the driver into its own object file after the
+// current one. Ids start at 1 (the program on the command line); a method
+// returns an error message (empty: done).
+struct WorkspaceHost {
+  virtual ~WorkspaceHost() = default;
+  virtual int64_t create(const std::string& name, const std::string& where) = 0;
+  virtual std::string add_string(int64_t w, const std::string& text) = 0;
+  virtual std::string add_file(int64_t w, const std::string& path) = 0;
+  // Build options: 0 output_executable_name, 1 output_path.
+  virtual std::string set_option(int64_t w, int option, const std::string& value) = 0;
+  virtual std::string get_option(int64_t w, int option, std::string* value) = 0;
+};
+
 struct SemaOptions {
   bool require_main = false;
   // The target, as the names of members of CPU_Tag and Operating_System_Tag
@@ -142,6 +156,8 @@ struct SemaOptions {
   std::function<void()> build_target_code;
   std::function<bool()> write_output;
   std::string output_name;
+  int64_t workspace = 1;              // the workspace being compiled (get_current_workspace)
+  WorkspaceHost* workspaces = nullptr;  // compiler_create_workspace and its build options
 };
 
 // Runs semantic analysis over `prog`. Throws CompileError on the first error.

@@ -1,6 +1,7 @@
 // File module on bare metal: the debugger's files, through semihosting
 // (relative to the directory the debugger runs in).
 // SKIP: x86_64
+// SKIP: aarch64
 // SKIP: uart
 #import "Basic";
 #import "File";
