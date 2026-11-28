@@ -1,6 +1,7 @@
 // Semantic analysis: name resolution, type checking, constant folding.
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -75,6 +76,14 @@ struct ModuleUnit {
 
 struct Program {
   std::vector<ModuleUnit> modules;  // [0] is the main program
+  // The source files loaded, in order: the SourceManager id, the unit (index
+  // into modules) and the absolute path ("<Name>" for an embedded module).
+  struct File {
+    uint32_t id;
+    int unit;
+    std::string path;
+  };
+  std::vector<File> files;
   bool import_basic = false;
   bool import_math = false;
   bool import_hardware = false;  // ojay extension: volatile_load / volatile_store
@@ -125,6 +134,14 @@ struct SemaOptions {
   // (core.jai): the constants CPU and OS.
   std::string cpu = "X64";
   std::string os = "LINUX";
+  // The backend, for a message loop that waits for the phases after
+  // typechecking (Message_Phase ALL_TARGET_CODE_BUILT, PRE_ / POST_WRITE_EXECUTABLE):
+  // generating the program's code (may throw CompileError) and writing the
+  // output file (returns whether that worked). Each runs at most once; the
+  // driver runs what has not run after analyze.
+  std::function<void()> build_target_code;
+  std::function<bool()> write_output;
+  std::string output_name;
 };
 
 // Runs semantic analysis over `prog`. Throws CompileError on the first error.

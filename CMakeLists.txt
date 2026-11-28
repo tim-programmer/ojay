@@ -33,6 +33,7 @@ file(READ ${CMAKE_SOURCE_DIR}/src/modules/Thread.jai OJAY_THREAD)
 file(READ ${CMAKE_SOURCE_DIR}/src/modules/Console.jai OJAY_CONSOLE)
 file(READ ${CMAKE_SOURCE_DIR}/src/modules/Compiler.jai OJAY_COMPILER)
 file(READ ${CMAKE_SOURCE_DIR}/src/modules/Program_Print.jai OJAY_PROGRAM_PRINT)
+file(READ ${CMAKE_SOURCE_DIR}/src/modules/POSIX.jai OJAY_POSIX)
 configure_file(src/modules.cpp.in ${CMAKE_BINARY_DIR}/generated/modules.cpp @ONLY)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
   ${CMAKE_SOURCE_DIR}/src/modules/Basic.jai ${CMAKE_SOURCE_DIR}/src/modules/Math.jai ${CMAKE_SOURCE_DIR}/src/scalar.jai
@@ -40,6 +41,7 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
   ${CMAKE_SOURCE_DIR}/src/modules/Random.jai ${CMAKE_SOURCE_DIR}/src/modules/File.jai
   ${CMAKE_SOURCE_DIR}/src/modules/Thread.jai ${CMAKE_SOURCE_DIR}/src/modules/Console.jai
   ${CMAKE_SOURCE_DIR}/src/modules/Compiler.jai ${CMAKE_SOURCE_DIR}/src/modules/Program_Print.jai
+  ${CMAKE_SOURCE_DIR}/src/modules/POSIX.jai
   ${CMAKE_SOURCE_DIR}/src/core.jai)
 
 add_library(ojay_core STATIC

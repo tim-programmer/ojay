@@ -5,6 +5,7 @@
 
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "lexer.h"
@@ -622,8 +623,10 @@ class AstContext;
 // Deep copies of syntax trees (ast_clone.cpp), used to instantiate polymorphic
 // procedures and structs. Only what the parser produces is copied: sema
 // annotations (types, constant values, symbols, rewrites) are left unset.
-Expr* clone_expr(AstContext& ast, const Expr* e);
-Stmt* clone_stmt(AstContext& ast, const Stmt* s);
+// With `map`, each node copied is recorded there (original -> copy).
+using CloneMap = std::unordered_map<const Node*, Node*>;
+Expr* clone_expr(AstContext& ast, const Expr* e, CloneMap* map = nullptr);
+Stmt* clone_stmt(AstContext& ast, const Stmt* s, CloneMap* map = nullptr);
 
 class AstContext {
  public:

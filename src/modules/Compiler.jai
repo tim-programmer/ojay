@@ -5,12 +5,15 @@
 //   root, expressions := compiler_get_nodes(code);   // Code -> Code_Node tree
 //   code := compiler_get_code(root);                 // Code_Node tree -> Code
 //
-// The nodes are the code as written: ojay does not typecheck a Code value
-// before it is inserted, so `type` is null and identifiers are not resolved
-// (resolved_declaration is null). Kinds of syntax without a node type of
-// their own (struct literals, switches, directives, ...) are Code_Node with
-// kind .OTHER: compiler_get_code gives them back unchanged. The nodes live
-// in compile-time memory (allocated with the heap, never freed).
+// The nodes are the code as written, typechecked where it was written: each
+// node's `type` is its type there and an identifier's resolved_declaration
+// the Code_Declaration of what it names (null for built-in names), as far as
+// the code checks there (code that uses names of a macro's caller, or is
+// otherwise incomplete, leaves the parts that do not check with a null
+// type). Kinds of syntax without a node type of their own (type expressions,
+// procedure literals, ...) are Code_Node with kind .OTHER: compiler_get_code
+// gives them back unchanged. The nodes live in compile-time memory
+// (allocated with the heap, never freed).
 
 #import "Basic";
 
@@ -39,14 +42,16 @@ Code_Node :: struct {
         NOTE             :: 18;  // Code_Note (in a declaration's notes)
         STRUCT           :: 19;  // Code_Struct (a struct declaration's expression, in messages)
         PROCEDURE_HEADER :: 20;  // Code_Procedure_Header (a procedure declaration's expression, in messages)
+        CASE             :: 21;  // Code_Case (a `case` of a switch: `if x == { case 1; ... }`)
+        DIRECTIVE        :: 22;  // Code_Directive (#run, #insert, #code, #location, ...)
     }
 
     kind: Kind;
     node_flags: u32;
     l0, c0: s32;               // where the node starts (line, column)
     l1, c1: s32;               // where it ends (ojay: the same)
-    type: *Type_Info;          // null: the code is not typechecked
-    enclosing_load: *void;     // null
+    type: *Type_Info;          // the type (null: not typechecked, or a statement)
+    enclosing_load: *Message_File;  // a declaration's file (in messages), else null
     ojay_syntax: s64;          // ojay: the syntax this node was made from (for compiler_get_code)
 }
 
@@ -76,19 +81,34 @@ Operator_Type :: enum u32 {
 
 Code_Literal :: struct {
     #as using base: Code_Node;
-    value_type: Type_Info_Tag;  // INTEGER, FLOAT, STRING, BOOL, POINTER (null)
+    value_type: Type_Info_Tag;  // INTEGER, FLOAT, STRING, BOOL, POINTER (null), STRUCT (T.{...}), ARRAY (T.[...])
     union {
         _u64: u64;
         _s64: s64;
         _float64: float64;
         _string: string;
+        struct_literal_info: *Code_Struct_Literal_Info;  // value_type STRUCT
+        array_literal_info: *Code_Array_Literal_Info;    // value_type ARRAY
     }
+}
+
+// `T.{a, b, name = c}`: the type (null for `.{...}`) and the arguments as
+// written (named ones with their name).
+Code_Struct_Literal_Info :: struct {
+    type_expression: *Code_Node;
+    arguments: [] Code_Argument;
+}
+
+// `T.[a, b, c]`: the element type (null for `.[...]`) and the elements.
+Code_Array_Literal_Info :: struct {
+    element_type: *Code_Node;
+    array_members: [] *Code_Node;
 }
 
 Code_Ident :: struct {
     #as using base: Code_Node;
     name: string;
-    resolved_declaration: *Code_Declaration;  // null (not resolved)
+    resolved_declaration: *Code_Declaration;  // what it names (null: not resolved, or a built-in name)
 }
 
 Code_Unary_Operator :: struct {
@@ -189,11 +209,41 @@ Code_Procedure_Header :: struct {
     notes: [] *Code_Note;
 }
 
+// Also a switch, `if x == { case 1; ... case; ... }` (if_flags .SWITCH):
+// condition is x and then_block a Code_Block of Code_Case nodes.
 Code_If :: struct {
     #as using base: Code_Node;
+    If_Flags :: enum_flags u32 {
+        SWITCH   :: 0x1;  // if x == { case ...; }
+        COMPLETE :: 0x2;  // if #complete x == { ... }
+    }
     condition: *Code_Node;
     then_block: *Code_Node;  // a Code_Block, or the one statement written
     else_block: *Code_Node;  // null without an else
+    if_flags: If_Flags;
+}
+
+// A `case v;` of a switch (condition null for the default `case;`).
+Code_Case :: struct {
+    #as using base: Code_Node;
+    Flags :: enum_flags u32 {
+        THROUGH :: 0x1;  // ends in #through
+    }
+    condition: *Code_Node;
+    more_conditions: [] *Code_Node;  // ojay: `case a, b;`: the values after the first
+    then_block: *Code_Block;         // the statements up to the next case
+    owning_if: *Code_If;
+    flags: Flags;
+}
+
+// A directive: #run x, #insert x, #code x, #location(x), #exists(x),
+// #procedure_of_call(f(x)), #bake_arguments f(a = 1), #bake_constants ...,
+// #type,distinct T / #type,isa T (name "distinct" / "isa"), and
+// #caller_location, #procedure_name(), #this (no expression).
+Code_Directive :: struct {
+    #as using base: Code_Node;
+    name: string;            // without the '#'
+    expression: *Code_Node;  // the operand (#code { ... }: a Code_Block), or null
 }
 
 Code_While :: struct {
@@ -247,13 +297,20 @@ Code_Defer :: struct {
 //       compiler_end_intercept(w);
 //   }
 //
-// Messages: .TYPECHECKED (Message_Typechecked: the main program's top-level
-// declarations, then those of each build string), .PHASE (Message_Phase:
-// TYPECHECKED_ALL_WE_CAN once everything so far is typechecked) and
-// .COMPLETE. Code added with add_build_string during the loop is compiled into
-// the program (and reported in turn). ojay compiles one workspace into one
-// object, after the loop: there are no other workspaces, and no messages for
-// the phases after typechecking.
+// Messages, in order:
+//   .IMPORT (Message_Import) for each imported module and .FILE (Message_File)
+//   for each file of the program and its modules, then .PHASE
+//   ALL_SOURCE_CODE_PARSED;
+//   .TYPECHECKED (Message_Typechecked: the main program's top-level
+//   declarations), then .PHASE TYPECHECKED_ALL_WE_CAN; the same again for the
+//   code each round of add_build_string adds;
+//   once nothing more is added: .PHASE ALL_TARGET_CODE_BUILT (the program's
+//   code is generated), PRE_WRITE_EXECUTABLE and POST_WRITE_EXECUTABLE (around
+//   writing the output file: ojay writes an object file, executable_name is
+//   its path), then .COMPLETE.
+// Code added with add_build_string is compiled into the program (and
+// reported in turn) until ALL_TARGET_CODE_BUILT. ojay compiles one workspace
+// into one object: there are no other workspaces.
 
 Workspace :: s64;
 
@@ -290,6 +347,22 @@ Message_Phase :: struct {
         POST_WRITE_EXECUTABLE  :: 4;
     }
     phase: Phase;
+    executable_name: string;        // PRE_ / POST_WRITE_EXECUTABLE: the output file (ojay: the object file)
+    executable_write_failed: bool;  // POST_WRITE_EXECUTABLE: it could not be written
+}
+
+// A module the program imports (each once, also the built-in ones).
+Message_Import :: struct {
+    #as using base: Message;
+    module_name: string;
+    fully_pathed_filename: string;  // its main file; "<Name>" for the modules that come with ojay
+}
+
+// A file of the program (the main file and the files it #loads) or of a module.
+Message_File :: struct {
+    #as using base: Message;
+    fully_pathed_filename: string;    // "<Name>" for the modules that come with ojay
+    enclosing_import: *Message_Import;  // its module (null for the main program's files)
 }
 
 Message_Complete :: struct {
@@ -386,6 +459,21 @@ get_children :: (node: *Code_Node) -> [] *Code_Node #compiler {
             add(*children, f.block);
         case .RETURN;  for (cast(*Code_Return) node).arguments_unsorted  add(*children, it.expression);
         case .DEFER;   add(*children, (cast(*Code_Defer) node).statement);
+        case .LITERAL;
+            l := cast(*Code_Literal) node;
+            if l.value_type == .STRUCT && l.struct_literal_info {
+                add(*children, l.struct_literal_info.type_expression);
+                for l.struct_literal_info.arguments  add(*children, it.expression);
+            } else if l.value_type == .ARRAY && l.array_literal_info {
+                add(*children, l.array_literal_info.element_type);
+                for l.array_literal_info.array_members  add(*children, it);
+            }
+        case .CASE;
+            c := cast(*Code_Case) node;
+            add(*children, c.condition);
+            for c.more_conditions  add(*children, it);
+            add(*children, c.then_block);
+        case .DIRECTIVE;  add(*children, (cast(*Code_Directive) node).expression);
     }
     return children;
 }

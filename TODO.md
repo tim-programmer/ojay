@@ -4,10 +4,10 @@ What is implemented is documented in `README.md`; this file lists only what is n
 
 ## Language
 
-- [ ] Compiler integration: `#run,host`; typechecked `Code_Node`s (`type`,
-      `resolved_declaration`) and node types for the remaining syntax (struct and array literals,
-      switches, directives, ...); the message loop's other workspaces (`compiler_create_workspace`),
-      messages for imported modules (`.IMPORT`, `.FILE`) and for the phases after typechecking
+- [ ] Compiler integration: `#run,host`; the message loop's other workspaces
+      (`compiler_create_workspace`); `.TYPECHECKED` messages for imported modules' declarations and
+      for procedure bodies; node types for the syntax that is still `.OTHER` (type expressions,
+      procedure literals, `#insert` with options, `#assert`, ...)
 - [ ] Threads: preemptive scheduling on bare metal (an RTOS; the scheduler is cooperative), wait
       timeouts measured against a clock there
 
@@ -20,7 +20,8 @@ What is implemented is documented in `README.md`; this file lists only what is n
 
 ## Runtime and modules
 
-- [ ] More modules: `POSIX`; `File` on bare metal without a debugger (flash storage)
+- [ ] More modules: `POSIX` for other targets (AArch64 Linux, macOS); `File` on bare metal without a
+      debugger (flash storage)
 
 ## Targets and boards
 

@@ -1086,7 +1086,12 @@ class Machine {
   enum NodeKind : u64 {
     NK_OTHER = 0, NK_LITERAL, NK_IDENT, NK_UNARY, NK_BINARY, NK_CALL, NK_CAST, NK_BLOCK, NK_DECLARATION, NK_IF,
     NK_WHILE, NK_FOR, NK_RETURN, NK_SUBSCRIPT, NK_IFX, NK_BREAK, NK_CONTINUE, NK_DEFER,
+    NK_NOTE, NK_STRUCT, NK_PROCEDURE_HEADER, NK_CASE, NK_DIRECTIVE,
   };
+  // Type_Info_Tag values of Code_Literal.value_type.
+  static constexpr u64 TAG_STRUCT = 7, TAG_ARRAY = 8;
+  // Code_If.if_flags, Code_Case.flags.
+  static constexpr u64 IF_SWITCH = 1, IF_COMPLETE = 2, CASE_THROUGH = 1;
   static constexpr u64 OP_DEREF = 0x120;
 
   Type* node_type(const char* name) { return in_.host.code_node_type(name); }
@@ -1153,8 +1158,87 @@ class Machine {
     if (src) {
       in_.syntax.push_back({const_cast<Node*>(src), code});
       put_u(a, base, "ojay_syntax", 8, in_.syntax.size(), loc);
+      put_typing(a, type_name_, src, loc);
     }
     return a;
+  }
+
+  // ---- typed nodes
+  //
+  // The nodes get `type` (and identifiers `resolved_declaration`) from the
+  // checked syntax: for compiler_get_nodes the checked copy of the Code
+  // (typed_), for the message loop the program's own syntax (checked_syntax_).
+
+  const InterpHost::TypedCode* typed_ = nullptr;
+  bool checked_syntax_ = false;
+  std::unordered_map<Symbol*, u64> decl_nodes_;  // one Code_Declaration per declaration
+
+  struct TypingMode {
+    Machine& m;
+    const InterpHost::TypedCode* typed;
+    bool checked;
+    TypingMode(Machine& i, const InterpHost::TypedCode* t, bool c) : m(i), typed(i.typed_), checked(i.checked_syntax_) {
+      m.typed_ = t;
+      m.checked_syntax_ = c;
+    }
+    ~TypingMode() {
+      m.typed_ = typed;
+      m.checked_syntax_ = checked;
+    }
+  };
+
+  // The checked node for syntax `src`, or null.
+  const Node* checked_twin(const Node* src) {
+    if (checked_syntax_) return src;
+    if (!typed_) return nullptr;
+    auto it = typed_->twins.find(src);
+    return it == typed_->twins.end() ? nullptr : it->second;
+  }
+
+  // The type a node reports: untyped constants as the type they default to.
+  Type* reported_type(Type* t) {
+    if (!t) return nullptr;
+    switch (t->kind) {
+      case TypeKind::UntypedInt: return in_.T.s64;
+      case TypeKind::UntypedFloat: return in_.T.f32;
+      case TypeKind::Null: return in_.T.void_ptr;
+      case TypeKind::Tuple: return t->elems.empty() ? nullptr : t->elems[0];  // (a call's first value)
+      default: return t;
+    }
+  }
+
+  void put_typing(u64 a, const char* type_name_, const Node* src, SourceLoc loc) {
+    const Node* c = checked_twin(src);
+    if (!c) return;
+    Type* t = nullptr;
+    Symbol* sym = nullptr;
+    if (c->kind < NK::Block) {
+      auto* e = static_cast<const Expr*>(c);
+      t = e->type;
+      if (!t && typed_) {
+        auto r = typed_->replaced.find(e);
+        if (r != typed_->replaced.end()) t = r->second;
+      }
+      if (e->kind == NK::Ident) sym = static_cast<const Ident*>(e)->sym;
+    } else if (c->kind == NK::Decl) {
+      auto* d = static_cast<const Decl*>(c);
+      if (!d->syms.empty() && d->syms[0]) t = d->syms[0]->type;
+    }
+    t = reported_type(t);
+    if (t) put_u(a, node_type("Code_Node"), "type", ps_, in_.type_id(t), loc);
+    if (sym && std::strcmp(type_name_, "Code_Ident") == 0)
+      put_u(a, node_type("Code_Ident"), "resolved_declaration", ps_, declaration_for(sym, loc), loc);
+  }
+
+  // The Code_Declaration of what `s` names (null for built-in names, which
+  // have no declaration).
+  u64 declaration_for(Symbol* s, SourceLoc loc) {
+    auto it = decl_nodes_.find(s);
+    if (it != decl_nodes_.end()) return it->second;
+    if (!s->decl || s->kind == SymKind::Builtin || s->kind == SymKind::Library || s->kind == SymKind::Module)
+      return 0;
+    TypingMode mode(*this, nullptr, true);
+    return declaration_node(s, loc);
   }
   Type* field_type(Type* t, const char* name) {
     for (const StructField& f : t->fields)
@@ -1192,6 +1276,80 @@ class Machine {
     return table;
   }
 
+  // `[] Code_Argument` member f of the struct at a, from `args`.
+  void put_args(u64 a, Type* t, const char* f, const std::vector<Arg>& in, int64_t code, SourceLoc loc,
+                std::vector<u64>* exprs = nullptr) {
+    Type* argt = node_type("Code_Argument");
+    u64 args = in.empty() ? 0 : heap_alloc((i64)in.size() * sz(argt), loc, al(argt));
+    for (size_t i = 0; i < in.size(); ++i) {
+      u64 ap = args + i * (u64)sz(argt);
+      std::memset(at(ap, sz(argt), loc), 0, (size_t)sz(argt));
+      u64 x = expr_nodes(in[i].value, code, loc);
+      if (exprs) exprs->push_back(x);
+      put_u(ap, argt, "expression", ps_, x, loc);
+      if (!in[i].name.empty()) put_u(ap, argt, "name", ps_, ident_node(in[i].name, nullptr, code, in[i].name_loc), loc);
+    }
+    u64 p = a + (u64)field(t, f);
+    store_u(at(p, 8, loc), 8, in.size());
+    store_u(at(p + 8, ps_, loc), ps_, args);
+  }
+  // `[] Code_Argument` member f of the struct at a, as arguments.
+  std::vector<Arg> get_args(u64 a, Type* t, const char* f, SourceLoc loc) {
+    Type* argt = node_type("Code_Argument");
+    u64 p = a + (u64)field(t, f);
+    i64 n = (i64)load_u(at(p, 8, loc), 8);
+    u64 data = load_u(at(p + 8, ps_, loc), ps_);
+    std::vector<Arg> out;
+    for (i64 i = 0; i < n; ++i) {
+      u64 ap = data + (u64)(i * sz(argt));
+      Arg x;
+      x.value = need_expr(get_u(ap, argt, "expression", ps_, loc), loc, "Code_Argument.expression");
+      u64 nm = get_u(ap, argt, "name", ps_, loc);
+      if (nm) {
+        x.name = get_str(nm, node_type("Code_Ident"), "name", loc);
+        if (x.name.empty()) err(loc, "compiler_get_code: a Code_Argument's name has no name");
+        x.name_loc = x.value->loc;
+      }
+      out.push_back(x);
+    }
+    return out;
+  }
+  // The node pointers of `[] *Code_Node` member f of the struct at a.
+  std::vector<u64> get_node_view(u64 a, Type* t, const char* f, SourceLoc loc) {
+    u64 p = a + (u64)field(t, f);
+    i64 n = (i64)load_u(at(p, 8, loc), 8);
+    u64 data = load_u(at(p + 8, ps_, loc), ps_);
+    std::vector<u64> out;
+    for (i64 i = 0; i < n; ++i) out.push_back(load_u(at(data + (u64)(i * ps_), ps_, loc), ps_));
+    return out;
+  }
+
+  // The directives that are Code_Directive nodes: name, whether it takes an
+  // operand, and whether that must be a call.
+  struct DirectiveInfo {
+    const char* name;
+    bool operand;
+    bool call;
+  };
+  static const DirectiveInfo* directive_info(const std::string& name) {
+    static const DirectiveInfo table[] = {
+        {"run", true, false}, {"insert", true, false}, {"code", true, false}, {"location", true, false},
+        {"exists", true, false}, {"procedure_of_call", true, true}, {"bake_arguments", true, true},
+        {"bake_constants", true, true}, {"distinct", true, false}, {"isa", true, false},
+        {"caller_location", false, false}, {"procedure_name", false, false}, {"this", false, false}};
+    for (const DirectiveInfo& d : table)
+      if (name == d.name) return &d;
+    return nullptr;
+  }
+
+  u64 directive_node(const std::string& name, const Node* src, u64 operand, int64_t code, SourceLoc loc) {
+    u64 a = new_node("Code_Directive", NK_DIRECTIVE, src, code, loc);
+    Type* t = node_type("Code_Directive");
+    put_str(a, t, "name", name, loc);
+    put_u(a, t, "expression", ps_, operand, loc);
+    return a;
+  }
+
   u64 ident_node(const std::string& name, const Node* src, int64_t code, SourceLoc loc) {
     u64 a = new_node("Code_Ident", NK_IDENT, src, code, loc);
     put_str(a, node_type("Code_Ident"), "name", name, loc);
@@ -1200,6 +1358,10 @@ class Machine {
 
   u64 expr_nodes(const Expr* e, int64_t code, SourceLoc loc) {
     if (!e) return 0;
+    // (Checked syntax: through the conversions the checker inserted.)
+    while (e->kind == NK::ImplicitConv || e->kind == NK::TupleGet)
+      e = e->kind == NK::ImplicitConv ? static_cast<const ImplicitConv*>(e)->operand
+                                      : static_cast<const TupleGet*>(e)->operand;
     switch (e->kind) {
       case NK::IntLit: case NK::FloatLit: case NK::StringLit: case NK::BoolLit: case NK::NullLit: {
         u64 a = new_node("Code_Literal", NK_LITERAL, e, code, loc);
@@ -1255,7 +1417,10 @@ class Machine {
         Type* t = node_type("Code_Binary_Operator");
         put_u(a, t, "operator_type", 4, '.', loc);
         put_u(a, t, "left", ps_, expr_nodes(m->base, code, loc), loc);
-        put_u(a, t, "right", ps_, ident_node(m->name, nullptr, code, m->loc), loc);
+        u64 r = ident_node(m->name, nullptr, code, m->loc);
+        Type* base = node_type("Code_Node");
+        put_u(r, base, "type", ps_, get_u(a, base, "type", ps_, loc), loc);  // (the member's type)
+        put_u(a, t, "right", ps_, r, loc);
         return a;
       }
       case NK::Call: {
@@ -1265,24 +1430,52 @@ class Machine {
         if (!plain) break;
         u64 a = new_node("Code_Procedure_Call", NK_CALL, e, code, loc);
         Type* t = node_type("Code_Procedure_Call");
-        Type* argt = node_type("Code_Argument");
         put_u(a, t, "procedure_expression", ps_, expr_nodes(c->callee, code, loc), loc);
         std::vector<u64> exprs;
-        u64 args = c->args.empty() ? 0 : heap_alloc((i64)c->args.size() * sz(argt), loc, al(argt));
-        for (size_t i = 0; i < c->args.size(); ++i) {
-          u64 ap = args + i * (u64)sz(argt);
-          std::memset(at(ap, sz(argt), loc), 0, (size_t)sz(argt));
-          u64 x = expr_nodes(c->args[i].value, code, loc);
-          exprs.push_back(x);
-          put_u(ap, argt, "expression", ps_, x, loc);
-          if (!c->args[i].name.empty())
-            put_u(ap, argt, "name", ps_, ident_node(c->args[i].name, nullptr, code, c->args[i].name_loc), loc);
-        }
-        u64 p = a + (u64)field(t, "arguments_unsorted");
-        store_u(at(p, 8, loc), 8, c->args.size());
-        store_u(at(p + 8, ps_, loc), ps_, args);
+        put_args(a, t, "arguments_unsorted", c->args, code, loc, &exprs);
         put_node_view(a, t, "arguments_sorted", exprs, loc);
         return a;
+      }
+      case NK::StructLit: {
+        auto* sl = static_cast<const StructLit*>(e);
+        for (const Arg& x : sl->args)
+          if (x.spread) return new_node("Code_Node", NK_OTHER, e, code, loc);
+        u64 a = new_node("Code_Literal", NK_LITERAL, e, code, loc);
+        Type* t = node_type("Code_Literal");
+        put_u(a, t, "value_type", 4, TAG_STRUCT, loc);
+        Type* it = node_type("Code_Struct_Literal_Info");
+        u64 info = heap_alloc(sz(it), loc, al(it));
+        std::memset(at(info, sz(it), loc), 0, (size_t)sz(it));
+        put_u(info, it, "type_expression", ps_, expr_nodes(sl->type_expr, code, loc), loc);
+        put_args(info, it, "arguments", sl->args, code, loc);
+        put_u(a, t, "struct_literal_info", ps_, info, loc);
+        return a;
+      }
+      case NK::ArrayLit: {
+        auto* al_ = static_cast<const ArrayLit*>(e);
+        u64 a = new_node("Code_Literal", NK_LITERAL, e, code, loc);
+        Type* t = node_type("Code_Literal");
+        put_u(a, t, "value_type", 4, TAG_ARRAY, loc);
+        Type* it = node_type("Code_Array_Literal_Info");
+        u64 info = heap_alloc(sz(it), loc, al(it));
+        std::memset(at(info, sz(it), loc), 0, (size_t)sz(it));
+        put_u(info, it, "element_type", ps_, expr_nodes(al_->elem_type_expr, code, loc), loc);
+        std::vector<u64> members;
+        for (const Expr* x : al_->elems) members.push_back(expr_nodes(x, code, loc));
+        put_node_view(info, it, "array_members", members, loc);
+        put_u(a, t, "array_literal_info", ps_, info, loc);
+        return a;
+      }
+      case NK::Directive: {
+        auto* d = static_cast<const DirectiveExpr*>(e);
+        const DirectiveInfo* di = directive_info(d->name);
+        if (!di || d->stallable || d->message || (di->operand != (d->operand != nullptr))) break;
+        return directive_node(d->name, e, expr_nodes(d->operand, code, loc), code, loc);
+      }
+      case NK::CodeLit: {
+        auto* c = static_cast<const CodeLit*>(e);
+        return directive_node("code", e, c->code_expr ? expr_nodes(c->code_expr, code, loc)
+                                                      : stmt_nodes(c->code_block, code, loc), code, loc);
       }
       case NK::Cast: case NK::AutoCast: {
         u64 a = new_node("Code_Cast", NK_CAST, e, code, loc);
@@ -1340,6 +1533,9 @@ class Machine {
             !d->place_name.empty() || d->align)
           break;
         u64 a = new_node("Code_Declaration", NK_DECLARATION, s, code, loc);
+        if (const Node* c = checked_twin(s))  // the identifiers after it that name it resolve to this node
+          for (Symbol* sym : static_cast<const Decl*>(c)->syms)
+            if (sym) decl_nodes_[sym] = a;
         Type* t = node_type("Code_Declaration");
         put_str(a, t, "name", d->names[0].name, loc);
         put_u(a, t, "type_inst", ps_, expr_nodes(d->type_expr, code, loc), loc);
@@ -1371,6 +1567,43 @@ class Machine {
         put_u(a, t, "then_block", ps_, stmt_nodes(i->then_s, code, loc), loc);
         put_u(a, t, "else_block", ps_, stmt_nodes(i->else_s, code, loc), loc);
         return a;
+      }
+      case NK::Switch: {
+        auto* sw = static_cast<const Switch*>(s);
+        u64 a = new_node("Code_If", NK_IF, s, code, loc);
+        Type* t = node_type("Code_If");
+        Type* ct = node_type("Code_Case");
+        Type* bt = node_type("Code_Block");
+        put_u(a, t, "condition", ps_, expr_nodes(sw->subject, code, loc), loc);
+        put_u(a, t, "if_flags", 4, IF_SWITCH | (sw->complete ? IF_COMPLETE : 0), loc);
+        std::vector<u64> cases;
+        for (const SwitchCase& c : sw->cases) {
+          u64 x = new_node("Code_Case", NK_CASE, nullptr, code, c.loc);
+          std::vector<u64> more;
+          for (size_t i = 0; i < c.values.size(); ++i) {
+            u64 v = expr_nodes(c.values[i], code, loc);
+            if (i == 0) put_u(x, ct, "condition", ps_, v, loc);
+            else more.push_back(v);
+          }
+          put_node_view(x, ct, "more_conditions", more, loc);
+          u64 body = new_node("Code_Block", NK_BLOCK, nullptr, code, c.loc);
+          std::vector<u64> st;
+          for (const Stmt* y : c.body) st.push_back(stmt_nodes(y, code, loc));
+          put_node_view(body, bt, "statements", st, loc);
+          put_u(x, ct, "then_block", ps_, body, loc);
+          put_u(x, ct, "owning_if", ps_, a, loc);
+          put_u(x, ct, "flags", 4, c.fallthrough ? CASE_THROUGH : 0, loc);
+          cases.push_back(x);
+        }
+        u64 block = new_node("Code_Block", NK_BLOCK, nullptr, code, s->loc);
+        put_node_view(block, bt, "statements", cases, loc);
+        put_u(a, t, "then_block", ps_, block, loc);
+        return a;
+      }
+      case NK::Insert: {
+        auto* ins = static_cast<const Insert*>(s);
+        if (ins->remove_code || ins->break_code || ins->continue_code) break;
+        return directive_node("insert", s, expr_nodes(ins->operand, code, loc), code, loc);
       }
       case NK::While: {
         auto* w = static_cast<const While*>(s);
@@ -1434,6 +1667,7 @@ class Machine {
     Block* b = nullptr;
     SourceLoc where;
     in_.host.code_syntax(code, &e, &b, &where);
+    TypingMode mode(*this, &in_.host.typecheck_code(code), false);
     return make_ptr(e ? expr_nodes(e, code, loc) : stmt_nodes(b, code, loc));
   }
 
@@ -1457,7 +1691,7 @@ class Machine {
     } else {
       n.loc = loc;
     }
-    if (n.kind > NK_DEFER) err(loc, "compiler_get_code: a Code_Node has kind ", n.kind, ", which is not a Code_Node.Kind");
+    if (n.kind > NK_DIRECTIVE) err(loc, "compiler_get_code: a Code_Node has kind ", n.kind, ", which is not a Code_Node.Kind");
     return n;
   }
   AstContext& ast() { return in_.host.ast_context(); }
@@ -1483,9 +1717,29 @@ class Machine {
           case 2: return ast().make<BoolLit>(l, v != 0);
           case 3: return ast().make<StringLit>(l, get_str(a, t, "_string", loc));
           case 4: return ast().make<NullLit>(l);
+          case TAG_STRUCT: {
+            Type* it = node_type("Code_Struct_Literal_Info");
+            u64 info = get_u(a, t, "struct_literal_info", ps_, loc);
+            if (!info) err(loc, "compiler_get_code: a STRUCT Code_Literal without struct_literal_info");
+            u64 te = get_u(info, it, "type_expression", ps_, loc);
+            auto* sl = ast().make<StructLit>(l, te ? node_expr(te, loc) : nullptr);
+            sl->args = get_args(info, it, "arguments", loc);
+            return sl;
+          }
+          case TAG_ARRAY: {
+            Type* it = node_type("Code_Array_Literal_Info");
+            u64 info = get_u(a, t, "array_literal_info", ps_, loc);
+            if (!info) err(loc, "compiler_get_code: an ARRAY Code_Literal without array_literal_info");
+            u64 et = get_u(info, it, "element_type", ps_, loc);
+            auto* al_ = ast().make<ArrayLit>(l, et ? node_expr(et, loc) : nullptr);
+            for (u64 m : get_node_view(info, it, "array_members", loc))
+              al_->elems.push_back(need_expr(m, loc, "an array literal's member"));
+            if (al_->elems.empty()) err(loc, "compiler_get_code: an array literal without members");
+            return al_;
+          }
         }
-        err(loc, "compiler_get_code: a Code_Literal with value_type ", tag, " (INTEGER, FLOAT, BOOL, STRING or POINTER "
-            "for null are supported)");
+        err(loc, "compiler_get_code: a Code_Literal with value_type ", tag, " (INTEGER, FLOAT, BOOL, STRING, POINTER "
+            "for null, STRUCT and ARRAY are supported)");
       }
       case NK_IDENT: {
         std::string name = get_str(a, node_type("Code_Ident"), "name", loc);
@@ -1525,20 +1779,8 @@ class Machine {
         Type* argt = node_type("Code_Argument");
         auto* c = ast().make<Call>(l, need_expr(get_u(a, t, "procedure_expression", ps_, loc), loc,
                                                 "Code_Procedure_Call.procedure_expression"));
-        u64 p = a + (u64)field(t, "arguments_unsorted");
-        i64 n = (i64)load_u(at(p, 8, loc), 8);
-        u64 data = load_u(at(p + 8, ps_, loc), ps_);
-        for (i64 i = 0; i < n; ++i) {
-          u64 ap = data + (u64)(i * sz(argt));
-          Arg x;
-          x.value = need_expr(get_u(ap, argt, "expression", ps_, loc), loc, "Code_Argument.expression");
-          u64 nm = get_u(ap, argt, "name", ps_, loc);
-          if (nm) {
-            x.name = get_str(nm, node_type("Code_Ident"), "name", loc);
-            x.name_loc = x.value->loc;
-          }
-          c->args.push_back(x);
-        }
+        (void)argt;
+        c->args = get_args(a, t, "arguments_unsorted", loc);
         return c;
       }
       case NK_CAST: {
@@ -1562,13 +1804,102 @@ class Machine {
                                need_expr(get_u(a, t, "then_expression", ps_, loc), loc, "then_expression"),
                                need_expr(get_u(a, t, "else_expression", ps_, loc), loc, "else_expression"));
       }
+      case NK_DIRECTIVE: return directive_expr(a, n, loc);
       default:
         err(loc, "compiler_get_code: a statement node (kind ", n.kind, ") where an expression is needed");
     }
   }
+
+  // A Code_Directive as syntax (as an expression; `#insert` as a statement is
+  // node_stmt's).
+  Expr* directive_expr(u64 a, const NodeIn& n, SourceLoc loc) {
+    Type* t = node_type("Code_Directive");
+    std::string name = get_str(a, t, "name", loc);
+    const DirectiveInfo* di = directive_info(name);
+    if (!di) err(loc, "compiler_get_code: a Code_Directive named '", name, "', which is not one ojay makes nodes of "
+                 "(run, insert, code, location, exists, procedure_of_call, bake_arguments, bake_constants, distinct, "
+                 "isa, caller_location, procedure_name, this)");
+    u64 x = get_u(a, t, "expression", ps_, loc);
+    if (di->operand && !x) err(loc, "compiler_get_code: #", name, " needs an expression (Code_Directive.expression)");
+    if (!di->operand && x) err(loc, "compiler_get_code: #", name, " takes no expression");
+    if (name == "code") {
+      auto* c = ast().make<CodeLit>(n.loc);
+      NodeIn xn = read_node(x, loc);
+      if (is_stmt_node(x, xn)) {
+        Stmt* st = node_stmt(x, loc);
+        if (st->kind == NK::Block) {
+          c->code_block = static_cast<Block*>(st);
+        } else {
+          c->code_block = ast().make<Block>(st->loc);
+          c->code_block->stmts.push_back(st);
+        }
+      } else {
+        c->code_expr = node_expr(x, loc);
+      }
+      return c;
+    }
+    Expr* operand = x ? node_expr(x, loc) : nullptr;
+    if (di->call && operand->kind != NK::Call)
+      err(loc, "compiler_get_code: the expression of #", name, " must be a Code_Procedure_Call");
+    auto* d = ast().make<DirectiveExpr>(n.loc, name, operand);
+    if (n.src && n.src->kind == NK::Directive) {  // (what the node does not show: #insert,scope(...))
+      auto* from = static_cast<const DirectiveExpr*>(n.src);
+      d->insert_scope = from->insert_scope;
+      d->scope_target = from->scope_target;
+    }
+    return d;
+  }
+
+  // Whether node a (read as n) is a statement: compiler_get_code makes a block of it.
+  bool is_stmt_node(u64 a, const NodeIn& n) {
+    if (n.kind == NK_BLOCK || n.kind == NK_DECLARATION || n.kind == NK_IF || n.kind == NK_WHILE ||
+        n.kind == NK_FOR || n.kind == NK_RETURN || n.kind == NK_BREAK || n.kind == NK_CONTINUE ||
+        n.kind == NK_DEFER || n.kind == NK_CASE || (n.kind == NK_OTHER && n.src && n.src->kind >= NK::Block))
+      return true;
+    if (n.kind == NK_DIRECTIVE) return n.src && n.src->kind == NK::Insert;
+    if (n.kind == NK_BINARY) {  // an assignment is a statement
+      u64 op = get_u(a, node_type("Code_Binary_Operator"), "operator_type", 4, SourceLoc{});
+      BinOp ignored;
+      return op != '.' && !code_binop(op, &ignored);
+    }
+    return false;
+  }
   Expr* need_expr(u64 a, SourceLoc loc, const char* what) {
     if (!a) err(loc, "compiler_get_code: ", what, " is null");
     return node_expr(a, loc);
+  }
+
+  // A Code_If with if_flags .SWITCH as a switch statement.
+  Stmt* switch_stmt(u64 a, SourceLoc l, u64 flags, SourceLoc loc) {
+    Type* t = node_type("Code_If");
+    Type* ct = node_type("Code_Case");
+    Type* bt = node_type("Code_Block");
+    auto* sw = ast().make<Switch>(l, need_expr(get_u(a, t, "condition", ps_, loc), loc, "Code_If.condition"));
+    sw->complete = flags & IF_COMPLETE;
+    if (get_u(a, t, "else_block", ps_, loc)) err(loc, "compiler_get_code: a switch (Code_If with .SWITCH) has an else_block");
+    u64 block = get_u(a, t, "then_block", ps_, loc);
+    if (!block || read_node(block, loc).kind != NK_BLOCK)
+      err(loc, "compiler_get_code: a switch's then_block must be a Code_Block of Code_Case nodes");
+    for (u64 x : get_node_view(block, bt, "statements", loc)) {
+      if (!x || read_node(x, loc).kind != NK_CASE)
+        err(loc, "compiler_get_code: a switch's then_block must hold only Code_Case nodes");
+      SwitchCase c;
+      c.loc = read_node(x, loc).loc;
+      u64 cond = get_u(x, ct, "condition", ps_, loc);
+      std::vector<u64> more = get_node_view(x, ct, "more_conditions", loc);
+      if (!cond && !more.empty()) err(loc, "compiler_get_code: a Code_Case with more_conditions but no condition");
+      if (cond) c.values.push_back(node_expr(cond, loc));
+      for (u64 m : more) c.values.push_back(need_expr(m, loc, "a Code_Case condition"));
+      u64 body = get_u(x, ct, "then_block", ps_, loc);
+      if (body) {
+        if (read_node(body, loc).kind != NK_BLOCK) err(loc, "compiler_get_code: Code_Case.then_block must be a Code_Block");
+        for (u64 y : get_node_view(body, bt, "statements", loc))
+          if (Stmt* st = node_stmt(y, loc)) c.body.push_back(st);
+      }
+      c.fallthrough = get_u(x, ct, "flags", 4, loc) & CASE_THROUGH;
+      sw->cases.push_back(std::move(c));
+    }
+    return sw;
   }
 
   Stmt* node_stmt(u64 a, SourceLoc loc) {
@@ -1622,6 +1953,8 @@ class Machine {
       }
       case NK_IF: {
         Type* t = node_type("Code_If");
+        u64 flags = get_u(a, t, "if_flags", 4, loc);
+        if (flags & IF_SWITCH) return switch_stmt(a, l, flags, loc);
         Expr* c = need_expr(get_u(a, t, "condition", ps_, loc), loc, "Code_If.condition");
         Stmt* th = node_stmt(get_u(a, t, "then_block", ps_, loc), loc);
         if (!th) err(loc, "compiler_get_code: Code_If.then_block is null");
@@ -1676,6 +2009,19 @@ class Machine {
         if (!body) err(loc, "compiler_get_code: Code_Defer.statement is null");
         return ast().make<Defer>(l, body);
       }
+      case NK_DIRECTIVE: {
+        Type* t = node_type("Code_Directive");
+        if (get_str(a, t, "name", loc) != "insert") break;
+        auto* ins = ast().make<Insert>(l, need_expr(get_u(a, t, "expression", ps_, loc), loc, "#insert's expression"));
+        if (n.src && n.src->kind == NK::Insert) {
+          auto* from = static_cast<const Insert*>(n.src);
+          ins->insert_scope = from->insert_scope;
+          ins->scope_target = from->scope_target;
+        }
+        return ins;
+      }
+      case NK_CASE:
+        err(loc, "compiler_get_code: a Code_Case outside a switch (the then_block of a Code_If with if_flags .SWITCH)");
       default:
         break;
     }
@@ -1688,14 +2034,7 @@ class Machine {
     NodeIn n = read_node(root, loc);
     Expr* e = nullptr;
     Block* b = nullptr;
-    bool stmt = n.kind == NK_BLOCK || n.kind == NK_DECLARATION || n.kind == NK_IF || n.kind == NK_WHILE ||
-                n.kind == NK_FOR || n.kind == NK_RETURN || n.kind == NK_BREAK || n.kind == NK_CONTINUE ||
-                n.kind == NK_DEFER || (n.kind == NK_OTHER && n.src && n.src->kind >= NK::Block);
-    if (n.kind == NK_BINARY) {  // an assignment is a statement
-      u64 op = get_u(root, node_type("Code_Binary_Operator"), "operator_type", 4, loc);
-      BinOp ignored;
-      stmt = op != '.' && !code_binop(op, &ignored);
-    }
+    bool stmt = is_stmt_node(root, n);
     if (!stmt) {
       e = node_expr(root, loc);
     } else {
@@ -1728,13 +2067,17 @@ class Machine {
   // A top-level declaration as a Code_Declaration (for .TYPECHECKED).
   u64 declaration_node(Symbol* s, SourceLoc loc) {
     Decl* d = s->decl;
+    TypingMode mode(*this, nullptr, true);
     u64 a = new_node("Code_Declaration", NK_DECLARATION, d, 0, loc);
+    decl_nodes_[s] = a;  // (before its parts, which may name it)
     Type* t = node_type("Code_Declaration");
     Type* base = node_type("Code_Node");
     if (d) {
       put_u(a, base, "l0", 4, s->loc.line, loc);
       put_u(a, base, "c0", 4, s->loc.col, loc);
     }
+    if (auto f = file_messages_.find(s->loc.file); f != file_messages_.end() && s->loc.line)
+      put_u(a, base, "enclosing_load", ps_, f->second, loc);
     put_str(a, t, "name", s->name, loc);
     bool is_const = d && d->is_const;
     put_u(a, t, "flags", 4, is_const ? 1 : 0, loc);
@@ -1776,7 +2119,7 @@ class Machine {
         break;
       }
       default:
-        if (s->type) put_u(a, base, "type", ps_, in_.type_id(s->type), loc);
+        if (Type* st = reported_type(s->type)) put_u(a, base, "type", ps_, in_.type_id(st), loc);
         if (d && d->type_expr) put_u(a, t, "type_inst", ps_, expr_nodes(d->type_expr, 0, loc), loc);
         if (value) put_u(a, t, "expression", ps_, expr_nodes(value, 0, loc), loc);
         break;
@@ -1785,24 +2128,47 @@ class Machine {
     return a;
   }
 
+  std::unordered_map<int, u64> import_messages_;     // module unit -> its Message_Import
+  std::unordered_map<uint32_t, u64> file_messages_;  // source file -> its Message_File
+
   Val wait_for_message(SourceLoc loc) {
     InterpHost::CompilerMessage m = in_.host.compiler_next_message(loc);
-    const char* tn = m.kind == 4 ? "Message_Typechecked" : m.kind == 3 ? "Message_Phase" : "Message_Complete";
+    const char* tn = m.kind == 4   ? "Message_Typechecked"
+                     : m.kind == 3 ? "Message_Phase"
+                     : m.kind == 2 ? "Message_Import"
+                     : m.kind == 1 ? "Message_File"
+                                   : "Message_Complete";
     Type* t = node_type(tn);
     u64 a = heap_alloc(sz(t), loc, al(t));
     std::memset(at(a, sz(t), loc), 0, (size_t)sz(t));
     Type* base = node_type("Message");
     put_u(a, base, "kind", 4, (u64)m.kind, loc);
     put_u(a, base, "workspace", 8, 1, loc);
-    if (m.kind == 3) put_u(a, t, "phase", 4, (u64)m.phase, loc);
+    if (m.kind == 3) {
+      put_u(a, t, "phase", 4, (u64)m.phase, loc);
+      put_str(a, t, "executable_name", m.executable_name, loc);
+      put_u(a, t, "executable_write_failed", 1, m.write_failed ? 1 : 0, loc);
+    }
+    if (m.kind == 2) {
+      put_str(a, t, "module_name", m.name, loc);
+      put_str(a, t, "fully_pathed_filename", m.path, loc);
+      import_messages_[m.unit] = a;
+    }
+    if (m.kind == 1) {
+      put_str(a, t, "fully_pathed_filename", m.path, loc);
+      auto it = import_messages_.find(m.unit);
+      if (m.unit && it != import_messages_.end()) put_u(a, t, "enclosing_import", ps_, it->second, loc);
+      file_messages_[m.file] = a;
+    }
     if (m.kind == 4) {
       Type* item = conc(field_type(t, "declarations"))->elem;  // Typechecked(Code_Declaration)
+      in_.host.prepare_type(item);  // (laid out also when the program never names it)
       int64_t isz = sz(item);
       u64 items = m.declarations.empty() ? 0 : heap_alloc((i64)m.declarations.size() * isz, loc, al(item));
       for (size_t i = 0; i < m.declarations.size(); ++i) {
         u64 ip = items + i * (u64)isz;
         std::memset(at(ip, isz, loc), 0, (size_t)isz);
-        put_u(ip, item, "expression", ps_, declaration_node(m.declarations[i], loc), loc);
+        put_u(ip, item, "expression", ps_, declaration_for(m.declarations[i], loc), loc);
       }
       u64 p = a + (u64)field(t, "declarations");
       store_u(at(p, 8, loc), 8, m.declarations.size());

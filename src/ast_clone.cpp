@@ -12,9 +12,21 @@ namespace {
 
 class Cloner {
  public:
-  explicit Cloner(AstContext& ast) : ast_(ast) {}
+  Cloner(AstContext& ast, CloneMap* map) : ast_(ast), map_(map) {}
 
   Expr* expr(const Expr* e) {
+    Expr* n = expr_copy(e);
+    if (map_ && e) (*map_)[e] = n;
+    return n;
+  }
+
+  Stmt* stmt(const Stmt* s) {
+    Stmt* n = stmt_copy(s);
+    if (map_ && s) (*map_)[s] = n;
+    return n;
+  }
+
+  Expr* expr_copy(const Expr* e) {
     if (!e) return nullptr;
     switch (e->kind) {
       case NK::IntLit: return ast_.make<IntLit>(e->loc, as<IntLit>(e)->value);
@@ -147,7 +159,7 @@ class Cloner {
     }
   }
 
-  Stmt* stmt(const Stmt* s) {
+  Stmt* stmt_copy(const Stmt* s) {
     if (!s) return nullptr;
     switch (s->kind) {
       case NK::Block: return block(as<Block>(s));
@@ -255,6 +267,7 @@ class Cloner {
 
  private:
   AstContext& ast_;
+  CloneMap* map_;
 
   template <typename T, typename N>
   static const T* as(const N* n) {
@@ -333,7 +346,7 @@ class Cloner {
 
 }  // namespace
 
-Expr* clone_expr(AstContext& ast, const Expr* e) { return Cloner(ast).expr(e); }
-Stmt* clone_stmt(AstContext& ast, const Stmt* s) { return Cloner(ast).stmt(s); }
+Expr* clone_expr(AstContext& ast, const Expr* e, CloneMap* map) { return Cloner(ast, map).expr(e); }
+Stmt* clone_stmt(AstContext& ast, const Stmt* s, CloneMap* map) { return Cloner(ast, map).stmt(s); }
 
 }  // namespace ojay

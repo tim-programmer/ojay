@@ -682,9 +682,32 @@ Implemented:
     `get_children`, and the message loop (`get_current_workspace`,
     `compiler_begin_intercept`, `compiler_wait_for_message`,
     `compiler_end_intercept`, `add_build_string`, `Message`,
-    `Message_Typechecked`, `Message_Phase`, `Message_Complete`); see
-    "Metaprogramming". Program_Print (`src/modules/Program_Print.jai`):
-    `print_expression`, `expression_to_string`, `operator_to_string`.
+    `Message_Import`, `Message_File`, `Message_Typechecked`,
+    `Message_Phase`, `Message_Complete`); see "Metaprogramming".
+    Program_Print (`src/modules/Program_Print.jai`): `print_expression`,
+    `expression_to_string`, `operator_to_string`.
+  * POSIX (all Jai, `src/modules/POSIX.jai`; Linux on x86-64, which it
+    `#assert`s): the common C library and POSIX calls as `#foreign`
+    declarations: files (`open`, `openat`, `creat`, `read`, `write`,
+    `pread`, `pwrite`, `readv`, `writev`, `lseek`, `close`, `fsync`,
+    `ftruncate`, `dup`, `dup2`, `pipe`, `fcntl`, `isatty`, `stat`, `fstat`,
+    `lstat`, `access`, `chmod`, `umask`, `unlink`, `rename`, `link`,
+    `symlink`, `readlink`, `mkdir`, `rmdir`, `chdir`, `getcwd`, `opendir` /
+    `readdir` / `closedir`, `poll`), processes (`getpid`, `getppid`,
+    `getuid`, ..., `fork`, `execv`, `execvp`, `waitpid`, `_exit`, `kill`,
+    `raise`, `signal`, `getenv`, `setenv`, `unsetenv`, `sysconf`, `uname`,
+    `gethostname`, `sched_yield`), time (`time`, `clock_gettime`,
+    `clock_getres`, `gettimeofday`, `nanosleep`, `sleep`, `usleep`,
+    `localtime_r`, `gmtime_r`, `mktime`, `timegm`, `strftime`) and errors
+    (`errno()`, `set_errno`, `strerror`). The types have glibc's x86-64
+    layouts (`stat_t` is `struct stat`; `timespec`, `timeval`, `tm`,
+    `utsname`, `dirent`, `pollfd`, `iovec`, `DIR`), with the C type names
+    (`off_t`, `pid_t`, `mode_t`, ...) and constants (`O_*`, `SEEK_*`,
+    `S_IF*`, `E*`, `SIG*`, `CLOCK_*`, `POLL*`, `DT_*`, `_SC_*`, ...); the
+    macros are procedures (`S_ISDIR(mode)`, `WEXITSTATUS(status)`, ...).
+    `tools/check_c_abi.py` checks all of it against the C headers. The
+    static x86-64 runtime has no C library, so programs that use the module
+    link with the hosted one.
   Differences from Jai's modules: `array_reserve` and `String_Builder`
   memory come from the array's / builder's allocator (`context.allocator`
   when it first grows), and a `Log_Section` only has a `name`.
@@ -897,6 +920,9 @@ on_event :: (e: Event) -> s32 #c_call #program_export "app_on_event" { ... }  //
   dynamic arrays, `Any`, `Type` and fixed arrays (C passes arrays as
   pointers; put the array in a struct). Also rejected: more than one return
   value.
+* A string constant (a literal, or a constant declared with one) converts
+  to `*u8`: it is zero-terminated, so `open("/tmp/x", O_RDONLY)` works. A
+  string variable does not (pass `s.data` of a constant, or `to_c_string(s)`).
 * C varargs: a `#foreign` procedure whose last parameter is `args: ..` (or
   `..Any`), like `printf :: (format: *u8, args: ..) -> s32 #foreign libc;`,
   takes any number of further arguments, passed as C passes them: integers
@@ -958,7 +984,11 @@ on_event :: (e: Event) -> s32 #c_call #program_export "app_on_event" { ... }  //
   clang for each runtime library (the CMake flags, ilp32f / ilp32d
   included) and checks that every `__ojay_*` entry point a program
   compiled with the matching ojay compiler and ABI declares has the
-  runtime's signature. `tests/run/c_abi.jai` with
+  runtime's signature. Finally it checks module POSIX against the host's
+  C headers: each struct's size and member offsets and sizes, each
+  constant's value (a C program prints them, and a Jai program prints the
+  module's at compile time from its type information) and each function's
+  signature. `tests/run/c_abi.jai` with
   `c_abi.c` runs both directions against GCC-compiled C.
 * On other targets (a `--target` triple not listed above) only scalars may
   cross the C boundary.
@@ -1416,42 +1446,78 @@ add :: (a: $T, b: T) -> T #modify { if T == s16  T = s64; return true; } { retur
   `compiler_get_code(root)` makes a `Code` value of a node tree (changed, or
   built with `New(Code_Ident)` etc. with their `kind` set), which `#insert`
   takes. The nodes are Jai's: `Code_Literal` (`value_type`, `_s64`,
-  `_float64`, `_string`), `Code_Ident` (`name`), `Code_Unary_Operator` /
-  `Code_Binary_Operator` (`operator_type`: the character for one-character
-  operators, else `Operator_Type`; member access is `.` and assignments
-  `=`, `+=` ... are binary operators), `Code_Procedure_Call`
-  (`procedure_expression`, `arguments_unsorted`: `Code_Argument`s),
-  `Code_Cast`, `Code_Array_Subscript`, `Code_If_Expression`, `Code_Block`
-  (`statements`), `Code_Declaration` (`name`, `type_inst`, `expression`,
-  `flags`), `Code_If`, `Code_While`, `Code_For`, `Code_Return`,
-  `Code_Break_Continue`, `Code_Defer`; other syntax (struct literals,
-  switches, directives, ...) is a `Code_Node` of kind `.OTHER`, which
-  `compiler_get_code` gives back unchanged. `get_children(node)` lists a
-  node's children. `#import "Program_Print"`: `print_expression(builder,
+  `_float64`, `_string`; `.STRUCT` with `struct_literal_info`
+  (`type_expression`, `arguments`) for `T.{a, y = b}` and `.ARRAY` with
+  `array_literal_info` (`element_type`, `array_members`) for `T.[a, b]`),
+  `Code_Ident` (`name`, `resolved_declaration`),
+  `Code_Unary_Operator` / `Code_Binary_Operator` (`operator_type`: the
+  character for one-character operators, else `Operator_Type`; member
+  access is `.` and assignments `=`, `+=` ... are binary operators),
+  `Code_Procedure_Call` (`procedure_expression`, `arguments_unsorted`:
+  `Code_Argument`s), `Code_Cast`, `Code_Array_Subscript`,
+  `Code_If_Expression`, `Code_Block` (`statements`), `Code_Declaration`
+  (`name`, `type_inst`, `expression`, `flags`), `Code_If` (also a switch,
+  `if x == { case ...; }`: `if_flags` `.SWITCH` (and `.COMPLETE`), with a
+  `then_block` of `Code_Case`s: `condition` (null for `case;`),
+  `more_conditions` for `case a, b;`, `then_block`, `owning_if`, `flags`
+  `.THROUGH`), `Code_While`, `Code_For`, `Code_Return`,
+  `Code_Break_Continue`, `Code_Defer` and `Code_Directive` (`name`,
+  `expression`: `#run`, `#insert`, `#code`, `#location`, `#exists`,
+  `#procedure_of_call`, `#bake_arguments`, `#bake_constants`,
+  `#type,distinct` / `isa`, `#caller_location`, `#procedure_name`, `#this`);
+  other syntax (type expressions, procedure literals, ...) is a `Code_Node`
+  of kind `.OTHER`, which `compiler_get_code` gives back unchanged.
+  `get_children(node)` lists a node's children. The nodes are typechecked
+  where the code was written: each has its `type` (constants their default
+  type: `s64`, `float32`), and an identifier's `resolved_declaration` is the
+  `Code_Declaration` of what it names (a local, a global, a procedure,
+  another module's declaration, or a declaration in the code itself; null
+  for built-in names), so a macro can look at its argument's type
+  (`compiler_get_nodes(c).type`). Each statement of a block is checked on
+  its own; one that does not check there (it uses names a macro declares
+  in its caller, or undeclared ones) leaves its nodes with a null `type`.
+  Checking the code there runs nothing and generates nothing; the code
+  itself is checked again where it is inserted.
+  `#import "Program_Print"`: `print_expression(builder,
   node)` and `expression_to_string(node)` turn nodes back into source text
   (with only the parentheses needed), as in the classic assert that prints
-  its condition. Differences from Jai: a `Code` value is not typechecked
-  before it is inserted, so the nodes' `type` is null and identifiers are not
-  resolved.
+  its condition.
 * The message loop: a top-level `#run,stallable` (`#run,stallable { ... }`)
   runs once the program's declarations are resolved, before procedure bodies
   are checked. With `compiler_begin_intercept(get_current_workspace())` it
-  gets messages from `compiler_wait_for_message()`: `.TYPECHECKED`
-  (`Message_Typechecked.declarations`, `Typechecked(Code_Declaration)`s: the
-  main program's top-level declarations, with `type`, `notes` (procedure
-  notes, `test :: () @test { }`, and struct notes) and as `expression` a
-  `Code_Procedure_Header` (`name`, `procedure_flags`), a `Code_Struct`
-  (`defined_type: *Type_Info_Struct`) or the value), `.PHASE`
-  (`Message_Phase.phase` `TYPECHECKED_ALL_WE_CAN`, after each such batch)
-  and `.COMPLETE` (repeated if asked again). `add_build_string(source)` adds
-  top-level code to the program; it is compiled before the next message and
-  reported in the next `.TYPECHECKED`, so procedure bodies can use what a
-  metaprogram generates (a test runner for the `@test` procedures, a
-  serializer per `@serialize` struct). Differences from Jai: ojay compiles one
-  workspace into one object, so there is only the current workspace (no
-  `compiler_create_workspace`), the declarations of imported modules are not
-  reported, and there are no messages for the phases after typechecking
-  (code is generated after the loop ends). `#run,host` is not supported.
+  gets messages from `compiler_wait_for_message()`, in this order:
+  * `.IMPORT` (`Message_Import`: `module_name`, `fully_pathed_filename`)
+    for each imported module and `.FILE` (`Message_File`:
+    `fully_pathed_filename`, `enclosing_import`, null for the main program's
+    files) for each file of the program and the modules (the modules that
+    come with ojay are named `<Basic>` etc.), then `.PHASE`
+    `ALL_SOURCE_CODE_PARSED`;
+  * `.TYPECHECKED` (`Message_Typechecked.declarations`,
+    `Typechecked(Code_Declaration)`s: the main program's top-level
+    declarations, with `type`, `notes` (procedure notes, `test :: () @test {
+    }`, and struct notes), `enclosing_load` (its file's `Message_File`) and
+    as `expression` a `Code_Procedure_Header` (`name`, `procedure_flags`), a
+    `Code_Struct` (`defined_type: *Type_Info_Struct`) or the value, as
+    typechecked nodes), then `.PHASE` `TYPECHECKED_ALL_WE_CAN`.
+    `add_build_string(source)` adds top-level code to the program; it is
+    compiled before the next message and reported in the next
+    `.TYPECHECKED`, so procedure bodies can use what a metaprogram generates
+    (a test runner for the `@test` procedures, a serializer per
+    `@serialize` struct);
+  * once a round adds nothing: the rest of the program is checked and its
+    code generated, `.PHASE` `ALL_TARGET_CODE_BUILT`; then
+    `PRE_WRITE_EXECUTABLE` and, after the output file is written,
+    `POST_WRITE_EXECUTABLE` (`executable_name`: the output file, an object
+    file since ojay does not link; `executable_write_failed`); then
+    `.COMPLETE` (repeated if asked again). `add_build_string` after
+    `ALL_TARGET_CODE_BUILT` is an error.
+
+  A loop that stops reading early leaves the rest to the compiler, which
+  then generates and writes the program as usual. Differences from Jai: ojay
+  compiles one workspace into one object, so there is only the current
+  workspace (no `compiler_create_workspace`); `.TYPECHECKED` reports the
+  main program's top-level declarations, not those of imported modules or
+  the procedure bodies; `#run,host` is not supported.
 * Differences from Jai: `assert` is a built-in rather than a macro; the embedded modules report names rather than
   paths. A string inserted inside a macro
   resolves names in the macro's scope (the insertion point), while inserted

@@ -2,6 +2,7 @@
 // declarations (.TYPECHECKED: names, types, notes) and adds code to the
 // program (add_build_string): a test runner for the @test procedures and a
 // to_text for each @serialize struct.
+// COMPILE_OUTPUT: phase ALL_SOURCE_CODE_PARSED
 // COMPILE_OUTPUT: declared test_add (kind PROCEDURE_HEADER, type ()) notes [test]
 // COMPILE_OUTPUT: declared test_mul (kind PROCEDURE_HEADER, type ()) notes [test]
 // COMPILE_OUTPUT: declared helper (kind PROCEDURE_HEADER, type (s64) -> s64) notes []
@@ -12,6 +13,9 @@
 // COMPILE_OUTPUT: declared to_text (kind PROCEDURE_HEADER, type (Point) -> string) notes []
 // COMPILE_OUTPUT: declared run_tests (kind PROCEDURE_HEADER, type ()) notes []
 // COMPILE_OUTPUT: phase TYPECHECKED_ALL_WE_CAN
+// COMPILE_OUTPUT: phase ALL_TARGET_CODE_BUILT
+// COMPILE_OUTPUT: phase PRE_WRITE_EXECUTABLE
+// COMPILE_OUTPUT: phase POST_WRITE_EXECUTABLE
 // COMPILE_OUTPUT: complete
 #import "Basic";
 #import "Compiler";

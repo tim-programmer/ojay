@@ -32,6 +32,8 @@ tests/run/*.jai     compiled, linked and executed; stdout must equal the .out
 tests/errors/*.jai  must fail to compile; the first line `// ERROR: text`
                     gives a substring expected in the compiler's stderr (more
                     `// ERROR:` lines right after it give more substrings).
+                    They are compiled with ojay-x86_64; `// FLAGS: options`
+                    lines among those give it more options (e.g. --target).
 tests/regs2jai/     tools/regs2jai.py: each X_svd_test.jai / X_h_test.jai is
                     run like a run test, with the conversion of X.svd / X.h
                     next to it.
@@ -421,16 +423,20 @@ def main():
             continue
         src = os.path.join(err_dir, name)
         wants = []
+        flags = []
         with open(src) as f:
             for line in f:
-                m = re.match(r"// ERROR: (.*)", line)
+                m = re.match(r"// (ERROR|FLAGS): (.*)", line)
                 if not m:
                     break
-                wants.append(m.group(1).strip())
+                if m.group(1) == "FLAGS":
+                    flags += shlex.split(m.group(2))
+                else:
+                    wants.append(m.group(2).strip())
         if not wants:
             failures.append((name, "error", "missing '// ERROR:' header"))
             continue
-        r = run([x64, "-I", os.path.join(ROOT, "run", "modules"), src, "-o", os.path.join(tmp, "err.o")])
+        r = run([x64, "-I", os.path.join(ROOT, "run", "modules")] + flags + [src, "-o", os.path.join(tmp, "err.o")])
         err = r.stderr.decode()
         missing = [w for w in wants if w not in err]
         if r.returncode == 0:

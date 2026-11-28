@@ -91,6 +91,25 @@ print_node :: (b: *String_Builder, node: *Code_Node, depth: int) #compiler {
                 case .FLOAT;   print_to_builder(b, "%", l._float64);
                 case .BOOL;    append(b, ifx l._s64 then "true" else "false");
                 case .POINTER; append(b, "null");
+                case .STRUCT;
+                    info := l.struct_literal_info;
+                    if info.type_expression  operand(b, info.type_expression, depth);
+                    append(b, ".{");
+                    for info.arguments {
+                        if it_index  append(b, ", ");
+                        if it.name  print_to_builder(b, "% = ", it.name.name);
+                        print_node(b, it.expression, depth);
+                    }
+                    append(b, "}");
+                case .ARRAY;
+                    info := l.array_literal_info;
+                    if info.element_type  operand(b, info.element_type, depth);
+                    append(b, ".[");
+                    for info.array_members {
+                        if it_index  append(b, ", ");
+                        print_node(b, it, depth);
+                    }
+                    append(b, "]");
                 case .STRING;
                     append(b, "\"");
                     for i: 0..l._string.count - 1 {
@@ -185,6 +204,20 @@ print_node :: (b: *String_Builder, node: *Code_Node, depth: int) #compiler {
             append(b, ";");
         case .IF;
             i := cast(*Code_If) node;
+            if i.if_flags & .SWITCH {
+                append(b, ifx i.if_flags & .COMPLETE then "if #complete " else "if ");
+                print_node(b, i.condition, depth);
+                append(b, " == {\n");
+                if i.then_block && i.then_block.kind == .BLOCK {
+                    for (cast(*Code_Block) i.then_block).statements {
+                        indent(b, depth);
+                        print_node(b, it, depth);
+                    }
+                }
+                indent(b, depth);
+                append(b, "}");
+                return;
+            }
             append(b, "if ");
             print_node(b, i.condition, depth);
             append(b, " ");
@@ -225,6 +258,50 @@ print_node :: (b: *String_Builder, node: *Code_Node, depth: int) #compiler {
         case .DEFER;
             append(b, "defer ");
             print_statement(b, (cast(*Code_Defer) node).statement, depth);
+        case .CASE;
+            c := cast(*Code_Case) node;
+            append(b, "case");
+            if c.condition {
+                append(b, " ");
+                print_node(b, c.condition, depth);
+            }
+            for c.more_conditions {
+                append(b, ", ");
+                print_node(b, it, depth);
+            }
+            append(b, ";\n");
+            if c.then_block {
+                for c.then_block.statements {
+                    indent(b, depth + 1);
+                    print_statement(b, it, depth + 1);
+                    append(b, "\n");
+                }
+            }
+            if c.flags & .THROUGH {
+                indent(b, depth + 1);
+                append(b, "#through;\n");
+            }
+        case .DIRECTIVE;
+            d := cast(*Code_Directive) node;
+            if d.name == {
+                case "location"; #through;
+                case "exists"; #through;
+                case "procedure_of_call";
+                    print_to_builder(b, "#%(", d.name);
+                    print_node(b, d.expression, depth);
+                    append(b, ")");
+                case "procedure_name";  append(b, "#procedure_name()");
+                case "distinct"; #through;
+                case "isa";
+                    print_to_builder(b, "#type,% ", d.name);
+                    print_node(b, d.expression, depth);
+                case;
+                    print_to_builder(b, "#%", d.name);
+                    if d.expression {
+                        append(b, " ");
+                        print_node(b, d.expression, depth);
+                    }
+            }
         case;
             append(b, "<...>");  // syntax without a node type of its own
     }
@@ -236,7 +313,7 @@ print_statement :: (b: *String_Builder, node: *Code_Node, depth: int) #compiler 
     print_node(b, node, depth);
     if node && (node.kind == .LITERAL || node.kind == .IDENT || node.kind == .UNARY_OPERATOR ||
                 node.kind == .BINARY_OPERATOR || node.kind == .PROCEDURE_CALL || node.kind == .CAST ||
-                node.kind == .ARRAY_SUBSCRIPT || node.kind == .IF_EXPRESSION)
+                node.kind == .ARRAY_SUBSCRIPT || node.kind == .IF_EXPRESSION || node.kind == .DIRECTIVE)
         append(b, ";");
 }
 

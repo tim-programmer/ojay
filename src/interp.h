@@ -46,6 +46,17 @@ class InterpHost {
   virtual void code_syntax(int64_t code, Expr** expr, Block** block, SourceLoc* loc) = 0;
   virtual int64_t make_code(Expr* expr, Block* block, int64_t like) = 0;
   virtual AstContext& ast_context() = 0;
+  // Code `code` checked where it was written: a copy of its syntax is checked
+  // there (as far as that goes: a statement or expression that does not check,
+  // e.g. one that uses names of a macro's caller, stays unchecked), and
+  // `twins` maps each node of the original syntax to its checked copy.
+  // `replaced` gives the types of copies the checker replaced (a macro call by
+  // its expansion, ...). The result is made once per Code value.
+  struct TypedCode {
+    CloneMap twins;
+    std::unordered_map<const Node*, Type*> replaced;
+  };
+  virtual const TypedCode& typecheck_code(int64_t code) = 0;
   // The message loop (`#run,stallable`): intercepting on or off, the next
   // message (kind: Message.Kind; for TYPECHECKED the declarations, for PHASE
   // the phase), and adding source text to the program.
@@ -53,6 +64,14 @@ class InterpHost {
     int kind = 0;
     int phase = 0;
     std::vector<Symbol*> declarations;
+    // IMPORT: the module (unit index, name, main file's path); FILE: the file
+    // (SourceManager id, path) and its unit (0: the main program).
+    int unit = 0;
+    uint32_t file = 0;
+    std::string name, path;
+    // PRE_ / POST_WRITE_EXECUTABLE: the output file, and whether writing it failed.
+    std::string executable_name;
+    bool write_failed = false;
   };
   virtual void compiler_intercept(bool on, SourceLoc loc) = 0;
   virtual CompilerMessage compiler_next_message(SourceLoc loc) = 0;

@@ -46,6 +46,7 @@ extern const char* const kThreadSource;
 extern const char* const kConsoleSource;
 extern const char* const kCompilerSource;
 extern const char* const kProgramPrintSource;
+extern const char* const kPosixSource;
 
 namespace {
 
@@ -59,6 +60,7 @@ const char* embedded_module_source(const std::string& name) {
   if (name == "Console") return kConsoleSource;
   if (name == "Compiler") return kCompilerSource;
   if (name == "Program_Print") return kProgramPrintSource;
+  if (name == "POSIX") return kPosixSource;
   return nullptr;
 }
 
@@ -161,6 +163,7 @@ class Loader {
     std::string text;
     if (!read_file(path, text)) fail(from, "cannot open file '", path, "'");
     uint32_t id = sm_.add(path, std::move(text));
+    prog_.files.push_back({id, unit, key});
     std::vector<Stmt*> stmts = parse_file(ast_, sm_, id);
     std::string dir(llvm::sys::path::parent_path(path));
     scan(stmts, dir, unit);
@@ -226,15 +229,12 @@ class Loader {
       prog_.modules.push_back({name, ModuleUnit::Kind::File, {}});
       modules_[name] = unit;
       uint32_t id = sm_.add("<" + name + ">", src);
+      prog_.files.push_back({id, unit, "<" + name + ">"});
       std::vector<Stmt*> stmts = parse_file(ast_, sm_, id);
       scan(stmts, "", unit);
       auto& tl = prog_.modules[unit].top_level;
       tl.insert(tl.end(), stmts.begin(), stmts.end());
       return unit;
-    }
-    if (name == "POSIX") {
-      fail(loc, "module \"", name, "\" is not available yet (built-in modules: Basic, Math, Hash_Table, String, "
-           "Random, File, Thread, Console, Compiler, Program_Print, Hardware)");
     }
     fail(loc, "module \"", name, "\" not found (searched ", dirs.size(), " director",
          dirs.size() == 1 ? "y" : "ies", "; use -I to add more)");
@@ -321,28 +321,7 @@ int driver_main(int argc, char** argv, const TargetDesc& target) {
   }
   if (o.output.empty()) o.output = default_output(o);
 
-  // ---------------------------------------------------------------- frontend
-  SourceManager sm;
-  AstContext ast;
-  Program prog;
-  TypeTable types(TargetLayout{target.pointer_size});
-  try {
-    Loader loader(ast, sm, prog, o.import_dirs);
-    loader.load_main(o.input);
-    SemaOptions so;
-    llvm::Triple tr(llvm::Triple::normalize(o.triple));
-    so.cpu = tr.isX86() ? "X64" : tr.isAArch64() ? "ARM64" : tr.isARM() || tr.isThumb() ? "ARM32"
-           : tr.isRISCV() ? "RISCV32" : "X64";
-    so.os = tr.isOSLinux() ? "LINUX" : tr.isOSWindows() ? "WINDOWS" : tr.isMacOSX() ? "MACOS" : "NONE";
-    analyze(ast, sm, types, prog, so);
-  } catch (const CompileError& e) {
-    print_warnings(sm, prog);
-    print_error(sm, e);
-    return 1;
-  }
-  print_warnings(sm, prog);
-
-  // ---------------------------------------------------------------- backend
+  // ---------------------------------------------------------------- backend setup
   llvm::InitializeAllTargetInfos();
   llvm::InitializeAllTargets();
   llvm::InitializeAllTargetMCs();
@@ -372,6 +351,11 @@ int driver_main(int argc, char** argv, const TargetDesc& target) {
     std::cerr << target.tool_name << ": could not create target machine for '" << o.triple << "'\n";
     return 1;
   }
+
+  SourceManager sm;
+  AstContext ast;
+  Program prog;
+  TypeTable types(TargetLayout{target.pointer_size});
 
   llvm::LLVMContext ctx;
   // Errors LLVM reports while emitting code (e.g. a bad #asm instruction) fail the compilation.
@@ -408,7 +392,13 @@ int driver_main(int argc, char** argv, const TargetDesc& target) {
   bool llvm_failed = false;
   ctx.setDiagnosticHandler(std::make_unique<DiagHandler>(&llvm_failed, sm));
   std::unique_ptr<llvm::Module> mod;
-  try {
+
+  // Generating the code and writing the output file. They run after the
+  // frontend, or earlier, from a message loop (#run,stallable) that waits for
+  // the phases after typechecking.
+  bool built = false, written = false;
+  auto build = [&] {  // (throws CompileError)
+    built = true;
     CodegenOptions copts;
     copts.bounds_checks = o.bounds_checks;
     copts.module_name = o.input;
@@ -416,13 +406,8 @@ int driver_main(int argc, char** argv, const TargetDesc& target) {
     // Match the AAPCS bare-metal ABI used by arm-none-eabi libraries.
     copts.short_enums = target.platform == Platform::BareMetal && (triple.isARM() || triple.isThumb());
     mod = generate_module(ctx, tm->createDataLayout(), o.triple, prog, types, sm, copts);
-  } catch (const CompileError& e) {
-    print_error(sm, e);
-    return 1;
-  }
 
-  // Optimization pipeline.
-  {
+    // Optimization pipeline.
     llvm::LoopAnalysisManager lam;
     llvm::FunctionAnalysisManager fam;
     llvm::CGSCCAnalysisManager cgam;
@@ -440,31 +425,66 @@ int driver_main(int argc, char** argv, const TargetDesc& target) {
     llvm::ModulePassManager mpm = o.opt_level == 0 ? pb.buildO0DefaultPipeline(level)
                                                    : pb.buildPerModuleDefaultPipeline(level);
     mpm.run(*mod, mam);
-  }
+  };
+  auto write = [&]() -> bool {  // whether the output file was written
+    written = true;
+    std::error_code ec;
+    llvm::raw_fd_ostream os(o.output, ec, o.emit == Emit::Object ? llvm::sys::fs::OF_None : llvm::sys::fs::OF_Text);
+    if (ec) {
+      std::cerr << target.tool_name << ": cannot write '" << o.output << "': " << ec.message() << "\n";
+      return false;
+    }
+    if (o.emit == Emit::LLVMIR) {
+      mod->print(os, nullptr);
+      return true;
+    }
+    llvm::legacy::PassManager pm;
+    auto kind = o.emit == Emit::Assembly ? llvm::CodeGenFileType::AssemblyFile : llvm::CodeGenFileType::ObjectFile;
+    if (tm->addPassesToEmitFile(pm, os, nullptr, kind)) {
+      std::cerr << target.tool_name << ": the target cannot emit this file type\n";
+      return false;
+    }
+    pm.run(*mod);
+    if (llvm_failed) {
+      os.close();
+      llvm::sys::fs::remove(o.output);
+      return false;
+    }
+    return true;
+  };
 
-  std::error_code ec;
-  llvm::raw_fd_ostream os(o.output, ec, o.emit == Emit::Object ? llvm::sys::fs::OF_None : llvm::sys::fs::OF_Text);
-  if (ec) {
-    std::cerr << target.tool_name << ": cannot write '" << o.output << "': " << ec.message() << "\n";
+  // ---------------------------------------------------------------- frontend
+  bool write_ok = true;
+  try {
+    Loader loader(ast, sm, prog, o.import_dirs);
+    loader.load_main(o.input);
+    SemaOptions so;
+    llvm::Triple tr(llvm::Triple::normalize(o.triple));
+    so.cpu = tr.isX86() ? "X64" : tr.isAArch64() ? "ARM64" : tr.isARM() || tr.isThumb() ? "ARM32"
+           : tr.isRISCV() ? "RISCV32" : "X64";
+    so.os = tr.isOSLinux() ? "LINUX" : tr.isOSWindows() ? "WINDOWS" : tr.isMacOSX() ? "MACOS" : "NONE";
+    so.build_target_code = build;
+    so.write_output = [&] { return write_ok = write(); };
+    so.output_name = o.output;
+    analyze(ast, sm, types, prog, so);
+  } catch (const CompileError& e) {
+    print_warnings(sm, prog);
+    print_error(sm, e);
     return 1;
   }
-  if (o.emit == Emit::LLVMIR) {
-    mod->print(os, nullptr);
-    return 0;
+  print_warnings(sm, prog);
+
+  // ---------------------------------------------------------------- backend
+  if (!built) {
+    try {
+      build();
+    } catch (const CompileError& e) {
+      print_error(sm, e);
+      return 1;
+    }
   }
-  llvm::legacy::PassManager pm;
-  auto kind = o.emit == Emit::Assembly ? llvm::CodeGenFileType::AssemblyFile : llvm::CodeGenFileType::ObjectFile;
-  if (tm->addPassesToEmitFile(pm, os, nullptr, kind)) {
-    std::cerr << target.tool_name << ": the target cannot emit this file type\n";
-    return 1;
-  }
-  pm.run(*mod);
-  if (llvm_failed) {
-    os.close();
-    llvm::sys::fs::remove(o.output);
-    return 1;
-  }
-  return 0;
+  if (!written) write_ok = write();
+  return write_ok ? 0 : 1;
 }
 
 }  // namespace ojay

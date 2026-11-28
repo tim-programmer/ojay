@@ -178,8 +178,16 @@ class Checker : public InterpHost {
       scope_ = global_;
       compile_build_strings();  // (added after the last message it read)
     }
-    finish_checking();
+    finish_program();
+  }
 
+ private:
+  // The end of checking: the procedure bodies not checked yet, and main.
+  bool program_finished_ = false;
+  void finish_program() {
+    finish_checking();
+    if (program_finished_) return;
+    program_finished_ = true;
     // `main` is optional (an object may be a library); when present it becomes
     // the program entry point.
     auto it = global_->syms.find("main");
@@ -209,6 +217,11 @@ class Checker : public InterpHost {
   ProcLit* proc_ = nullptr;
   std::vector<Stmt*> loops_;
   int defer_depth_ = 0;
+  // typecheck_code: the checked Code values, and (while one is checked) the
+  // types of the nodes the checker replaced.
+  std::unordered_map<int64_t, std::unique_ptr<TypedCode>> typed_codes_;
+  std::unordered_map<const Node*, Type*>* replaced_types_ = nullptr;
+  bool speculative_ = false;  // checking for typecheck_code: #run is typed but not run
   // Metaprogramming: the #expand macros being expanded (innermost last) and
   // the #code values (ids are index + 1).
   std::vector<MacroCtx> macros_;
@@ -382,6 +395,47 @@ class Checker : public InterpHost {
     return (int64_t)codes_.size();
   }
   AstContext& ast_context() override { return ast_; }
+
+  const TypedCode& typecheck_code(int64_t code) override {
+    auto found = typed_codes_.find(code);
+    if (found != typed_codes_.end()) return *found->second;
+    auto& slot = typed_codes_[code];
+    slot = std::make_unique<TypedCode>();
+    TypedCode& tc = *slot;
+    CodeEntry ce = code_entry(ConstValue::code((i128)code));
+    ContextGuard guard(*this);
+    ComptimeMode mode(*this, true, nullptr, false);  // (registers nothing for code generation)
+    size_t warnings = prog_.warnings.size();
+    auto* saved_replaced = replaced_types_;
+    replaced_types_ = &tc.replaced;
+    bool saved_speculative = speculative_;
+    speculative_ = true;
+    Scope* base = ce.scope ? ce.scope : global_;
+    proc_ = base->proc;
+    scope_ = new_scope(base, proc_);
+    loops_.clear();
+    macros_.clear();
+    Context start = save();
+    // Each statement on its own: one that does not check leaves the rest checkable.
+    auto attempt = [&](auto f) {
+      try {
+        f();
+      } catch (const CompileError&) {
+        restore(start);
+      }
+    };
+    if (ce.expr) {
+      Expr* x = clone_expr(ast_, ce.expr, &tc.twins);
+      attempt([&] { check(x, nullptr); });
+    } else {
+      auto* b = static_cast<Block*>(clone_stmt(ast_, ce.block, &tc.twins));
+      for (Stmt* st : b->stmts) attempt([&] { check_stmt(st); });
+    }
+    replaced_types_ = saved_replaced;
+    speculative_ = saved_speculative;
+    prog_.warnings.resize(warnings);
+    return tc;
+  }
 
  private:
 
@@ -1257,6 +1311,10 @@ class Checker : public InterpHost {
         t = check_rv(d->operand, hint);
       }
     }
+    if (speculative_) {  // (typecheck_code: typed, not run; as an expression it has no value)
+      if (statement) d->type = T.void_t;
+      return statement ? T.void_t : t;
+    }
     if (statement) {
       if (!d->operand->is_const()) interp_.run(d->operand, d->loc, false);
       d->type = T.void_t;
@@ -1293,6 +1351,11 @@ class Checker : public InterpHost {
     bool complete = false;
     std::deque<CompilerMessage> queue;
   } message_state_;
+  // The backend's progress (SemaOptions::build_target_code / write_output),
+  // run from a message loop: 0 nothing yet, 1 the code is built, 2 the
+  // PRE_WRITE_EXECUTABLE message is out (the file is written before the next
+  // message), 3 written.
+  int backend_stage_ = 0;
   std::vector<std::pair<std::string, SourceLoc>> build_strings_;
   int build_string_count_ = 0;
 
@@ -1332,13 +1395,67 @@ class Checker : public InterpHost {
         p.phase = 1; // TYPECHECKED_ALL_WE_CAN
         st.queue.push_back(p);
       };
+      auto phase = [&](int p) {
+        CompilerMessage m;
+        m.kind = 3;  // PHASE
+        m.phase = p;
+        m.executable_name = p >= 3 ? opts_.output_name : "";
+        return m;
+      };
       if (!st.started) {
         st.started = true;
+        // The modules and files, then ALL_SOURCE_CODE_PARSED.
+        for (size_t u = 1; u < prog_.modules.size(); ++u) {
+          CompilerMessage m;
+          m.kind = 2;  // IMPORT
+          m.unit = (int)u;
+          m.name = prog_.modules[u].name;
+          m.path = "<" + m.name + ">";
+          for (const Program::File& f : prog_.files)
+            if (f.unit == (int)u) {
+              m.path = f.path;
+              break;
+            }
+          st.queue.push_back(m);
+          for (const Program::File& f : prog_.files) {
+            if (f.unit != (int)u) continue;
+            CompilerMessage fm;
+            fm.kind = 1;  // FILE
+            fm.unit = (int)u;
+            fm.file = f.id;
+            fm.path = f.path;
+            st.queue.push_back(fm);
+          }
+        }
+        for (const Program::File& f : prog_.files) {
+          if (f.unit != 0) continue;
+          CompilerMessage fm;
+          fm.kind = 1;
+          fm.unit = 0;
+          fm.file = f.id;
+          fm.path = f.path;
+          st.queue.push_back(fm);
+        }
+        st.queue.push_back(phase(0));  // ALL_SOURCE_CODE_PARSED
         typechecked(main_declarations(0));
       } else if (!build_strings_.empty()) {
         size_t before = global_order_.size();
         compile_build_strings();
         typechecked(main_declarations(before));
+      } else if (backend_stage_ == 0 && opts_.build_target_code) {
+        // Nothing more to add: the rest of the program is checked and its code generated.
+        finish_program();
+        backend_stage_ = 1;
+        opts_.build_target_code();
+        st.queue.push_back(phase(2));  // ALL_TARGET_CODE_BUILT
+      } else if (backend_stage_ == 1 && opts_.write_output) {
+        backend_stage_ = 2;
+        st.queue.push_back(phase(3));  // PRE_WRITE_EXECUTABLE
+      } else if (backend_stage_ == 2) {
+        backend_stage_ = 3;
+        CompilerMessage m = phase(4);  // POST_WRITE_EXECUTABLE
+        m.write_failed = !opts_.write_output();
+        st.queue.push_back(m);
       } else {
         CompilerMessage c;
         c.kind = 5;  // COMPLETE
@@ -1354,6 +1471,8 @@ class Checker : public InterpHost {
   void compiler_add_build_string(const std::string& text, SourceLoc loc) override {
     if (!in_stallable_) fail(loc, "add_build_string: only a top-level #run,stallable can add code to the program");
     if (message_state_.complete) fail(loc, "add_build_string: the compilation is complete (after .COMPLETE)");
+    if (backend_stage_ > 0)
+      fail(loc, "add_build_string: the program's code is already generated (after the ALL_TARGET_CODE_BUILT phase)");
     build_strings_.push_back({text, loc});
   }
 
@@ -2874,6 +2993,14 @@ class Checker : public InterpHost {
   void coerce(Expr*& e, Type* to) {
     Type* from = e->type;
     if (from == to) return;
+    // A string constant is zero-terminated: it converts to *u8 (for C).
+    if (from->kind == TypeKind::String && e->is_const() && e->cv.kind == ConstValue::String &&
+        to->is_pointer() && to->elem == T.u8) {
+      Expr* data = ast_.make<Member>(e->loc, e, "data");
+      check(data, nullptr);
+      e = data;
+      return;
+    }
     if (to->kind == TypeKind::Any) {
       if (from->kind == TypeKind::Code)
         fail(e->loc, "a Code value cannot be converted to Any (Code only exists at compile time)");
@@ -2960,8 +3087,9 @@ class Checker : public InterpHost {
                            "Code_Argument", "Code_Procedure_Call", "Code_Cast", "Code_Array_Subscript",
                            "Code_If_Expression", "Code_Block", "Code_Declaration", "Code_If", "Code_While", "Code_For",
                            "Code_Return", "Code_Break_Continue", "Code_Defer", "Code_Note", "Code_Struct",
-                           "Code_Procedure_Header", "Message", "Message_Typechecked", "Message_Phase",
-                           "Message_Complete"}) {
+                           "Code_Procedure_Header", "Code_Struct_Literal_Info", "Code_Array_Literal_Info",
+                           "Code_Case", "Code_Directive", "Message", "Message_Typechecked", "Message_Phase",
+                           "Message_Import", "Message_File", "Message_Complete"}) {
       Found f = find(tn, loc);
       if (!f.sym || f.sym->kind != SymKind::Type) fail(loc, "internal error: module Compiler has no '", tn, "'");
       resolve(f.sym);
@@ -2982,8 +3110,10 @@ class Checker : public InterpHost {
     if (e->type) return e->type;
     if (e->kind == NK::Ident || e->kind == NK::Call) use_loc_ = e->loc;
     SourceLoc at = e->loc;
+    Expr* orig = e;
     Type* t = check_inner(e, hint);
     e->type = t;
+    if (replaced_types_ && orig != e) (*replaced_types_)[orig] = t;
     if (!comptime_) {  // code for the program: no #compiler procedures
       Expr* callee = e->kind == NK::Call ? static_cast<Call*>(e)->callee : e;
       if (callee && callee->kind == NK::Ident) {

@@ -1,0 +1,39 @@
+mkdir 0
+open true
+write 13
+lseek 7
+read 6 "posix
+"
+pread 5 "hello"
+fstat 0 size 13 regular true dir false
+close 0
+stat dir 0 true
+access 0
+writev 10
+size now 23
+open missing -1 errno ENOENT true
+strerror "No such file or directory"
+errno now 0
+entries [data.txt, second.txt]
+unlink 0 0
+rmdir 0
+gone true
+pipe 0
+poll empty 0
+poll ready 1 true
+pipe read "ping"
+pid true ppid true
+waitpid true exited true status 7
+setenv 0
+getenv value
+unset true
+uname 0 Linux
+page size true
+getcwd true
+time true
+nanosleep 0
+slept 2 ms or more true
+gettimeofday 0 true
+gmtime 1971 1 1 1 1 1 wday 5
+timegm 31539661
+strftime "1971-01-01 01:01:01"

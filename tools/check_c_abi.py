@@ -21,6 +21,12 @@ the matching ojay compiler and ABI, and every `__ojay_*` function the program
 declares must have the signature the runtime defines it with. That covers the
 RISC-V ilp32f / ilp32d libraries, whose floating-point ABI differs.
 
+Finally it checks the POSIX module (src/modules/POSIX.jai) against the C
+headers of the x86-64 Linux host: every struct's size and its members'
+offsets and sizes (printed by a C program and by the module's own type
+information at compile time), every constant's value, and every #foreign
+function's signature (clang's declaration from the headers against ojay's).
+
 This is a development check, separate from the compilers; the run tests
 (tests/run/c_abi*.jai with their .c files) check the same lowering by
 executing it.
@@ -323,7 +329,7 @@ def signatures(ir):
     for m in re.finditer(r"^(?:declare|define)\s+(.*?)@([\w.]+)\((.*)\)[^)]*$", ir, re.M):
         head, name, params = m.group(1), m.group(2), m.group(3)
         # Result: drop linkage and attributes in front of the type.
-        head = re.sub(r"\b(dso_local|internal|noundef|range\([^)]*\)|nonnull|local_unnamed_addr)\b", "", head)
+        head = re.sub(r"\b(dso_local|internal|noundef|noalias|range\([^)]*\)|nonnull|local_unnamed_addr)\b", "", head)
         ret_ext = [a for a in ("zeroext", "signext") if re.search(r"\b" + a + r"\b", head)]
         head = re.sub(r"\b(zeroext|signext)\b", "", head).strip()
         ret = norm_part(head, types) + "".join(" " + a for a in ret_ext)
@@ -331,9 +337,113 @@ def signatures(ir):
         ps = []
         for p in split_top(params):
             p = re.sub(r"%\d+$", "", p).strip()
-            ps.append(norm_part(p, types))
+            ps.append("..." if p == "..." else norm_part(p, types))
         sigs[name] = ret + " (" + ", ".join(ps) + ")"
     return sigs
+
+
+# ---- the POSIX module against the C headers
+
+POSIX_HEADERS = ["fcntl.h", "unistd.h", "sys/types.h", "sys/stat.h", "sys/time.h", "sys/uio.h", "sys/wait.h",
+                 "sys/utsname.h", "time.h", "errno.h", "signal.h", "dirent.h", "poll.h", "stdlib.h", "string.h",
+                 "sched.h"]
+POSIX_C_STRUCT = {"stat_t": "struct stat"}  # Jai name -> C type (else `struct <name>`)
+
+
+def posix_declarations():
+    """(structs {name: [members]}, functions [names], constants [names]) of POSIX.jai."""
+    with open(os.path.join(REPO, "src", "modules", "POSIX.jai")) as f:
+        src = f.read()
+    structs = {}
+    for m in re.finditer(r"^(\w+) :: struct \{([^{}]*)\}", src, re.M):
+        members = re.findall(r"^\s+(\w+)\s*:", re.sub(r"//.*", "", m.group(2)), re.M)
+        if members:
+            structs[m.group(1)] = members
+    functions = re.findall(r"^(\w+)\s*::\s*\(.*#foreign libc;", src, re.M)
+    constants = re.findall(r"^([A-Z_][A-Z0-9_]*)\s*::\s*-?(?:0x[0-9A-Fa-f]+|\d+);", src, re.M)
+    return structs, functions, constants
+
+
+def check_posix(build_dir, clang, tmp, verbose):
+    """Returns the number of differences (or None when the check cannot run here)."""
+    if os.uname().machine != "x86_64" or sys.platform != "linux":
+        print("POSIX module: not checked (needs an x86-64 Linux host)")
+        return None
+    structs, functions, constants = posix_declarations()
+    # C: the layouts and constants (printed by a program run here) and the functions' declarations.
+    c = ["#define _GNU_SOURCE"] + [f"#include <{h}>" for h in POSIX_HEADERS] + ["#include <stdio.h>",
+                                                                                 "#include <stddef.h>"]
+    c.append("void *refs[] = {" + ", ".join(f"(void *)&{fn}" for fn in functions) + "};")
+    c.append("int main(void) {")
+    for name, members in structs.items():
+        ct = POSIX_C_STRUCT.get(name, "struct " + name)
+        c.append(f'    printf("struct {name} %zu\\n", sizeof({ct}));')
+        for m in members:
+            c.append(f'    printf("member {name}.{m} %zu %zu\\n", offsetof({ct}, {m}), sizeof((({ct} *)0)->{m}));')
+    for k in constants:
+        c.append(f'    printf("const {k} %lld\\n", (long long)({k}));')
+    c.append("    return refs[0] == 0;\n}")
+    c_path = os.path.join(tmp, "posix_layout.c")
+    with open(c_path, "w") as f:
+        f.write("\n".join(c) + "\n")
+    exe = os.path.join(tmp, "posix_layout")
+    r = subprocess.run([clang, "-O0", "-w", "-o", exe, c_path], capture_output=True, text=True)
+    if r.returncode:
+        print(r.stderr)
+        return 1
+    want_layout = subprocess.run([exe], capture_output=True, text=True).stdout.splitlines()
+    r = subprocess.run([clang, "--target=x86_64-pc-linux-gnu", "-O0", "-w", "-S", "-emit-llvm", "-o", "-", c_path],
+                       capture_output=True, text=True)
+    if r.returncode:
+        print(r.stderr)
+        return 1
+    want_sigs = signatures("\n".join(l for l in r.stdout.splitlines()
+                                     if l.startswith("declare") or re.match(r"^%\S+ = type ", l)))
+    # Jai: the same, from the module's type information at compile time, and its declarations.
+    jai = ['#import "Basic";', '#import "POSIX";',
+           "show :: (T: Type, name: string) {",
+           "    info := cast(*Type_Info_Struct) T;",
+           '    print("struct % %\\n", name, info.runtime_size);',
+           '    for info.members  print("member %.% % %\\n", name, it.name, it.offset_in_bytes, it.type.runtime_size);',
+           "}", "#run {"]
+    jai += [f'    show({name}, "{name}");' for name in structs]
+    jai += [f'    print("const {k} %\\n", {k});' for k in constants]
+    jai += ["}", "main :: () {"] + [f"    ref_{i} := {fn};" for i, fn in enumerate(functions)] + ["}"]
+    jai_path = os.path.join(tmp, "posix_layout.jai")
+    with open(jai_path, "w") as f:
+        f.write("\n".join(jai) + "\n")
+    ir_path = os.path.join(tmp, "posix_layout.ll")
+    r = subprocess.run([os.path.join(build_dir, "bin", "ojay-x86_64"), "--emit-llvm", "-o", ir_path, jai_path],
+                       capture_output=True, text=True)
+    if r.returncode:
+        print(r.stderr)
+        return 1
+    got_layout = r.stdout.splitlines()
+    with open(ir_path) as f:
+        got_sigs = signatures(f.read())
+    failures = 0
+    want, got = set(want_layout), set(got_layout)
+    for line in sorted(want - got):
+        failures += 1
+        key = " ".join(line.split()[:2])
+        mine = [g for g in got_layout if g.startswith(key + " ")]
+        print(f"MISMATCH [POSIX] C headers: {line}\n   POSIX.jai: {mine[0] if mine else '(missing)'}")
+    for line in sorted(got - want):
+        key = " ".join(line.split()[:2])
+        if not any(w.startswith(key + " ") for w in want_layout):
+            failures += 1
+            print(f"MISMATCH [POSIX] POSIX.jai: {line}\n   C headers: (missing)")
+    for fn in functions:
+        g, w = got_sigs.get(fn), want_sigs.get(fn)
+        if g != w:
+            failures += 1
+            print(f"MISMATCH [POSIX] {fn}\n   ojay:  {g}\n   clang: {w}")
+        elif verbose:
+            print(f"ok [POSIX] {fn}: {g}")
+    n_layout = len(want_layout)
+    print(f"POSIX module: {len(functions)} functions, {len(structs)} structs and {len(constants)} constants "
+          f"({n_layout + len(functions)} checks), {failures} differ from the C headers")
+    return failures
 
 
 def main():
@@ -414,9 +524,10 @@ def main():
                 print(f"MISMATCH [{lib}] {name}\n   program: {g}\n   runtime: {w}")
             elif args.verbose:
                 print(f"ok [{lib}] {name}: {g}")
-    shutil.rmtree(tmp, ignore_errors=True)
     print(f"{rt_checked - rt_failures} runtime entry points match the runtime libraries, {rt_failures} differ")
-    return 1 if failures or rt_failures else 0
+    posix_failures = check_posix(args.build_dir, clang, tmp, args.verbose) or 0
+    shutil.rmtree(tmp, ignore_errors=True)
+    return 1 if failures or rt_failures or posix_failures else 0
 
 
 if __name__ == "__main__":
