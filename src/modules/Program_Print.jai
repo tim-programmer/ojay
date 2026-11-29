@@ -127,8 +127,14 @@ print_node :: (b: *String_Builder, node: *Code_Node, depth: int) #compiler {
                     append(b, "\"");
             }
         case .IDENT;
+            i := cast(*Code_Ident) node;
             backtick(b, node);
-            append(b, (cast(*Code_Ident) node).name);
+            if i.ident_flags & .POLYMORPHIC  append(b, "$");
+            append(b, i.name);
+            if i.constraint {
+                append(b, ifx i.ident_flags & .INTERFACE then "/interface " else "/");
+                operand(b, i.constraint, depth, 7);
+            }
         case .UNARY_OPERATOR;
             u := cast(*Code_Unary_Operator) node;
             if u.operator_type == xx Operator_Type.DEREFERENCE {
@@ -378,6 +384,8 @@ print_node :: (b: *String_Builder, node: *Code_Node, depth: int) #compiler {
                     }
                 case;
                     print_to_builder(b, "#%", d.name);
+                    if d.directive_flags & .HOST       append(b, ",host");
+                    if d.directive_flags & .STALLABLE  append(b, ",stallable");
                     if d.expression {
                         append(b, " ");
                         print_node(b, d.expression, depth);
@@ -479,6 +487,13 @@ print_node :: (b: *String_Builder, node: *Code_Node, depth: int) #compiler {
             print_node(b, p.block, depth);
         case .PROCEDURE_HEADER;
             h := cast(*Code_Procedure_Header) node;
+            if h.procedure_flags & .INSERT_GENERATOR {  // `-> T { ... }` (after #insert)
+                append(b, "-> ");
+                if h.returns.count  print_node(b, h.returns[0].type_inst, depth);
+                append(b, " ");
+                if h.body_or_null  print_node(b, h.body_or_null, depth);
+                return;
+            }
             append(b, "(");
             for h.arguments {
                 if it_index  append(b, ", ");
@@ -546,6 +561,10 @@ print_notes :: (b: *String_Builder, notes: [] *Code_Note) #compiler {
 // print their own, or end with a block).
 print_statement :: (b: *String_Builder, node: *Code_Node, depth: int) #compiler {
     print_node(b, node, depth);
+    if node && node.kind == .DIRECTIVE {  // (`#insert -> T { ... }` ends with its block)
+        x := (cast(*Code_Directive) node).expression;
+        if x && x.kind == .PROCEDURE_HEADER && (cast(*Code_Procedure_Header) x).procedure_flags & .INSERT_GENERATOR  return;
+    }
     if node && (node.kind == .LITERAL || node.kind == .IDENT || node.kind == .UNARY_OPERATOR ||
                 node.kind == .BINARY_OPERATOR || node.kind == .PROCEDURE_CALL || node.kind == .CAST ||
                 node.kind == .ARRAY_SUBSCRIPT || node.kind == .IF_EXPRESSION || node.kind == .DIRECTIVE)

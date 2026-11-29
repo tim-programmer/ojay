@@ -10,11 +10,9 @@
 // the Code_Declaration of what it names (null for built-in names), as far as
 // the code checks there (code that uses names of a macro's caller, or is
 // otherwise incomplete, leaves the parts that do not check with a null
-// type). The few kinds of syntax without a node type of their own
-// (polymorphic names `$T` and `$T/Constraint`, `#insert ->` generators) are
-// Code_Node with kind .OTHER: compiler_get_code gives them back unchanged.
-// The nodes live in compile-time memory (allocated with the heap, never
-// freed).
+// type). Every kind of syntax has a node type (kind .OTHER is left for
+// nodes a program makes without a kind). The nodes live in compile-time
+// memory (allocated with the heap, never freed).
 
 #import "Basic";
 
@@ -22,7 +20,7 @@
 
 Code_Node :: struct {
     Kind :: enum u16 {
-        OTHER            :: 0;  // ojay: syntax without a node type of its own
+        OTHER            :: 0;  // ojay: not a node of any kind (compiler_get_code refuses it)
         LITERAL          :: 1;
         IDENT            :: 2;
         UNARY_OPERATOR   :: 3;
@@ -123,8 +121,14 @@ Code_Array_Literal_Info :: struct {
 
 Code_Ident :: struct {
     #as using base: Code_Node;
+    Flags :: enum_flags u32 {
+        POLYMORPHIC :: 0x1;  // `$T` (a parameter's type that the call decides)
+        INTERFACE   :: 0x2;  // `$T/interface X` (constraint X is an interface: T needs X's members)
+    }
     name: string;
     resolved_declaration: *Code_Declaration;  // what it names (null: not resolved, or a built-in name)
+    ident_flags: Flags;
+    constraint: *Code_Node;  // `$T/X`: X, else null
 }
 
 Code_Unary_Operator :: struct {
@@ -307,6 +311,7 @@ Code_Procedure_Header :: struct {
         C_CALL      :: 0x8;
         COMPILER    :: 0x10;
         SHORT_LAMBDA :: 0x20;  // ojay: `(params) => expression`
+        INSERT_GENERATOR :: 0x40;  // ojay: `#insert -> T { ... }` (no arguments; the one result's type)
     }
     name: string;
     procedure_flags: Flags;
@@ -379,12 +384,21 @@ Code_Case :: struct {
 // A directive: #run x, #insert x, #code x, #location(x), #exists(x),
 // #procedure_of_call(f(x)), #bake_arguments f(a = 1), #bake_constants ...,
 // #type,distinct T / #type,isa T (name "distinct" / "isa"), #place m (a
-// struct member; expression the Code_Ident m), and #caller_location,
-// #procedure_name(), #this (no expression).
+// struct member; expression the Code_Ident m), #import "M" (an expression,
+// `B :: #import "Basic";`, or a statement), #load "f", #library "l" /
+// #system_library "l" (expression the name, a string Code_Literal), and
+// #caller_location, #procedure_name(), #this (no expression).
+// `#insert -> T { ... }` is an #insert whose expression is a
+// Code_Procedure_Header with INSERT_GENERATOR.
 Code_Directive :: struct {
     #as using base: Code_Node;
+    Flags :: enum_flags u32 {
+        HOST      :: 0x1;  // #run,host
+        STALLABLE :: 0x2;  // #run,stallable
+    }
     name: string;            // without the '#'
     expression: *Code_Node;  // the operand (#code { ... }: a Code_Block), or null
+    directive_flags: Flags;
 }
 
 // #insert (a Code_Directive named "insert"; all of them have this type), with
@@ -640,6 +654,7 @@ get_children :: (node: *Code_Node) -> [] *Code_Node #compiler {
     children: [..] *Code_Node;
     add :: (list: *[..] *Code_Node, n: *Code_Node) { if n  array_add(list, n); }
     if node.kind == {
+        case .IDENT;  add(*children, (cast(*Code_Ident) node).constraint);
         case .UNARY_OPERATOR;  add(*children, (cast(*Code_Unary_Operator) node).subexpression);
         case .BINARY_OPERATOR;
             b := cast(*Code_Binary_Operator) node;

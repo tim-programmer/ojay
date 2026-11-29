@@ -1094,7 +1094,9 @@ class Machine {
   static constexpr u64 DECL_CONSTANT = 1, DECL_UNINIT = 2, DECL_USING = 4, DECL_VARARGS = 8, DECL_BAKED = 0x10,
                        DECL_AUTO_BAKED = 0x20, DECL_AS = 0x40;
   static constexpr u64 PH_POLY = 1, PH_MACRO = 2, PH_FOREIGN = 4, PH_C_CALL = 8, PH_COMPILER = 0x10,
-                       PH_SHORT_LAMBDA = 0x20;
+                       PH_SHORT_LAMBDA = 0x20, PH_INSERT_GENERATOR = 0x40;
+  // Code_Ident.ident_flags, Code_Directive.directive_flags.
+  static constexpr u64 IDENT_POLY = 1, IDENT_INTERFACE = 2, DIR_HOST = 1, DIR_STALLABLE = 2;
   // Code_Struct.struct_flags, Code_Enum.enum_flags.
   static constexpr u64 STRUCT_UNION = 1, ENUM_FLAGS = 1;
   // Type_Info_Tag values of Code_Literal.value_type.
@@ -1369,10 +1371,21 @@ class Machine {
         {"exists", true, false}, {"procedure_of_call", true, true}, {"bake_arguments", true, true},
         {"bake_constants", true, true}, {"distinct", true, false}, {"isa", true, false},
         {"caller_location", false, false}, {"procedure_name", false, false}, {"this", false, false},
-        {"assert", true, false}};
+        {"assert", true, false}, {"import", true, false}, {"load", true, false}, {"library", true, false},
+        {"system_library", true, false}};
     for (const DirectiveInfo& d : table)
       if (name == d.name) return &d;
     return nullptr;
+  }
+
+  // The procedure of `#insert -> T { ... }`, which the parser makes `#run`
+  // of a call of a procedure named "#insert"; else null.
+  static const ProcLit* insert_generator(const DirectiveExpr* d) {
+    if (d->name != "run" || !d->operand || d->operand->kind != NK::Call) return nullptr;
+    auto* c = static_cast<const Call*>(d->operand);
+    if (!c->args.empty() || !c->callee || c->callee->kind != NK::ProcLit) return nullptr;
+    auto* p = static_cast<const ProcLit*>(c->callee);
+    return p->name == "#insert" ? p : nullptr;
   }
 
   u64 directive_node(const std::string& name, const Node* src, u64 operand, int64_t code, SourceLoc loc) {
@@ -1381,6 +1394,16 @@ class Machine {
     Type* t = node_type("Code_Directive");
     put_str(a, t, "name", name, loc);
     put_u(a, t, "expression", ps_, operand, loc);
+    return a;
+  }
+
+  // A string Code_Literal (the name in #import "M", #load "f", #library "l").
+  u64 string_node(const std::string& text, int64_t code, SourceLoc at) {
+    u64 a = new_node("Code_Literal", NK_LITERAL, nullptr, code, at);
+    Type* t = node_type("Code_Literal");
+    put_u(a, t, "value_type", 4, 3, at);  // STRING
+    put_str(a, t, "_string", text, at);
+    put_u(a, node_type("Code_Node"), "type", ps_, in_.type_id(in_.T.string_t), at);
     return a;
   }
 
@@ -1591,9 +1614,11 @@ class Machine {
       }
       case NK::Ident: {
         auto* id = static_cast<const Ident*>(e);
-        if (id->poly || id->constraint) break;
         u64 a = ident_node(id->name, e, code, loc);
         set_node_flags(a, id->backtick ? NODE_BACKTICK : 0, loc);
+        Type* t = node_type("Code_Ident");
+        put_u(a, t, "ident_flags", 4, (id->poly ? IDENT_POLY : 0) | (id->constraint_interface ? IDENT_INTERFACE : 0), loc);
+        put_u(a, t, "constraint", ps_, expr_nodes(id->constraint, code, loc), loc);
         return a;
       }
       case NK::Unary: {
@@ -1670,12 +1695,27 @@ class Machine {
       }
       case NK::Directive: {
         auto* d = static_cast<const DirectiveExpr*>(e);
+        if (d->name.rfind("import:", 0) == 0)  // `#import "M"` as an expression
+          return directive_node("import", e, string_node(d->name.substr(7), code, e->loc), code, loc);
+        if (const ProcLit* g = insert_generator(d)) {  // `#insert -> T { ... }` (the #insert's operand)
+          u64 h = header_node(g, "", code, loc, true);
+          Type* ht = node_type("Code_Procedure_Header");
+          put_u(h, ht, "procedure_flags", 4, get_u(h, ht, "procedure_flags", 4, loc) | PH_INSERT_GENERATOR, loc);
+          return h;
+        }
         const DirectiveInfo* di = directive_info(d->name);
-        if (!di || d->stallable || (d->message && d->name != "assert") || (di->operand != (d->operand != nullptr)))
+        if (!di || (d->message && d->name != "assert") || (di->operand != (d->operand != nullptr)))
           break;
         u64 a = directive_node(d->name, e, expr_nodes(d->operand, code, loc), code, loc);
         if (d->message) put_u(a, node_type("Code_Directive_Assert"), "message", ps_, expr_nodes(d->message, code, loc), loc);
+        put_u(a, node_type("Code_Directive"), "directive_flags", 4,
+              (d->host ? DIR_HOST : 0) | (d->stallable ? DIR_STALLABLE : 0), loc);
         return a;
+      }
+      case NK::Library: {
+        auto* l = static_cast<const LibraryExpr*>(e);
+        return directive_node(l->system ? "system_library" : "library", e, string_node(l->lib_name, code, e->loc),
+                              code, loc);
       }
       case NK::CodeLit: {
         auto* c = static_cast<const CodeLit*>(e);
@@ -1902,6 +1942,10 @@ class Machine {
         put_u(a, node_type("Code_Defer"), "statement", ps_, stmt_nodes(d->body, code, loc), loc);
         return a;
       }
+      case NK::Import:
+        return directive_node("import", s, string_node(static_cast<const Import*>(s)->module, code, s->loc), code, loc);
+      case NK::Load:
+        return directive_node("load", s, string_node(static_cast<const Load*>(s)->path, code, s->loc), code, loc);
       case NK::Remove: {
         u64 a = new_node("Code_Remove", NK_REMOVE, s, code, loc);
         put_str(a, node_type("Code_Remove"), "name", static_cast<const Remove*>(s)->name, loc);
@@ -2051,6 +2095,15 @@ class Machine {
         if (name.empty()) err(loc, "compiler_get_code: a Code_Ident without a name");
         auto* id = ast().make<Ident>(l, name);
         id->backtick = backtick(a, loc);
+        Type* t = node_type("Code_Ident");
+        u64 flags = get_u(a, t, "ident_flags", 4, loc);
+        id->poly = flags & IDENT_POLY;
+        id->constraint_interface = flags & IDENT_INTERFACE;
+        if (u64 c = get_u(a, t, "constraint", ps_, loc)) id->constraint = node_expr(c, loc);
+        if ((id->constraint || id->constraint_interface) && !id->poly)
+          err(loc, "compiler_get_code: a Code_Ident with a constraint (or INTERFACE) must be POLYMORPHIC ($", name, ")");
+        if (id->constraint_interface && !id->constraint)
+          err(loc, "compiler_get_code: a Code_Ident with INTERFACE needs a constraint");
         return id;
       }
       case NK_UNARY: {
@@ -2135,10 +2188,22 @@ class Machine {
     const DirectiveInfo* di = directive_info(name);
     if (!di) err(loc, "compiler_get_code: a Code_Directive named '", name, "', which is not one ojay makes nodes of "
                  "(run, insert, code, location, exists, procedure_of_call, bake_arguments, bake_constants, distinct, "
-                 "isa, caller_location, procedure_name, this)");
+                 "isa, caller_location, procedure_name, this, assert, place, import, load, library, system_library)");
     u64 x = get_u(a, t, "expression", ps_, loc);
     if (di->operand && !x) err(loc, "compiler_get_code: #", name, " needs an expression (Code_Directive.expression)");
     if (!di->operand && x) err(loc, "compiler_get_code: #", name, " takes no expression");
+    if (name == "library" || name == "system_library")
+      return ast().make<LibraryExpr>(n.loc, name_operand(x, name, loc), name == "system_library");
+    if (name == "import") {  // (the module was loaded with the code it came from)
+      std::string module = name_operand(x, name, loc);
+      if (!n.src || n.src->kind != NK::Directive || static_cast<const DirectiveExpr*>(n.src)->name != "import:" + module)
+        err(loc, "compiler_get_code: #import \"", module, "\" where the code did not have it (modules and files are "
+            "loaded before compile time: an #import can only stay as it was)");
+      auto* d = ast().make<DirectiveExpr>(n.loc, "import:" + module, nullptr);
+      d->module_id = static_cast<const DirectiveExpr*>(n.src)->module_id;
+      return d;
+    }
+    if (name == "load") err(loc, "compiler_get_code: #load where an expression is needed");
     if (name == "code") {
       auto* c = ast().make<CodeLit>(n.loc);
       NodeIn xn = read_node(x, loc);
@@ -2159,6 +2224,10 @@ class Machine {
     if (di->call && operand->kind != NK::Call)
       err(loc, "compiler_get_code: the expression of #", name, " must be a Code_Procedure_Call");
     auto* d = ast().make<DirectiveExpr>(n.loc, name, operand);
+    u64 dflags = get_u(a, t, "directive_flags", 4, loc);
+    if (dflags && name != "run") err(loc, "compiler_get_code: directive_flags (HOST, STALLABLE) on #", name, " (only #run has them)");
+    d->host = dflags & DIR_HOST;
+    d->stallable = dflags & DIR_STALLABLE;
     if (name == "assert")
       if (u64 m = get_u(a, node_type("Code_Directive_Assert"), "message", ps_, loc)) d->message = node_expr(m, loc);
     if (n.src && n.src->kind == NK::Directive) {  // (what the node does not show: #insert,scope(...))
@@ -2167,6 +2236,17 @@ class Machine {
       d->scope_target = from->scope_target;
     }
     return d;
+  }
+
+  // The string a directive names (#import "M", #load "f", #library "l"): its
+  // expression, a string Code_Literal.
+  std::string name_operand(u64 x, const std::string& name, SourceLoc loc) {
+    Type* lt = node_type("Code_Literal");
+    if (read_node(x, loc).kind != NK_LITERAL || get_u(x, lt, "value_type", 4, loc) != 3)
+      err(loc, "compiler_get_code: the expression of #", name, " must be a string Code_Literal");
+    std::string text = get_str(x, lt, "_string", loc);
+    if (text.empty()) err(loc, "compiler_get_code: #", name, " of an empty name");
+    return text;
   }
 
   // Whether node a (read as n) is a statement: compiler_get_code makes a block of it.
@@ -2178,9 +2258,9 @@ class Machine {
         (n.kind == NK_OTHER && n.src && n.src->kind >= NK::Block))
       return true;
     if (n.kind == NK_DIRECTIVE) {
-      if (n.src && n.src->kind == NK::Insert) return true;
+      if (n.src && (n.src->kind == NK::Insert || n.src->kind == NK::Import || n.src->kind == NK::Load)) return true;
       std::string name = get_str(a, node_type("Code_Directive"), "name", SourceLoc{});
-      return name == "assert" || name == "place" || (name == "insert" && insert_has_options(a));
+      return name == "assert" || name == "place" || name == "load" || (name == "insert" && insert_has_options(a));
     }
     if (n.kind == NK_BINARY) {  // an assignment is a statement
       u64 op = get_u(a, node_type("Code_Binary_Operator"), "operator_type", 4, SourceLoc{});
@@ -2295,6 +2375,16 @@ class Machine {
       p->returns.push_back(r);
     }
     u64 body = get_u(a, t, "body_or_null", ps_, loc);
+    if (flags & PH_INSERT_GENERATOR) {  // `#insert -> T { ... }`: #run of a call of it
+      if (!p->params.empty() || p->returns.size() != 1 || !body || (flags & (PH_SHORT_LAMBDA | PH_MACRO | PH_FOREIGN)))
+        err(loc, "compiler_get_code: an INSERT_GENERATOR has no arguments, one result and a body");
+      u64 block = get_u(body, node_type("Code_Procedure_Body"), "block", ps_, loc);
+      if (!block || read_node(block, loc).kind != NK_BLOCK)
+        err(loc, "compiler_get_code: Code_Procedure_Body.block must be a Code_Block");
+      p->body = static_cast<Block*>(node_stmt(block, loc));
+      p->name = "#insert";
+      return ast().make<DirectiveExpr>(n.loc, "run", ast().make<Call>(n.loc, p));
+    }
     if (flags & PH_SHORT_LAMBDA) {
       // `=> expression`: a body of one `return expression;` (or the expression).
       if (p->is_foreign || p->is_macro) err(loc, "compiler_get_code: a SHORT_LAMBDA cannot be .FOREIGN or .MACRO");
@@ -2632,6 +2722,16 @@ class Machine {
           d->place_name = get_str(x, node_type("Code_Ident"), "name", loc);
           if (d->place_name.empty()) err(loc, "compiler_get_code: #place's Code_Ident has no name");
           return d;
+        }
+        if ((dname == "import" && n.src && n.src->kind == NK::Import) || dname == "load") {
+          // (the module or file was loaded with the code it came from)
+          std::string text = name_operand(get_u(a, t, "expression", ps_, loc), dname, loc);
+          bool same = n.src && (n.src->kind == NK::Import ? static_cast<const Import*>(n.src)->module == text
+                                                          : n.src->kind == NK::Load && static_cast<const Load*>(n.src)->path == text);
+          if (!same)
+            err(loc, "compiler_get_code: #", dname, " \"", text, "\" where the code did not have it (modules and files "
+                "are loaded before compile time: an #", dname, " can only stay as it was)");
+          return static_cast<Stmt*>(n.src);
         }
         if (dname != "insert") break;
         auto* ins = ast().make<Insert>(l, need_expr(get_u(a, t, "expression", ps_, loc), loc, "#insert's expression"));

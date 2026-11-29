@@ -1538,7 +1538,9 @@ add :: (a: $T, b: T) -> T #modify { if T == s16  T = s64; return true; } { retur
   `_float64`, `_string`; `.STRUCT` with `struct_literal_info`
   (`type_expression`, `arguments`) for `T.{a, y = b}` and `.ARRAY` with
   `array_literal_info` (`element_type`, `array_members`) for `T.[a, b]`),
-  `Code_Ident` (`name`, `resolved_declaration`),
+  `Code_Ident` (`name`, `resolved_declaration`; polymorphic names `$T`
+  have `ident_flags` `.POLYMORPHIC`, `$T/X` its `constraint` X, and `$T/interface
+  X` also `.INTERFACE`),
   `Code_Unary_Operator` / `Code_Binary_Operator` (`operator_type`: the
   character for one-character operators, else `Operator_Type`; member
   access is `.` and assignments `=`, `+=` ... are binary operators),
@@ -1554,6 +1556,11 @@ add :: (a: $T, b: T) -> T #modify { if T == s16  T = s64; return true; } { retur
   `expression`: `#run`, `#insert`, `#code`, `#location`, `#exists`,
   `#procedure_of_call`, `#bake_arguments`, `#bake_constants`,
   `#type,distinct` / `isa`, `#caller_location`, `#procedure_name`, `#this`;
+  `#import "M"` (`B :: #import "Basic";`, or as a statement), `#load "f"`,
+  `#library "l"` and `#system_library "l"` with the name as a string
+  `Code_Literal`, which `compiler_get_code` keeps only as it was, since
+  modules and files are loaded before compile time; `#run,host` and
+  `#run,stallable` have the ojay `directive_flags` `.HOST` / `.STALLABLE`;
   every `#insert` is a `Code_Directive_Insert`, whose `remove_block`,
   `break_block` and `continue_block` are the options of `#insert (remove =
   ..., break = ..., continue = ...) body;`, and `#assert cond, "message";` a
@@ -1570,7 +1577,9 @@ add :: (a: $T, b: T) -> T #modify { if T == s16  T = s64; return true; } { retur
   `body_or_null`, a `Code_Procedure_Body` with its `header` and `block`;
   a short lambda `(x) => x * 2` has the ojay flag `.SHORT_LAMBDA` and a body
   whose block is one `Code_Return` of the expression, and its arguments may
-  have neither `type_inst` nor `expression`),
+  have neither `type_inst` nor `expression`; `#insert -> string { ... }` is
+  an `#insert` whose expression is a header with the ojay flag
+  `.INSERT_GENERATOR`: no arguments, the result type, the body),
   `Code_Struct` for `struct { ... }` / `union { ... }` (`block`: the
   members, as `Code_Declaration`s with `.IS_CONSTANT` for constants,
   `.USING` for `using` members and their `notes`; `arguments_block`: a
@@ -1602,10 +1611,9 @@ add :: (a: $T, b: T) -> T #modify { if T == s16  T = s64; return true; } { retur
   `Code_Ident` `m`) and `#insert x;`.
   What the nodes do not show (`#foreign`'s library, `#modify`,
   `#program_export`, ...) `compiler_get_code` takes from the procedure or
-  struct the header was made from. The few kinds of syntax without a node
-  type (polymorphic names `$T` / `$T/Constraint`, `#insert ->` generators)
-  are `Code_Node`s of kind `.OTHER`, which `compiler_get_code` gives back
-  unchanged.
+  struct the header was made from. Every kind of syntax has a node type;
+  `.OTHER` (an ojay kind) is what a node made with `New(Code_Node)` and no
+  kind has, which `compiler_get_code` refuses.
   `get_children(node)` lists a node's children. The nodes are typechecked
   where the code was written: each has its `type` (constants their default
   type: `s64`, `float32`), and an identifier's `resolved_declaration` is the

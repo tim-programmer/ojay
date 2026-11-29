@@ -2,11 +2,6 @@
 
 What is implemented is documented in `README.md`; this file lists only what is not done yet.
 
-## Language
-
-- [ ] Compiler integration: node types for polymorphic names (`$T`, `$T/Constraint`) and
-      `#insert ->` generators (still `.OTHER`)
-
 ## C ABI
 
 - [ ] Other targets' C ABIs (only scalars cross the C boundary there): Apple's AArch64 variant,
