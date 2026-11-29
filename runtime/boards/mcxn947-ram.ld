@@ -11,4 +11,5 @@ STACK_SIZE = 16K;
 __ojay_console_mcxn947 = 1;
 /* Board setup in the runtime's reset code (the SRAM's ECC off). */
 __ojay_board_mcxn947 = 1;
+__ojay_core_clock_hz = 48000000;  /* the core clock after reset (FRO_HF): SysTick, the clock */
 INCLUDE cortexm-sections.ld

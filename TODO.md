@@ -4,11 +4,8 @@ What is implemented is documented in `README.md`; this file lists only what is n
 
 ## Language
 
-- [ ] Compiler integration: intercepting several workspaces at once; node types for the
-      syntax that is still `.OTHER` (declarations of several names, parallel assignments, `..`
-      arguments, `remove`, `#asm`, backtick names, special struct members)
-- [ ] Threads: preemptive scheduling on bare metal (an RTOS; the scheduler is cooperative), wait
-      timeouts measured against a clock there
+- [ ] Compiler integration: node types for polymorphic names (`$T`, `$T/Constraint`) and
+      `#insert ->` generators (still `.OTHER`)
 
 ## C ABI
 

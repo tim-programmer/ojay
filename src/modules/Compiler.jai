@@ -10,11 +10,11 @@
 // the Code_Declaration of what it names (null for built-in names), as far as
 // the code checks there (code that uses names of a macro's caller, or is
 // otherwise incomplete, leaves the parts that do not check with a null
-// type). Kinds of syntax without a node type of their own (declarations of
-// several names, parallel assignments, `..` arguments, `remove`, #asm,
-// backtick names, ...) are Code_Node with kind .OTHER: compiler_get_code
-// gives them back unchanged. The nodes live in compile-time memory
-// (allocated with the heap, never freed).
+// type). The few kinds of syntax without a node type of their own
+// (polymorphic names `$T` and `$T/Constraint`, `#insert ->` generators) are
+// Code_Node with kind .OTHER: compiler_get_code gives them back unchanged.
+// The nodes live in compile-time memory (allocated with the heap, never
+// freed).
 
 #import "Basic";
 
@@ -50,10 +50,19 @@ Code_Node :: struct {
         ENUM             :: 25;  // Code_Enum (enum / enum_flags definitions)
         USING            :: 26;  // Code_Using (`using x;`)
         PUSH_CONTEXT     :: 27;  // Code_Push_Context (`push_context c { ... }`)
+        COMPOUND_DECLARATION      :: 28;  // Code_Compound_Declaration (`a, b := 1, 2;`, `x, y: float;`)
+        COMMA_SEPARATED_ARGUMENTS :: 29;  // Code_Comma_Separated_Arguments (the sides of `a, b = b, a;`, ...)
+        REMOVE           :: 30;  // Code_Remove (`remove it;`)
+        ASM              :: 31;  // Code_Asm (`#asm { ... }`)
+    }
+
+    Node_Flags :: enum_flags u32 {
+        BACKTICK :: 0x1;  // written with a backtick, in an #expand macro: `` `x `` (a Code_Ident),
+                          // `` `x := 1; `` (a declaration), `` `return ``, `` `break ``, `` `continue ``, `` `defer ``
     }
 
     kind: Kind;
-    node_flags: u32;
+    node_flags: Node_Flags;
     l0, c0: s32;               // where the node starts (line, column)
     l1, c1: s32;               // where it ends (ojay: the same)
     type: *Type_Info;          // the type (null: not typechecked, or a statement)
@@ -83,6 +92,7 @@ Operator_Type :: enum u32 {
     SHIFT_LEFT_EQUALS  :: 0x118;
     SHIFT_RIGHT_EQUALS :: 0x119;
     DEREFERENCE      :: 0x120;  // unary: x.*
+    SPREAD           :: 0x121;  // unary: `..x`, an argument (a call's or a struct literal's) spread out
 }
 
 Code_Literal :: struct {
@@ -185,12 +195,46 @@ Code_Declaration :: struct {
         VARARGS       :: 0x8;   // args: ..T
         BAKED         :: 0x10;  // $N: int (a compile-time parameter)
         AUTO_BAKED    :: 0x20;  // $$x: int (baked when the argument is a constant)
+        // (struct members)
+        AS            :: 0x40;  // #as x: T
     }
-    name: string;
+    name: string;            // "" for an anonymous struct member (`union { ... }`: type_inst is its Code_Struct)
     type_inst: *Code_Node;   // the declared type, or null
     expression: *Code_Node;  // the value, or null
     flags: Flags;            // (USING also for `using x := ...;` and struct members `using p: T;`)
     notes: [] *Code_Note;    // `name :: () @note { ... }`, `S :: struct @note { ... }` (in messages), `x: int @note;`
+    alignment: *Code_Node;   // a struct member's `#align N`, else null
+}
+
+// A declaration of several names: `a, b := 1, 2;`, `q, r := divide(7, 2);`,
+// `x, y: float;` (also struct members). members has a Code_Declaration per
+// name (its name, the type_inst written, which all of them share, and the
+// flags; expression null); the values written are comma_separated_assignment
+// (null without values).
+Code_Compound_Declaration :: struct {
+    #as using base: Code_Node;
+    members: [] *Code_Declaration;
+    comma_separated_assignment: *Code_Comma_Separated_Arguments;
+}
+
+// A list of expressions: the values of a Code_Compound_Declaration, and each
+// side of a parallel assignment (`a, b = b, a;`: a Code_Binary_Operator #char "="
+// whose left and right are Code_Comma_Separated_Arguments).
+Code_Comma_Separated_Arguments :: struct {
+    #as using base: Code_Node;
+    arguments: [] *Code_Node;
+}
+
+// `remove it;` in a for loop (name: the iterator named).
+Code_Remove :: struct {
+    #as using base: Code_Node;
+    name: string;
+}
+
+// `#asm { ... }`: the instructions as written (the text between the braces).
+Code_Asm :: struct {
+    #as using base: Code_Node;
+    text: string;
 }
 
 Code_Note :: struct {
@@ -201,9 +245,12 @@ Code_Note :: struct {
 // `struct { ... }` / `union { ... }`, `struct ($T: Type, $N: int) { ... }`:
 // also the expression of a struct declaration in a .TYPECHECKED message.
 // The members are Code_Declarations (constants with IS_CONSTANT, `using`
-// members with USING, with their notes); `#as`, `#place`, `#align`,
-// `#insert` and anonymous members are .OTHER nodes. A #modify block is not
-// shown (compiler_get_code keeps the one of the struct the node was made from).
+// members with USING, `#as` members with AS, `#align N` as alignment, with
+// their notes; an anonymous member `union { ... }` without a name),
+// Code_Compound_Declarations (`x, y: float;`) and Code_Directives: `#place m;`
+// (named "place", expression the Code_Ident m) and `#insert x;`. A #modify
+// block is not shown (compiler_get_code keeps the one of the struct the node
+// was made from).
 Code_Struct :: struct {
     #as using base: Code_Node;
     Flags :: enum_flags u32 {
@@ -331,8 +378,9 @@ Code_Case :: struct {
 
 // A directive: #run x, #insert x, #code x, #location(x), #exists(x),
 // #procedure_of_call(f(x)), #bake_arguments f(a = 1), #bake_constants ...,
-// #type,distinct T / #type,isa T (name "distinct" / "isa"), and
-// #caller_location, #procedure_name(), #this (no expression).
+// #type,distinct T / #type,isa T (name "distinct" / "isa"), #place m (a
+// struct member; expression the Code_Ident m), and #caller_location,
+// #procedure_name(), #this (no expression).
 Code_Directive :: struct {
     #as using base: Code_Node;
     name: string;            // without the '#'
@@ -433,6 +481,13 @@ Code_Defer :: struct {
 // compile-time code): then compiler_wait_for_message gives w's messages as
 // w is compiled, and what is added to w meanwhile is compiled before its
 // next message.
+//
+// Several workspaces can be intercepted at once (several made with
+// compiler_create_workspace, and the current one in a #run,stallable):
+// compiler_wait_for_message then takes turns among them, one message of each
+// (in the order compiler_begin_intercept named them), message.workspace
+// saying whose it is. A workspace that gave its .COMPLETE gives no more;
+// once all of them have, .COMPLETE again (count them to know when to stop).
 
 Workspace :: s64;
 
@@ -539,7 +594,8 @@ add_build_file :: (path: string, w: Workspace = -1, loc := #caller_location) #co
 // Starts getting the messages of workspace w: the current one (only in a
 // top-level #run,stallable), or one this program made with
 // compiler_create_workspace (from any compile-time code; it is then
-// compiled as the messages are asked for). One workspace at a time.
+// compiled as the messages are asked for). Several can be intercepted at
+// once (see above).
 compiler_begin_intercept :: (w: Workspace, flags: u32 = 0) #compiler {
     __ojay_compiler_intercept(w, true);
 }
@@ -611,6 +667,13 @@ get_children :: (node: *Code_Node) -> [] *Code_Node #compiler {
             d := cast(*Code_Declaration) node;
             add(*children, d.type_inst);
             add(*children, d.expression);
+            add(*children, d.alignment);
+        case .COMPOUND_DECLARATION;
+            d := cast(*Code_Compound_Declaration) node;
+            for d.members  add(*children, it);
+            add(*children, d.comma_separated_assignment);
+        case .COMMA_SEPARATED_ARGUMENTS;
+            for (cast(*Code_Comma_Separated_Arguments) node).arguments  add(*children, it);
         case .STRUCT;
             s := cast(*Code_Struct) node;
             add(*children, s.arguments_block);

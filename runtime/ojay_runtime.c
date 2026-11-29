@@ -589,7 +589,7 @@ static int semihost(int op, void *arg) {
   register void *a1 __asm__("a1") = arg;
   /* The RISC-V semihosting sequence: uncompressed, in this exact order. */
   __asm__ volatile(
-      ".balign 4\n"
+      ".balign 16\n"  /* (the three instructions on one page, or debuggers miss the call) */
       ".option push\n"
       ".option norvc\n"
       "slli x0, x0, 0x1f\n"
@@ -1198,6 +1198,39 @@ static void format(Out *o, const uint8_t *fmt, int64_t len, const OAny *args, in
 /* Entry points called by generated code                                     */
 
 /* ------------------------------------------------------------------------ */
+/* Preemption lock (bare metal)                                              */
+/*                                                                           */
+/* With time slicing on (the Thread module), a thread can be switched out at  */
+/* any instruction. Code that must not be (the heap, the console, the Thread  */
+/* module's run ring) runs between preempt_off and preempt_on: a time slice   */
+/* that ends meanwhile switches threads at preempt_on instead. The count     */
+/* only changes while its holder runs, so a plain increment is enough.       */
+
+#if defined(OJAY_PLATFORM_CORTEXM) || defined(OJAY_RISCV_BAREMETAL)
+volatile uint32_t __ojay_preempt_lock;
+volatile uint32_t __ojay_preempt_pending;
+void __ojay_task_yield(void);
+void __ojay_preempt_off(void) {
+  __ojay_preempt_lock = __ojay_preempt_lock + 1;
+  __asm__ volatile("" ::: "memory");
+}
+void __ojay_preempt_on(void) {
+  __asm__ volatile("" ::: "memory");
+  uint32_t n = __ojay_preempt_lock - 1;
+  __ojay_preempt_lock = n;
+  if (n == 0 && __ojay_preempt_pending) {
+    __ojay_preempt_pending = 0;
+    __ojay_task_yield();
+  }
+}
+#define preempt_off __ojay_preempt_off
+#define preempt_on __ojay_preempt_on
+#else
+static inline void preempt_off(void) {}
+static inline void preempt_on(void) {}
+#endif
+
+/* ------------------------------------------------------------------------ */
 /* Heap errors                                                               */
 
 /* ------------------------------------------------------------------------ */
@@ -1519,12 +1552,41 @@ static void *heap_realloc(Heap *h, void *p, int64_t n) {
 }
 
 #if !defined(OJAY_PLATFORM_LINUX_HOSTED)
-static void *plat_alloc(int64_t n) { return heap_alloc(&default_heap, n); }
-static void *plat_alloc_aligned(int64_t n, int64_t align) { return heap_alloc_aligned(&default_heap, n, align); }
-static void plat_free(void *p) { heap_free(&default_heap, p); }
-static void *plat_realloc(void *p, int64_t n) { return heap_realloc(&default_heap, p, n); }
-static void *chunk_alloc(size_t n) { return heap_try_alloc(&default_heap, (int64_t)n); }
-static void chunk_free(void *p) { heap_free(&default_heap, p); }
+/* (Each between preempt_off and preempt_on: see "Preemption lock".) */
+static void *plat_alloc(int64_t n) {
+  preempt_off();
+  void *r = heap_alloc(&default_heap, n);
+  preempt_on();
+  return r;
+}
+static void *plat_alloc_aligned(int64_t n, int64_t align) {
+  preempt_off();
+  void *r = heap_alloc_aligned(&default_heap, n, align);
+  preempt_on();
+  return r;
+}
+static void plat_free(void *p) {
+  preempt_off();
+  heap_free(&default_heap, p);
+  preempt_on();
+}
+static void *plat_realloc(void *p, int64_t n) {
+  preempt_off();
+  void *r = heap_realloc(&default_heap, p, n);
+  preempt_on();
+  return r;
+}
+static void *chunk_alloc(size_t n) {
+  preempt_off();
+  void *r = heap_try_alloc(&default_heap, (int64_t)n);
+  preempt_on();
+  return r;
+}
+static void chunk_free(void *p) {
+  preempt_off();
+  heap_free(&default_heap, p);
+  preempt_on();
+}
 #else
 static void *chunk_alloc(size_t n) { return malloc(n); }
 static void chunk_free(void *p) { free(p); }
@@ -1546,7 +1608,8 @@ static void heap_lock(Heap *h) {
 #if defined(OJAY_PLATFORM_LINUX_HOSTED)
   while (__atomic_exchange_n(&h->lock, 1, __ATOMIC_ACQUIRE)) {}
 #else
-  (void)h; /* the bare-metal threads are cooperative */
+  (void)h; /* bare metal: one core, so keeping the other threads out is enough */
+  preempt_off();
 #endif
 }
 static void heap_unlock(Heap *h) {
@@ -1554,6 +1617,7 @@ static void heap_unlock(Heap *h) {
   __atomic_store_n(&h->lock, 0, __ATOMIC_RELEASE);
 #else
   (void)h;
+  preempt_on();
 #endif
 }
 
@@ -1747,9 +1811,11 @@ void __ojay_runtime_init(int argc, char **argv) {
 
 int64_t __ojay_print(const uint8_t *fmt, int64_t len, const OAny *args, int64_t n, int fd) {
   Out o;
+  preempt_off();  /* (one print is not split up by other threads' output) */
   out_init_fd(&o, fd);
   format(&o, fmt, len, args, n);
   out_flush(&o);
+  preempt_on();
   return o.total;
 }
 
@@ -1771,7 +1837,11 @@ void __ojay_sprint(OString *result, const uint8_t *fmt, int64_t len, const OAny 
   result->data = data;
 }
 
-void __ojay_write_string(const uint8_t *data, int64_t len, int fd) { plat_write(fd, data, len); }
+void __ojay_write_string(const uint8_t *data, int64_t len, int fd) {
+  preempt_off();
+  plat_write(fd, data, len);
+  preempt_on();
+}
 
 /* Console input (the Console module): waits for input, then reads what is
  * there, up to len bytes. Returns the count, 0 at the end of the input, -1
@@ -2093,6 +2163,8 @@ void BusFault_Handler(void);
 void UsageFault_Handler(void);
 void SecureFault_Handler(void);
 void Default_Handler(void);
+void PendSV_Handler(void);
+void SysTick_Handler(void);
 
 
 /* The vector table: the core exceptions, then the device interrupts up to
@@ -2113,8 +2185,8 @@ __attribute__((section(".vectors"), used)) const Vector __ojay_vectors[OJAY_VECT
     (Vector)Default_Handler, /* SVCall */
     (Vector)Default_Handler, /* DebugMonitor */
     0,                       /* reserved */
-    (Vector)Default_Handler, /* PendSV */
-    (Vector)Default_Handler, /* SysTick */
+    (Vector)PendSV_Handler,  /* (the Thread module's switches) */
+    (Vector)SysTick_Handler, /* (the clock) */
     [16 ... 16 + MPS2_UART0_RX_IRQ - 1] = (Vector)Default_Handler,
     [16 + MPS2_UART0_RX_IRQ] = (Vector)__ojay_mps2_uart_irq,
     [16 + MPS2_UART0_RX_IRQ + 1 ... 16 + MCX_LP_FLEXCOMM4_IRQ - 1] = (Vector)Default_Handler,
@@ -2232,11 +2304,14 @@ __attribute__((noreturn, used)) void __ojay_fault(void) {
 #endif
 
 /* Entry point (from a debugger, or from the ESP-IDF second-stage bootloader).
- * The trap vector is used in vectored mode; interrupts stay disabled, so only
- * its base (exceptions) is ever entered. A breakpoint exception there means a
- * semihosting call was made with no debugger attached: it is skipped and
- * console output switches to the USB Serial/JTAG port (ESP32-C6) or the
- * program's __ojay_console_write. */
+ * The trap vector is used in vectored mode: entry 0 takes the exceptions,
+ * entry n interrupt n. Interrupts stay disabled until the Thread module
+ * starts threads, and then only the timer's is enabled (with time slicing).
+ * A breakpoint exception means a semihosting call was made with no debugger
+ * attached: it is skipped and console output switches to the USB
+ * Serial/JTAG port (ESP32-C6) or the program's __ojay_console_write. An
+ * ecall is the Thread module's yield: it and the interrupts go to
+ * __ojay_switch_trap. */
 __asm__(
     ".section .text._start, \"ax\", @progbits\n"
     ".global _start\n"
@@ -2254,6 +2329,14 @@ __asm__(
     ".balign 256\n"
     ".global __ojay_trap_vector\n"
     "__ojay_trap_vector:\n"
+    ".option push\n"
+    ".option norvc\n"                /* (4-byte entries) */
+    "  j __ojay_exception\n"
+    ".rept 31\n"
+    "  j __ojay_switch_trap\n"
+    ".endr\n"
+    ".option pop\n"
+    "__ojay_exception:\n"
     "  csrw mscratch, t0\n"
     "  csrr t0, mcause\n"
     "  addi t0, t0, -3\n"            /* breakpoint? */
@@ -2266,6 +2349,11 @@ __asm__(
     "  csrr t0, mscratch\n"
     "  mret\n"
     "1:\n"
+    "  addi t0, t0, -8\n"            /* ecall from machine mode (11)? */
+    "  bnez t0, 2f\n"
+    "  csrr t0, mscratch\n"
+    "  j __ojay_switch_trap\n"
+    "2:\n"
     "  j __ojay_fault\n");
 
 #endif
@@ -2354,144 +2442,407 @@ int64_t __ojay_atomic_cas64(int64_t *p, int64_t expected, int64_t desired) {
 OJAY_ATOMICS(64, int64_t)
 #endif
 
-/* Cooperative tasks (bare metal). The Thread module keeps the run queue (in
- * Jai); this only switches stacks. A task's saved state is its stack pointer:
- * the callee-saved registers are pushed on its own stack. The current
- * context pointer (the compiler's __ojay_context, external in a program that
- * imports Thread) is saved per task too, in __ojay_task_switch's frame. */
+/* Threads (bare metal): the clock, and switching between threads. The
+ * Thread module keeps the run ring (in Jai) and gives the runtime its
+ * switch hook: hook(sp, &limit) is called with the saved stack pointer of the
+ * running thread and returns the one of the thread to run next (and the
+ * lowest address its stack may reach; null: the main stack's).
+ *
+ * Every switch is made by an exception, so every thread that is not running
+ * has the same frame on its stack: a yield pends one (PendSV on Cortex-M,
+ * ecall on RISC-V), and with time slicing on (__ojay_set_time_slice) the
+ * timer interrupt does when a slice is over, unless the preemption lock is
+ * held: then the switch waits for preempt_on. The frame holds all the
+ * registers the interrupted code may use and the current context pointer
+ * (the compiler's __ojay_context, external in a program that imports Thread).
+ *
+ * The clock (__ojay_clock_ms, for the waits' timeouts) is SysTick at 1 kHz on
+ * Cortex-M (the core clock: the board script's __ojay_core_clock_hz, else 48
+ * MHz), SYSTIMER unit 0 (16 MHz) on the ESP32-C6, and the CLINT's mtime (10
+ * MHz, QEMU virt) on the other RISC-V targets. It starts when first read. */
 #if defined(OJAY_PLATFORM_CORTEXM) || defined(OJAY_RISCV_BAREMETAL)
 
 extern void *__ojay_context __attribute__((weak));
-void __ojay_stack_switch(void **save_sp, void *new_sp, void *new_limit);
-void __ojay_task_trampoline(void);
+typedef void *(*SwitchHook)(void *sp, void **limit);
+static SwitchHook switch_hook;
+static volatile uint32_t slice_ms;  /* the time slice (ms); 0: none (cooperative) */
 
-/* Switches from the running task (its stack pointer goes to *save_sp) to the
- * one whose saved stack pointer is new_sp. Returns when something switches
- * back to this task. new_limit is the lowest address the new task's stack may
- * reach (null: the main stack's); Cortex-M33 enforces it in hardware (MSPLIM). */
-void __ojay_task_switch(void **save_sp, void *new_sp, void *new_limit) {
-  void *ctx = &__ojay_context ? __ojay_context : 0;
-#if defined(OJAY_PLATFORM_CORTEXM)
-  if (!new_limit) new_limit = __heap_end;
-#endif
-  __ojay_stack_switch(save_sp, new_sp, new_limit);
-  if (&__ojay_context) __ojay_context = ctx;
-}
-
-__attribute__((noreturn)) void __ojay_task_returned(void) {
+__attribute__((noreturn, used)) void __ojay_task_returned(void) {
   static const char msg[] = "\n*** a task's entry procedure returned\n";
   plat_write(2, msg, sizeof msg - 1);
   plat_exit(134);
 }
 
 #if defined(OJAY_PLATFORM_CORTEXM)
-#if defined(__ARM_FP)
-#define TASK_FP_SAVE "  vpush {s16-s31}\n"
-#define TASK_FP_RESTORE "  vpop {s16-s31}\n"
-#define TASK_FP_WORDS 16
-#else
-#define TASK_FP_SAVE ""
-#define TASK_FP_RESTORE ""
-#define TASK_FP_WORDS 0
-#endif
-/* Frame (from the saved sp up): [s16-s31], r4-r11, lr. */
-__asm__(
-    ".section .text.__ojay_stack_switch, \"ax\", %progbits\n"
-    ".global __ojay_stack_switch\n"
-    ".type __ojay_stack_switch, %function\n"
-    ".thumb_func\n"
-    "__ojay_stack_switch:\n"
-    "  push {r4-r11, lr}\n"
-    TASK_FP_SAVE
-    "  mov r3, sp\n"
-    "  str r3, [r0]\n"
-    "  movs r3, #0\n"
-    "  msr msplim, r3\n"            /* (no limit while sp moves to the other stack) */
-    "  mov sp, r1\n"
-    "  msr msplim, r2\n"
-    TASK_FP_RESTORE
-    "  pop {r4-r11, pc}\n"
-    "\n"
-    ".section .text.__ojay_task_trampoline, \"ax\", %progbits\n"
-    ".global __ojay_task_trampoline\n"
-    ".type __ojay_task_trampoline, %function\n"
-    ".thumb_func\n"
-    "__ojay_task_trampoline:\n"
-    "  mov r0, r5\n"
-    "  blx r4\n"
-    "  bl __ojay_task_returned\n");
 
-/* Builds a new task's first frame below stack_top, so that switching to the
- * returned stack pointer calls entry(arg) (which must never return). */
+#define SCB_ICSR MMIO(0xE000ED04u)
+#define SCB_SHPR3 MMIO(0xE000ED20u)
+#define SYST_CSR MMIO(0xE000E010u)
+#define SYST_RVR MMIO(0xE000E014u)
+#define SYST_CVR MMIO(0xE000E018u)
+#define ICSR_PENDSVSET (1u << 28)
+extern char __ojay_core_clock_hz[] __attribute__((weak));
+
+static volatile uint32_t clock_lo, clock_hi;  /* milliseconds since the clock started */
+static volatile uint32_t slice_left;          /* of the running thread's slice */
+static int clock_running;
+
+static void clock_start(void) {
+  if (clock_running) return;
+  clock_running = 1;
+  uint32_t hz = &__ojay_core_clock_hz ? (uint32_t)(uintptr_t)__ojay_core_clock_hz : 48000000u;
+  SCB_SHPR3 |= 0xFFFF0000u;  /* PendSV and SysTick: the lowest priority */
+  SYST_RVR = hz / 1000u - 1u;
+  SYST_CVR = 0;
+  SYST_CSR = 7u;  /* the core clock, interrupt, enabled */
+}
+
+uint64_t __ojay_clock_ms(void) {
+  clock_start();
+  uint32_t hi, lo;
+  do {
+    hi = clock_hi;
+    lo = clock_lo;
+  } while (hi != clock_hi);
+  return (uint64_t)hi << 32 | lo;
+}
+
+void __ojay_systick(void) {
+  uint32_t lo = clock_lo + 1u;
+  clock_lo = lo;
+  if (lo == 0) clock_hi = clock_hi + 1u;
+  if (slice_ms && switch_hook && --slice_left == 0) {
+    slice_left = slice_ms;
+    if (__ojay_preempt_lock) __ojay_preempt_pending = 1;
+    else SCB_ICSR = ICSR_PENDSVSET;
+  }
+}
+
+void __ojay_task_yield(void) {
+  if (!switch_hook) return;
+  SCB_ICSR = ICSR_PENDSVSET;
+  __asm__ volatile("dsb\n isb" ::: "memory");
+}
+
+void __ojay_threads_start(SwitchHook hook) {
+  SCB_SHPR3 |= 0x00FF0000u;  /* PendSV: the lowest priority (it runs when no other handler does) */
+  switch_hook = hook;
+}
+
+void __ojay_set_time_slice(uint32_t ms) {
+  clock_start();
+  slice_left = ms;
+  slice_ms = ms;
+}
+
+/* PendSV: saves the running thread's frame on its stack, asks the hook for
+ * the next thread and returns into it. The frame, from the saved stack
+ * pointer up: the context pointer, r4-r11, EXC_RETURN, [s16-s31 when the
+ * exception frame has the FP part], then what the exception stacked (r0-r3,
+ * r12, lr, pc, xPSR, [s0-s15, FPSCR]). A new thread's frame has EXC_RETURN
+ * 0: it returns like the switch that first runs it, with a basic frame. */
+uint32_t __ojay_pendsv_exc_return;  /* (the asm's) */
+void *__ojay_pendsv_limit;
+void *__ojay_pendsv_switch(void *sp) {
+  void *limit = 0;
+  void *next = switch_hook(sp, &limit);
+  slice_left = slice_ms;  /* (a full slice for the next thread) */
+  __ojay_pendsv_limit = limit ? limit : (void *)__heap_end;
+  return next;
+}
+
+#if defined(__ARM_FP)
+#define PENDSV_FP_SAVE "  tst lr, #0x10\n  it eq\n  vpusheq {s16-s31}\n"
+#define PENDSV_FP_RESTORE "  tst lr, #0x10\n  it eq\n  vpopeq {s16-s31}\n"
+#else
+#define PENDSV_FP_SAVE ""
+#define PENDSV_FP_RESTORE ""
+#endif
+__asm__(
+    ".weak __ojay_context\n"             /* (defined in programs that import Thread) */
+    ".section .text.PendSV_Handler, \"ax\", %progbits\n"
+    ".global PendSV_Handler\n"
+    ".type PendSV_Handler, %function\n"
+    ".thumb_func\n"
+    "PendSV_Handler:\n"
+    PENDSV_FP_SAVE
+    "  push {r4-r11, lr}\n"
+    "  ldr r1, =__ojay_pendsv_exc_return\n"
+    "  orr r0, lr, #0x10\n"            /* (a basic frame: for new threads) */
+    "  str r0, [r1]\n"
+    "  movs r0, #0\n"
+    "  ldr r1, =__ojay_context\n"
+    "  cbz r1, 1f\n"
+    "  ldr r0, [r1]\n"
+    "1:\n"
+    "  push {r0}\n"                    /* (10 words in all: sp stays 8-byte aligned) */
+    "  mov r0, sp\n"
+    "  bl __ojay_pendsv_switch\n"
+    "  movs r1, #0\n"
+    "  msr msplim, r1\n"               /* (no limit while sp moves to the other stack) */
+    "  mov sp, r0\n"
+    "  ldr r1, =__ojay_pendsv_limit\n"
+    "  ldr r1, [r1]\n"
+    "  msr msplim, r1\n"
+    "  pop {r0}\n"
+    "  ldr r1, =__ojay_context\n"
+    "  cbz r1, 2f\n"
+    "  str r0, [r1]\n"
+    "2:\n"
+    "  pop {r4-r11, lr}\n"
+    "  cmp lr, #0\n"
+    "  bne 3f\n"
+    "  ldr lr, =__ojay_pendsv_exc_return\n"
+    "  ldr lr, [lr]\n"
+    "3:\n"
+    PENDSV_FP_RESTORE
+    "  bx lr\n"
+    ".ltorg\n"
+    "\n"
+    ".section .text.SysTick_Handler, \"ax\", %progbits\n"
+    ".global SysTick_Handler\n"
+    ".type SysTick_Handler, %function\n"
+    ".thumb_func\n"
+    "SysTick_Handler:\n"
+    "  b __ojay_systick\n");
+
+/* A new thread's first frame below stack_top: returning into it calls
+ * entry(arg) (which must never return). */
 void *__ojay_task_stack_init(void *stack_top, void (*entry)(void *), void *arg) {
+  enum { WORDS = 1 + 9 + 8 };  /* ctx, r4-r11 + EXC_RETURN, the exception frame */
   uint32_t *sp = (uint32_t *)((uintptr_t)stack_top & ~(uintptr_t)7);
-  sp -= 9 + TASK_FP_WORDS;
-  for (int i = 0; i < 9 + TASK_FP_WORDS; ++i) sp[i] = 0;
-  uint32_t *core = sp + TASK_FP_WORDS; /* r4..r11, lr */
-  core[0] = (uint32_t)(uintptr_t)entry;  /* r4 */
-  core[1] = (uint32_t)(uintptr_t)arg;    /* r5 */
-  core[8] = (uint32_t)(uintptr_t)__ojay_task_trampoline | 1;
+  sp -= WORDS;
+  for (int i = 0; i < WORDS; ++i) sp[i] = 0;
+  uint32_t *frame = sp + 10;
+  frame[0] = (uint32_t)(uintptr_t)arg;                          /* r0 */
+  frame[5] = (uint32_t)(uintptr_t)__ojay_task_returned | 1u;    /* lr */
+  frame[6] = (uint32_t)(uintptr_t)entry & ~1u;                  /* pc */
+  frame[7] = 0x01000000u;                                       /* xPSR: Thumb */
   return sp;
 }
 
 #else /* RISC-V (RV32) */
-#if defined(__riscv_flen) && __riscv_flen == 64
-#define TASK_FS(op) "  " #op " fs0, 64(sp)\n  " #op " fs1, 72(sp)\n  " #op " fs2, 80(sp)\n  " #op " fs3, 88(sp)\n" \
-  "  " #op " fs4, 96(sp)\n  " #op " fs5, 104(sp)\n  " #op " fs6, 112(sp)\n  " #op " fs7, 120(sp)\n" \
-  "  " #op " fs8, 128(sp)\n  " #op " fs9, 136(sp)\n  " #op " fs10, 144(sp)\n  " #op " fs11, 152(sp)\n"
-#define TASK_FRAME_BYTES 160
-#define TASK_FSAVE TASK_FS(fsd)
-#define TASK_FLOAD TASK_FS(fld)
-#elif defined(__riscv_flen) && __riscv_flen == 32
-#define TASK_FS(op) "  " #op " fs0, 64(sp)\n  " #op " fs1, 68(sp)\n  " #op " fs2, 72(sp)\n  " #op " fs3, 76(sp)\n" \
-  "  " #op " fs4, 80(sp)\n  " #op " fs5, 84(sp)\n  " #op " fs6, 88(sp)\n  " #op " fs7, 92(sp)\n" \
-  "  " #op " fs8, 96(sp)\n  " #op " fs9, 100(sp)\n  " #op " fs10, 104(sp)\n  " #op " fs11, 108(sp)\n"
-#define TASK_FRAME_BYTES 112
-#define TASK_FSAVE TASK_FS(fsw)
-#define TASK_FLOAD TASK_FS(flw)
-#else
-#define TASK_FRAME_BYTES 64
-#define TASK_FSAVE ""
-#define TASK_FLOAD ""
+
+#ifndef MMIO
+#define MMIO(a) (*(volatile uint32_t *)(uintptr_t)(a))
 #endif
-#define TASK_STR2(x) #x
-#define TASK_STR(x) TASK_STR2(x)
-#define TASK_FRAME TASK_STR(TASK_FRAME_BYTES)
-#define TASK_XS(op) "  " #op " ra, 0(sp)\n  " #op " s0, 4(sp)\n  " #op " s1, 8(sp)\n  " #op " s2, 12(sp)\n" \
-  "  " #op " s3, 16(sp)\n  " #op " s4, 20(sp)\n  " #op " s5, 24(sp)\n  " #op " s6, 28(sp)\n" \
-  "  " #op " s7, 32(sp)\n  " #op " s8, 36(sp)\n  " #op " s9, 40(sp)\n  " #op " s10, 44(sp)\n  " #op " s11, 48(sp)\n"
-/* Frame (from the saved sp up): ra, s0-s11, [fs0-fs11 from offset 64]. */
+
+/* ---- the timer */
+#if defined(OJAY_PLATFORM_ESP32C6)
+#define SYSTIMER 0x6000A000u
+#define SYSTIMER_CONF (SYSTIMER + 0x0u)
+#define SYSTIMER_UNIT0_OP (SYSTIMER + 0x4u)
+#define SYSTIMER_TARGET0_CONF (SYSTIMER + 0x34u)
+#define SYSTIMER_UNIT0_VALUE_HI (SYSTIMER + 0x40u)
+#define SYSTIMER_UNIT0_VALUE_LO (SYSTIMER + 0x44u)
+#define SYSTIMER_COMP0_LOAD (SYSTIMER + 0x50u)
+#define SYSTIMER_INT_ENA (SYSTIMER + 0x64u)
+#define SYSTIMER_INT_CLR (SYSTIMER + 0x6Cu)
+#define INTMTX_SYSTIMER_TARGET0_MAP 0x600100E4u /* interrupt source 57 */
+/* The CPU's interrupt controller (INTPRI; on this chip the timer's line is
+ * taken only when it is enabled there and in mie). */
+#define INTPRI 0x600C5000u
+#define INTPRI_ENABLE (INTPRI + 0x0u)
+#define INTPRI_TYPE (INTPRI + 0x4u)
+#define INTPRI_PRI(n) (INTPRI + 0xCu + 4u * (n))
+#define INTPRI_THRESH (INTPRI + 0x8Cu)
+#define TIMER_LINE 9u  /* the CPU interrupt the timer is routed to (one ESP-IDF leaves free) */
+#define TICKS_PER_MS 16000u
+static uint64_t timer_now(void) {
+  MMIO(SYSTIMER_UNIT0_OP) = 1u << 30;  /* UPDATE */
+  while (!(MMIO(SYSTIMER_UNIT0_OP) & (1u << 29))) {}  /* VALUE_VALID */
+  return (uint64_t)(MMIO(SYSTIMER_UNIT0_VALUE_HI) & 0xFFFFFu) << 32 | MMIO(SYSTIMER_UNIT0_VALUE_LO);
+}
+static void timer_slices(uint32_t ms) {
+  __asm__ volatile("csrc mie, %0" : : "r"(1u << TIMER_LINE));
+  MMIO(SYSTIMER_INT_ENA) &= ~1u;
+  MMIO(SYSTIMER_CONF) &= ~(1u << 24);  /* TARGET0_WORK_EN */
+  if (!ms) return;
+  MMIO(SYSTIMER_TARGET0_CONF) = 1u << 30 | (ms * TICKS_PER_MS);  /* period mode, unit 0 */
+  MMIO(SYSTIMER_COMP0_LOAD) = 1u;
+  MMIO(SYSTIMER_CONF) |= 1u << 24;
+  MMIO(SYSTIMER_INT_CLR) = 1u;
+  MMIO(SYSTIMER_INT_ENA) |= 1u;
+  MMIO(INTMTX_SYSTIMER_TARGET0_MAP) = TIMER_LINE;
+  MMIO(INTPRI_TYPE) &= ~(1u << TIMER_LINE);  /* level */
+  MMIO(INTPRI_PRI(TIMER_LINE)) = 3u;
+  MMIO(INTPRI_THRESH) = 1u;
+  MMIO(INTPRI_ENABLE) |= 1u << TIMER_LINE;
+  __asm__ volatile("csrs mie, %0" : : "r"(1u << TIMER_LINE));  /* (the line is enabled in mie too) */
+}
+static int timer_interrupt(uint32_t cause) {
+  if (cause != TIMER_LINE) return 0;
+  MMIO(SYSTIMER_INT_CLR) = 1u;
+  return 1;
+}
+static void interrupts_init(void) {  /* (none but the timer's, when on) */
+  MMIO(INTPRI_ENABLE) = 0;
+  __asm__ volatile("csrw mie, zero");
+}
+#else
+/* The CLINT of QEMU's virt machine (hart 0). */
+#define CLINT_MTIMECMP 0x02004000u
+#define CLINT_MTIME 0x0200BFF8u
+#define TICKS_PER_MS 10000u
+static uint32_t slice_ticks;
+static uint64_t timer_now(void) {
+  uint32_t hi, lo;
+  do {
+    hi = MMIO(CLINT_MTIME + 4u);
+    lo = MMIO(CLINT_MTIME);
+  } while (hi != MMIO(CLINT_MTIME + 4u));
+  return (uint64_t)hi << 32 | lo;
+}
+static void timer_compare(uint64_t at) {
+  MMIO(CLINT_MTIMECMP + 4u) = 0xFFFFFFFFu;  /* (no early match while the halves change) */
+  MMIO(CLINT_MTIMECMP) = (uint32_t)at;
+  MMIO(CLINT_MTIMECMP + 4u) = (uint32_t)(at >> 32);
+}
+static void timer_slices(uint32_t ms) {
+  __asm__ volatile("csrc mie, %0" : : "r"(1u << 7));  /* MTIE */
+  slice_ticks = ms * TICKS_PER_MS;
+  if (!ms) return;
+  timer_compare(timer_now() + slice_ticks);
+  __asm__ volatile("csrs mie, %0" : : "r"(1u << 7));
+}
+static int timer_interrupt(uint32_t cause) {
+  if (cause != 7u) return 0;  /* machine timer */
+  timer_compare(timer_now() + slice_ticks);
+  return 1;
+}
+static void interrupts_init(void) { __asm__ volatile("csrw mie, zero"); }
+#endif
+
+static uint64_t clock_base;
+static int clock_running;
+uint64_t __ojay_clock_ms(void) {
+  if (!clock_running) {
+    clock_running = 1;
+    clock_base = timer_now();
+  }
+  return (timer_now() - clock_base) / TICKS_PER_MS;
+}
+
+void __ojay_task_yield(void) {
+  if (switch_hook) __asm__ volatile("ecall" ::: "memory");
+}
+
+/* Before the first interrupt is enabled: none is (a bootloader may have left
+ * some on), then interrupts on in mstatus: only the timer's is ever enabled. */
+static void interrupts_start(void) {
+  static int started;
+  if (started) return;
+  started = 1;
+  interrupts_init();
+  __asm__ volatile("csrsi mstatus, 8" ::: "memory");  /* MIE */
+}
+
+void __ojay_threads_start(SwitchHook hook) {
+  interrupts_start();
+  switch_hook = hook;
+}
+
+void __ojay_set_time_slice(uint32_t ms) {
+  __ojay_clock_ms();
+  interrupts_start();
+  slice_ms = ms;
+  timer_slices(ms);
+}
+
+/* The frame (32-bit words from the saved stack pointer up): ra, t0-t6,
+ * a0-a7, s0-s11, mepc, the context pointer, 2 unused; with an FPU f0-f31
+ * (from byte 128) and fcsr after them. */
+#define FRAME_MEPC 28
+#define FRAME_CTX 29
+#if defined(__riscv_flen) && __riscv_flen == 64
+#define FRAME_BYTES 400
+#define FREG_BYTES 8
+#define FSTORE "fsd"
+#define FLOAD "fld"
+#elif defined(__riscv_flen) && __riscv_flen == 32
+#define FRAME_BYTES 272
+#define FREG_BYTES 4
+#define FSTORE "fsw"
+#define FLOAD "flw"
+#else
+#define FRAME_BYTES 128
+#endif
+
+/* The trap that switches threads (an ecall, or the timer's interrupt): the
+ * frame is saved, and this gives the stack pointer of the frame to return
+ * into. */
+void *__ojay_trap_switch(uint32_t *frame) {
+  uint32_t cause;
+  __asm__ volatile("csrr %0, mcause" : "=r"(cause));
+  if (cause & 0x80000000u) {  /* an interrupt */
+    if (!timer_interrupt(cause & 0x7FFFFFFFu) || !switch_hook || !slice_ms) return frame;
+    if (__ojay_preempt_lock) {
+      __ojay_preempt_pending = 1;
+      return frame;
+    }
+  } else {
+    frame[FRAME_MEPC] += 4;  /* (after the ecall) */
+    if (!switch_hook) return frame;
+  }
+  frame[FRAME_CTX] = &__ojay_context ? (uint32_t)(uintptr_t)__ojay_context : 0;
+  void *limit = 0;
+  uint32_t *next = (uint32_t *)switch_hook(frame, &limit);
+  if (&__ojay_context) __ojay_context = (void *)(uintptr_t)next[FRAME_CTX];
+  return next;
+}
+
+#define TRAP_STR2(x) #x
+#define TRAP_STR(x) TRAP_STR2(x)
+#define TRAP_X(op)                                                                                              \
+  "  " #op " ra, 0(sp)\n  " #op " t0, 4(sp)\n  " #op " t1, 8(sp)\n  " #op " t2, 12(sp)\n  " #op " t3, 16(sp)\n" \
+  "  " #op " t4, 20(sp)\n  " #op " t5, 24(sp)\n  " #op " t6, 28(sp)\n  " #op " a0, 32(sp)\n  " #op " a1, 36(sp)\n" \
+  "  " #op " a2, 40(sp)\n  " #op " a3, 44(sp)\n  " #op " a4, 48(sp)\n  " #op " a5, 52(sp)\n  " #op " a6, 56(sp)\n" \
+  "  " #op " a7, 60(sp)\n  " #op " s0, 64(sp)\n  " #op " s1, 68(sp)\n  " #op " s2, 72(sp)\n  " #op " s3, 76(sp)\n" \
+  "  " #op " s4, 80(sp)\n  " #op " s5, 84(sp)\n  " #op " s6, 88(sp)\n  " #op " s7, 92(sp)\n  " #op " s8, 96(sp)\n" \
+  "  " #op " s9, 100(sp)\n  " #op " s10, 104(sp)\n  " #op " s11, 108(sp)\n"
+#if defined(__riscv_flen)
+#define F1(op, n) "  " op " f" #n ", " TRAP_STR(128 + n * FREG_BYTES) "(sp)\n"
+#define TRAP_F(op)                                                                                        \
+  F1(op, 0) F1(op, 1) F1(op, 2) F1(op, 3) F1(op, 4) F1(op, 5) F1(op, 6) F1(op, 7) F1(op, 8) F1(op, 9)     \
+  F1(op, 10) F1(op, 11) F1(op, 12) F1(op, 13) F1(op, 14) F1(op, 15) F1(op, 16) F1(op, 17) F1(op, 18)     \
+  F1(op, 19) F1(op, 20) F1(op, 21) F1(op, 22) F1(op, 23) F1(op, 24) F1(op, 25) F1(op, 26) F1(op, 27)     \
+  F1(op, 28) F1(op, 29) F1(op, 30) F1(op, 31)
+#define FCSR_OFFSET TRAP_STR(128 + 32 * FREG_BYTES)
+#define TRAP_SAVE_F TRAP_F(FSTORE) "  csrr t0, fcsr\n  sw t0, " FCSR_OFFSET "(sp)\n"
+#define TRAP_LOAD_F TRAP_F(FLOAD) "  lw t0, " FCSR_OFFSET "(sp)\n  csrw fcsr, t0\n"
+#else
+#define TRAP_SAVE_F ""
+#define TRAP_LOAD_F ""
+#endif
 __asm__(
-    ".section .text.__ojay_stack_switch, \"ax\", @progbits\n"
-    ".global __ojay_stack_switch\n"
-    ".type __ojay_stack_switch, @function\n"
-    "__ojay_stack_switch:\n"
-    "  addi sp, sp, -" TASK_FRAME "\n"
-    TASK_XS(sw)
-    TASK_FSAVE
-    "  sw sp, 0(a0)\n"
-    "  mv sp, a1\n"
-    TASK_XS(lw)
-    TASK_FLOAD
-    "  addi sp, sp, " TASK_FRAME "\n"
-    "  ret\n"
-    "\n"
-    ".section .text.__ojay_task_trampoline, \"ax\", @progbits\n"
-    ".global __ojay_task_trampoline\n"
-    ".type __ojay_task_trampoline, @function\n"
-    "__ojay_task_trampoline:\n"
-    "  mv a0, s1\n"
-    "  jalr s0\n"
-    "  call __ojay_task_returned\n");
+    ".section .text.__ojay_switch_trap, \"ax\", @progbits\n"
+    ".global __ojay_switch_trap\n"
+    "__ojay_switch_trap:\n"
+    "  addi sp, sp, -" TRAP_STR(FRAME_BYTES) "\n"
+    TRAP_X(sw)
+    TRAP_SAVE_F
+    "  csrr t0, mepc\n"
+    "  sw t0, 112(sp)\n"
+    "  mv a0, sp\n"
+    "  call __ojay_trap_switch\n"
+    "  mv sp, a0\n"
+    "  lw t0, 112(sp)\n"
+    "  csrw mepc, t0\n"
+    "  li t0, 0x1880\n"               /* mret: to machine mode, interrupts on (MPP = M, MPIE) */
+    "  csrs mstatus, t0\n"
+    TRAP_LOAD_F
+    TRAP_X(lw)
+    "  addi sp, sp, " TRAP_STR(FRAME_BYTES) "\n"
+    "  mret\n");
 
 void *__ojay_task_stack_init(void *stack_top, void (*entry)(void *), void *arg) {
-  enum { WORDS = TASK_FRAME_BYTES / 4 };
+  enum { WORDS = FRAME_BYTES / 4 };
   uint32_t *sp = (uint32_t *)((uintptr_t)stack_top & ~(uintptr_t)15);
   sp -= WORDS;
   for (int i = 0; i < WORDS; ++i) sp[i] = 0;
-  sp[0] = (uint32_t)(uintptr_t)__ojay_task_trampoline; /* ra */
-  sp[1] = (uint32_t)(uintptr_t)entry;                  /* s0 */
-  sp[2] = (uint32_t)(uintptr_t)arg;                    /* s1 */
+  sp[0] = (uint32_t)(uintptr_t)__ojay_task_returned; /* ra */
+  sp[8] = (uint32_t)(uintptr_t)arg;                  /* a0 */
+  sp[FRAME_MEPC] = (uint32_t)(uintptr_t)entry;
   return sp;
 }
 #endif

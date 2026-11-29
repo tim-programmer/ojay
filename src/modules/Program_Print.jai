@@ -44,6 +44,7 @@ operator_to_string :: (op: u32) -> string #compiler {
         case .SHIFT_LEFT_EQUALS;  return "<<=";
         case .SHIFT_RIGHT_EQUALS; return ">>=";
         case .DEREFERENCE;     return ".*";
+        case .SPREAD;          return "..";
     }
     return "?";
 }
@@ -125,7 +126,9 @@ print_node :: (b: *String_Builder, node: *Code_Node, depth: int) #compiler {
                     }
                     append(b, "\"");
             }
-        case .IDENT;  append(b, (cast(*Code_Ident) node).name);
+        case .IDENT;
+            backtick(b, node);
+            append(b, (cast(*Code_Ident) node).name);
         case .UNARY_OPERATOR;
             u := cast(*Code_Unary_Operator) node;
             if u.operator_type == xx Operator_Type.DEREFERENCE {
@@ -195,19 +198,41 @@ print_node :: (b: *String_Builder, node: *Code_Node, depth: int) #compiler {
             append(b, "}");
         case .DECLARATION;
             d := cast(*Code_Declaration) node;
-            if d.flags & .USING  append(b, "using ");
-            append(b, d.name);
-            if d.type_inst {
-                append(b, ": ");
+            if !d.name.count && d.type_inst {  // an anonymous struct member
                 print_node(b, d.type_inst, depth);
-                if d.expression || d.flags & .UNINITIALIZED  append(b, ifx d.flags & .IS_CONSTANT then " : " else " = ");
-            } else {
-                append(b, ifx d.flags & .IS_CONSTANT then " :: " else " := ");
+                return;
             }
-            if d.flags & .UNINITIALIZED  append(b, "---");
-            else  print_node(b, d.expression, depth);
+            declaration_start(b, d);
+            append(b, d.name);
+            declaration_rest(b, d, d.expression != null, depth);
+            print_node(b, d.expression, depth);
+            if d.alignment {
+                append(b, " #align ");
+                print_node(b, d.alignment, depth);
+            }
             print_notes(b, d.notes);
             append(b, ";");
+        case .COMPOUND_DECLARATION;
+            c := cast(*Code_Compound_Declaration) node;
+            if !c.members.count  return;
+            first := c.members[0];
+            backtick(b, node);
+            declaration_start(b, first);
+            for c.members {
+                if it_index  append(b, ", ");
+                append(b, it.name);
+            }
+            declaration_rest(b, first, c.comma_separated_assignment != null, depth);
+            print_node(b, c.comma_separated_assignment, depth);
+            print_notes(b, first.notes);
+            append(b, ";");
+        case .COMMA_SEPARATED_ARGUMENTS;
+            for (cast(*Code_Comma_Separated_Arguments) node).arguments {
+                if it_index  append(b, ", ");
+                print_node(b, it, depth);
+            }
+        case .REMOVE;  print_to_builder(b, "remove %;", (cast(*Code_Remove) node).name);
+        case .ASM;     print_to_builder(b, "#asm {%}", (cast(*Code_Asm) node).text);
         case .IF;
             i := cast(*Code_If) node;
             if i.if_flags & .STATIC {
@@ -270,15 +295,21 @@ print_node :: (b: *String_Builder, node: *Code_Node, depth: int) #compiler {
             append(b, " ");
             print_statement(b, f.block, depth);
         case .RETURN;
+            backtick(b, node);
             append(b, "return");
             for (cast(*Code_Return) node).arguments_unsorted {
                 append(b, ifx it_index then ", " else " ");
                 print_node(b, it.expression, depth);
             }
             append(b, ";");
-        case .BREAK;     print_to_builder(b, "break%;", label_text((cast(*Code_Break_Continue) node).label));
-        case .CONTINUE;  print_to_builder(b, "continue%;", label_text((cast(*Code_Break_Continue) node).label));
+        case .BREAK;
+            backtick(b, node);
+            print_to_builder(b, "break%;", label_text((cast(*Code_Break_Continue) node).label));
+        case .CONTINUE;
+            backtick(b, node);
+            print_to_builder(b, "continue%;", label_text((cast(*Code_Break_Continue) node).label));
         case .DEFER;
+            backtick(b, node);
             append(b, "defer ");
             print_statement(b, (cast(*Code_Defer) node).statement, depth);
         case .CASE;
@@ -519,6 +550,30 @@ print_statement :: (b: *String_Builder, node: *Code_Node, depth: int) #compiler 
                 node.kind == .BINARY_OPERATOR || node.kind == .PROCEDURE_CALL || node.kind == .CAST ||
                 node.kind == .ARRAY_SUBSCRIPT || node.kind == .IF_EXPRESSION || node.kind == .DIRECTIVE)
         append(b, ";");
+}
+
+backtick :: (b: *String_Builder, node: *Code_Node) #compiler {
+    if node.node_flags & .BACKTICK  append(b, "`");
+}
+
+// What comes before a declaration's names: a backtick, #as, using.
+declaration_start :: (b: *String_Builder, d: *Code_Declaration) #compiler {
+    backtick(b, d);
+    if d.flags & .AS           append(b, "#as ");
+    if d.flags & .USING        append(b, "using ");
+}
+
+// What comes after a declaration's names, up to the value: the type and the
+// `:` / `=` / `::` / `:=` before the value (`---` when uninitialized).
+declaration_rest :: (b: *String_Builder, d: *Code_Declaration, has_value: bool, depth: int) #compiler {
+    if d.type_inst {
+        append(b, ": ");
+        print_node(b, d.type_inst, depth);
+        if has_value || d.flags & .UNINITIALIZED  append(b, ifx d.flags & .IS_CONSTANT then " : " else " = ");
+    } else {
+        append(b, ifx d.flags & .IS_CONSTANT then " :: " else " := ");
+    }
+    if d.flags & .UNINITIALIZED  append(b, "---");
 }
 
 label_text :: (label: string) -> string #compiler { return ifx label.count then tprint(" %", label) else ""; }

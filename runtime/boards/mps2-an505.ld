@@ -7,6 +7,7 @@ MEMORY
   RAM  (rwx) : ORIGIN = 0x38000000, LENGTH = 2M
 }
 STACK_SIZE = 64K;
+__ojay_core_clock_hz = 20000000;  /* the AN505 SYSCLK (QEMU: SysTick, the clock) */
 /* QEMU implements semihosting without a debugger attached. */
 __ojay_semihost_always = 1;
 INCLUDE cortexm-sections.ld

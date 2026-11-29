@@ -153,7 +153,9 @@ Board linker scripts in `runtime/boards/`:
 
 A custom board script defines the `CODE` and `RAM` memory regions and
 `STACK_SIZE`, then does `INCLUDE cortexm-sections.ld` (ARM) or
-`INCLUDE riscv-sections.ld` (RISC-V).
+`INCLUDE riscv-sections.ld` (RISC-V). A Cortex-M script also gives the core
+clock as `__ojay_core_clock_hz = <Hz>;` (SysTick counts it for the Thread
+module's clock; 48 MHz when it is missing).
 
 ESP32-C6 programs run entirely from SRAM. To boot one from flash with the
 ESP-IDF second-stage bootloader already on the chip, link with
@@ -264,7 +266,7 @@ Serial/JTAG port.
 * Generic RISC-V (`libojayrt_riscv32_ilp32f.a`, `libojayrt_riscv32_ilp32d.a`,
   for cores with an FPU): startup turns the FPU on (`mstatus.FS`, `fcsr`
   cleared), sets up the trap handler (faults are reported as on the
-  ESP32-C6) and the cooperative threads save the FP callee-saved registers.
+  ESP32-C6), and the threads' switches save the FP registers and `fcsr`.
   Semihosting carries the console (`:tt`), the arguments and the exit
   status, as under QEMU with `-semihosting-config enable=on`; without a
   debugger output goes to the program's `__ojay_console_write` (and stderr
@@ -664,9 +666,9 @@ Implemented:
   * Thread (all Jai, `src/modules/Thread.jai`): `Thread` (`proc`, `data`,
     `index`, `result`, `stack_size`), `thread_init` (also `stack_size`),
     `thread_start`, `thread_is_done` (waiting up to some milliseconds, -1:
-    until done), `thread_deinit`, `thread_yield`; `Mutex` (`init`, `lock`,
-    `unlock`, `destroy`), `Semaphore` (`init`, `signal`, `wait_for` with a
-    timeout, `destroy`); `atomic_add` (integers), `atomic_swap` and
+    until done), `thread_deinit`, `thread_yield`, `thread_set_time_slice`
+    (bare metal); `Mutex` (`init`, `lock`, `unlock`, `destroy`), `Semaphore`
+    (`init`, `signal`, `wait_for` with a timeout, `destroy`); `atomic_add` (integers), `atomic_swap` and
     `compare_and_swap` (integers and pointers), polymorphic over values of
     1, 2, 4 and 8 bytes: integers, enums and distinct types of them
     (`#modify` rejects other types). The runtime does them with the target's
@@ -675,25 +677,39 @@ Implemented:
     with its own temporary storage and `context.thread_index` (the main
     thread's is 0).
     * Linux: POSIX threads; the current context is a thread-local variable.
-    * Bare metal: cooperative threads on the one core. A thread runs until
-      it yields: `thread_yield`, or a wait in `thread_is_done`, `lock` or
-      `wait_for` (which yield until the thing happens). The threads take
-      turns in the order they were started, after the main thread. Each has
-      its own stack (`stack_size` bytes, default 4096, allocated by
+    * Bare metal: threads on the one core, cooperative unless the program
+      turns on time slicing. A thread runs until it yields: `thread_yield`,
+      or a wait in `thread_is_done`, `lock` or `wait_for` (which yield until
+      the thing happens). The threads take turns in the order they were
+      started, after the main thread. With `thread_set_time_slice(ms)` (an
+      ojay addition; on Linux it does nothing) a thread that runs `ms`
+      milliseconds without yielding is switched out for the next one, at any
+      instruction (`thread_set_time_slice(0)` turns it off again); the
+      heap, `print` / `write_string` and the module's own data are guarded
+      against that, and the program's shared data needs atomics, a `Mutex`
+      or a `Semaphore`, as with threads on an operating system. Each thread
+      has its own stack (`stack_size` bytes, default 4096, allocated by
       `thread_start` with the allocator `thread_init` was called with). Its
       lowest 256 bytes are a guard: on the Cortex-M33 the stack limit
       register stops the thread before it reaches them (a fault, exit status
       134), and a thread that wrote into them anyway (RISC-V) stops the
-      program at its next yield or when it ends. The runtime switches the stacks
-      (`__ojay_task_switch`: the callee-saved integer and FPU registers) and
-      the current context pointer with them, so a `push_context` stays in
-      effect across yields. There is no clock, so waits do not measure time:
-      a wait with a timeout gives up (false) as soon as a whole round of the
-      other threads changed nothing and they are all waiting too, and
-      without one that is a deadlock, which stops the program. 64-bit
-      atomics mask interrupts (these cores have no 64-bit exclusive access;
-      the narrower ones are lock-free);
-      `signal` may be called from an interrupt handler.
+      program at its next yield or when it ends. Every switch is an
+      exception (PendSV on Cortex-M; `ecall` or the timer's interrupt on
+      RISC-V), which saves all of the thread's registers (FPU ones too) and
+      the current context pointer on its stack, so a `push_context` stays in
+      effect across switches; a thread's stack also holds the frames of the
+      interrupts taken while it runs. The waits' timeouts are milliseconds of
+      the runtime's clock: SysTick at 1 kHz on Cortex-M (counting the core
+      clock, which the board script gives as `__ojay_core_clock_hz`: 48 MHz
+      on the MCX N947, 20 MHz on the MPS2 AN505; 48 MHz when a script does
+      not say), SYSTIMER on the ESP32-C6 and the CLINT's `mtime` on the
+      generic RISC-V runtimes (QEMU `virt`); the slices are SysTick's, the
+      ESP32-C6's SYSTIMER alarm 0 (CPU interrupt 9) and `mtimecmp`. A wait
+      without a timeout whose thread cannot be woken (every other thread
+      waits without a timeout too, and a whole round changed nothing) is a
+      deadlock, which stops the program. 64-bit atomics mask interrupts
+      (these cores have no 64-bit exclusive access; the narrower ones are
+      lock-free); `signal` may be called from an interrupt handler.
   * Compiler (all Jai, `src/modules/Compiler.jai`; compile time only):
     `Code_Node` and its node types, `compiler_get_nodes`, `compiler_get_code`,
     `get_children`, and the message loop (`get_current_workspace`,
@@ -1565,15 +1581,31 @@ add :: (a: $T, b: T) -> T #modify { if T == s16  T = s64; return true; } { retur
   `expression`, its notes), `#if` as a `Code_If` with the ojay flag
   `.STATIC` (its branches are `Code_Block`s, which open no scope there;
   `else #if` is an `else_block` holding the next `Code_If`), `Code_Using`
-  for `using x;` (`using x := ...;` is a `Code_Declaration` with `.USING`)
-  and `Code_Push_Context` (`context_expression`, `block`).
+  for `using x;` (`using x := ...;` is a `Code_Declaration` with `.USING`),
+  `Code_Push_Context` (`context_expression`, `block`),
+  `Code_Compound_Declaration` for declarations of several names (`a, b :=
+  1, 2;`, `q, r := divide(7, 2);`, `x, y: float;`: `members`, a
+  `Code_Declaration` per name with its own `type`, and
+  `comma_separated_assignment`, a `Code_Comma_Separated_Arguments` of the
+  values written; identifiers that name a member resolve to it), parallel
+  assignments (`a, b = b, a;`: a `Code_Binary_Operator` `=` whose `left`
+  and `right` are `Code_Comma_Separated_Arguments`), `..x` arguments (a
+  `Code_Unary_Operator` with `Operator_Type.SPREAD`, only as an argument),
+  `Code_Remove` (`remove it;`: `name`), `Code_Asm` (`#asm { ... }`: `text`,
+  the instructions as written) and backtick names (`` `x ``, `` `x := 1; ``,
+  `` `return ``, `` `break ``, `` `continue ``, `` `defer ``: the ojay
+  `node_flags` `.BACKTICK`). Struct members can be `Code_Declaration`s with
+  `.AS` (`#as`) and `alignment` (`#align N`), anonymous members (`union {
+  ... }`: a `Code_Declaration` without a name whose `type_inst` is the
+  `Code_Struct`), `Code_Compound_Declaration`s (`x, y: float;`) and
+  `Code_Directive`s `#place m;` (named `"place"`, `expression` the
+  `Code_Ident` `m`) and `#insert x;`.
   What the nodes do not show (`#foreign`'s library, `#modify`,
   `#program_export`, ...) `compiler_get_code` takes from the procedure or
-  struct the header was made from. The remaining syntax (declarations of
-  several names, parallel assignments, `..` arguments, `remove`, `#asm`,
-  backtick names, `#as` / `#place` / `#align` / `#insert` / anonymous struct
-  members) is a `Code_Node` of kind `.OTHER`, which `compiler_get_code`
-  gives back unchanged.
+  struct the header was made from. The few kinds of syntax without a node
+  type (polymorphic names `$T` / `$T/Constraint`, `#insert ->` generators)
+  are `Code_Node`s of kind `.OTHER`, which `compiler_get_code` gives back
+  unchanged.
   `get_children(node)` lists a node's children. The nodes are typechecked
   where the code was written: each has its `type` (constants their default
   type: `s64`, `float32`), and an identifier's `resolved_declaration` is the
@@ -1641,9 +1673,8 @@ add :: (a: $T, b: T) -> T #modify { if T == s16  T = s64; return true; } { retur
     `ALL_TARGET_CODE_BUILT` is an error.
 
   A loop that stops reading early leaves the rest to the compiler, which
-  then generates and writes the program as usual. Differences from Jai:
-  a program intercepts one workspace at a time; a message loop cannot be
-  `#run,host` (see *Compile-time execution*).
+  then generates and writes the program as usual. Difference from Jai: a
+  message loop cannot be `#run,host` (see *Compile-time execution*).
 * Workspaces: `compiler_create_workspace(name)` (in any compile-time code)
   makes another program, which `add_build_string(source, w)` and
   `add_build_file(path, w)` fill (a relative path is relative to the file
@@ -1675,9 +1706,18 @@ add :: (a: $T, b: T) -> T #modify { if T == s16  T = s64; return true; } { retur
   early (`compiler_end_intercept`) leaves the rest to the compiler, which
   finishes `w` after the current program, with what was added meanwhile.
   An error in `w` stops the compilation (reported with the place that made
-  `w`). One workspace is intercepted at a time; `w` cannot have a message
-  loop of its own then, and its build options must be set before its first
-  message.
+  `w`). `w` cannot have a message loop of its own then, and its build
+  options must be set before its first message.
+* Several workspaces can be intercepted at once: several made with
+  `compiler_create_workspace`, and with them the current one in a
+  `#run,stallable`. `compiler_wait_for_message()` then takes turns among
+  them, one message of each in the order `compiler_begin_intercept` named
+  them (`message.workspace` says whose), so their compilations go on side by
+  side and code added to one (`add_build_string(s, w)`) is compiled before
+  that one's next message. A workspace that gave its `.COMPLETE` gives no
+  more; once all of them have, `.COMPLETE` comes again, so a loop counts the
+  `.COMPLETE`s to know when to stop. `compiler_end_intercept(w)` takes one
+  out of the turns.
 
   ```jai
   #run {

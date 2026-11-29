@@ -179,7 +179,7 @@ class Checker : public InterpHost {
       intercepting_ = true;
       message_state_ = MessageState{};
     }
-    return compiler_next_message(loc);
+    return own_next_message(loc);
   }
   void external_finish() {
     if (!external_started_) {
@@ -1690,26 +1690,27 @@ class Checker : public InterpHost {
   std::vector<BuildSource> build_strings_;
   int build_string_count_ = 0;
 
-  int64_t other_intercepted_ = 0;  // a workspace this program made, whose messages it intercepts
+  // The workspaces this program made whose messages it intercepts (in the
+  // order compiler_begin_intercept named them), and those of them that gave
+  // their COMPLETE message.
+  std::vector<int64_t> intercepted_others_;
+  std::unordered_set<int64_t> others_complete_;
+  size_t next_source_ = 0;  // compiler_wait_for_message takes turns among the intercepted workspaces
   void compiler_intercept(int64_t w, bool on, SourceLoc loc) override {
     if (w == opts_.workspace) {
       if (on && !in_stallable_)
         fail(loc, "compiler_begin_intercept: only a top-level #run,stallable can intercept the compilation of the "
              "current workspace (a workspace made by compiler_create_workspace can be intercepted from any "
              "compile-time code)");
-      if (on && other_intercepted_)
-        fail(loc, "compiler_begin_intercept: workspace ", other_intercepted_, " is intercepted (one at a time; call "
-             "compiler_end_intercept first)");
       intercepting_ = on;
       return;
     }
-    if (on && (other_intercepted_ || intercepting_) && other_intercepted_ != w)
-      fail(loc, "compiler_begin_intercept: workspace ", other_intercepted_ ? other_intercepted_ : opts_.workspace,
-           " is intercepted (one at a time; call compiler_end_intercept first)");
+    auto it = std::find(intercepted_others_.begin(), intercepted_others_.end(), w);
+    if (on && it != intercepted_others_.end()) return;  // (already)
     std::string e = workspaces(loc).intercept(w, on);
     if (!e.empty()) fail(loc, e);
-    if (on) other_intercepted_ = w;
-    else if (other_intercepted_ == w) other_intercepted_ = 0;
+    if (on) intercepted_others_.push_back(w);
+    else if (it != intercepted_others_.end()) intercepted_others_.erase(it);
   }
 
   // The top-level declarations of the main program and its modules from
@@ -1805,15 +1806,37 @@ class Checker : public InterpHost {
     macros_ = std::move(saved_macros);
   }
 
+  // The next message of the intercepted workspaces: each in turn gives its
+  // next one (a workspace that gave COMPLETE gives no more); once all of
+  // them are complete, COMPLETE again.
   CompilerMessage compiler_next_message(SourceLoc loc) override {
-    if (other_intercepted_) {
-      CompilerMessage m = workspaces(loc).next_message(other_intercepted_, loc);
-      m.workspace = other_intercepted_;
-      return m;
-    }
-    if (!intercepting_)
+    std::vector<int64_t> sources;
+    if (intercepting_) sources.push_back(opts_.workspace);
+    sources.insert(sources.end(), intercepted_others_.begin(), intercepted_others_.end());
+    if (sources.empty())
       fail(loc, "compiler_wait_for_message: call compiler_begin_intercept(w) first (for the current workspace, in a "
            "top-level #run,stallable; or for a workspace made by compiler_create_workspace)");
+    auto complete = [&](int64_t w) {
+      return w == opts_.workspace ? message_state_.complete : others_complete_.count(w) > 0;
+    };
+    int64_t w = sources[0];
+    for (size_t i = 0; i < sources.size(); ++i) {
+      int64_t c = sources[(next_source_ + i) % sources.size()];
+      if (!complete(c)) {
+        w = c;
+        next_source_ = (next_source_ + i + 1) % sources.size();
+        break;
+      }
+    }
+    if (w == opts_.workspace) return own_next_message(loc);
+    CompilerMessage m = workspaces(loc).next_message(w, loc);
+    m.workspace = w;
+    if (m.kind == 5) others_complete_.insert(w);
+    return m;
+  }
+
+  // The next message of this workspace's own compilation.
+  CompilerMessage own_next_message(SourceLoc loc) {
     MessageState& st = message_state_;
     if (st.queue.empty()) {
       auto typechecked = [&](std::vector<Symbol*> decls) {
@@ -3677,7 +3700,8 @@ class Checker : public InterpHost {
                            "Code_Procedure_Header", "Code_Struct_Literal_Info", "Code_Array_Literal_Info",
                            "Code_Case", "Code_Directive", "Code_Directive_Insert", "Code_Directive_Assert",
                            "Code_Procedure_Body", "Code_Type_Instantiation", "Code_Enum", "Code_Using",
-                           "Code_Push_Context", "Message", "Message_Typechecked", "Message_Phase",
+                           "Code_Push_Context", "Code_Compound_Declaration", "Code_Comma_Separated_Arguments",
+                           "Code_Remove", "Code_Asm", "Message", "Message_Typechecked", "Message_Phase",
                            "Message_Import", "Message_File", "Message_Complete"}) {
       Found f = find(tn, loc);
       if (!f.sym || f.sym->kind != SymKind::Type) fail(loc, "internal error: module Compiler has no '", tn, "'");

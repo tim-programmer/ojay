@@ -1,0 +1,7 @@
+the spinner ran while main never yielded
+timed wait: false
+thread_is_done(spinner, 10): false
+thread_is_done(spinner, -1): true
+total 6000 (want 6000), atomic 6000, blocks checked 60
+consumed 50
+done

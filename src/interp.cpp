@@ -1087,12 +1087,12 @@ class Machine {
     NK_OTHER = 0, NK_LITERAL, NK_IDENT, NK_UNARY, NK_BINARY, NK_CALL, NK_CAST, NK_BLOCK, NK_DECLARATION, NK_IF,
     NK_WHILE, NK_FOR, NK_RETURN, NK_SUBSCRIPT, NK_IFX, NK_BREAK, NK_CONTINUE, NK_DEFER,
     NK_NOTE, NK_STRUCT, NK_PROCEDURE_HEADER, NK_CASE, NK_DIRECTIVE, NK_PROCEDURE_BODY, NK_TYPE_INST,
-    NK_ENUM, NK_USING, NK_PUSH_CONTEXT,
+    NK_ENUM, NK_USING, NK_PUSH_CONTEXT, NK_COMPOUND, NK_COMMA, NK_REMOVE, NK_ASM,
   };
   // Code_Type_Instantiation.inst_flags, Code_Declaration.flags, Code_Procedure_Header.procedure_flags.
   static constexpr u64 TI_POINTER = 1, TI_VIEW = 2, TI_FIXED = 4, TI_DYNAMIC = 8, TI_PROCEDURE = 0x10, TI_C_CALL = 0x20;
   static constexpr u64 DECL_CONSTANT = 1, DECL_UNINIT = 2, DECL_USING = 4, DECL_VARARGS = 8, DECL_BAKED = 0x10,
-                       DECL_AUTO_BAKED = 0x20;
+                       DECL_AUTO_BAKED = 0x20, DECL_AS = 0x40;
   static constexpr u64 PH_POLY = 1, PH_MACRO = 2, PH_FOREIGN = 4, PH_C_CALL = 8, PH_COMPILER = 0x10,
                        PH_SHORT_LAMBDA = 0x20;
   // Code_Struct.struct_flags, Code_Enum.enum_flags.
@@ -1101,7 +1101,8 @@ class Machine {
   static constexpr u64 TAG_STRUCT = 7, TAG_ARRAY = 8;
   // Code_If.if_flags, Code_Case.flags.
   static constexpr u64 IF_SWITCH = 1, IF_COMPLETE = 2, IF_STATIC = 4, CASE_THROUGH = 1;
-  static constexpr u64 OP_DEREF = 0x120;
+  static constexpr u64 OP_DEREF = 0x120, OP_SPREAD = 0x121;
+  static constexpr u64 NODE_BACKTICK = 1;  // Code_Node.node_flags
 
   Type* node_type(const char* name) { return in_.host.code_node_type(name); }
 
@@ -1294,6 +1295,14 @@ class Machine {
       u64 ap = args + i * (u64)sz(argt);
       std::memset(at(ap, sz(argt), loc), 0, (size_t)sz(argt));
       u64 x = expr_nodes(in[i].value, code, loc);
+      if (in[i].spread) {  // `..x`: a unary SPREAD
+        u64 u = new_node("Code_Unary_Operator", NK_UNARY, nullptr, code, in[i].value->loc);
+        Type* ut = node_type("Code_Unary_Operator");
+        put_u(u, ut, "operator_type", 4, OP_SPREAD, loc);
+        put_u(u, ut, "subexpression", ps_, x, loc);
+        put_u(u, node_type("Code_Node"), "type", ps_, get_u(x, node_type("Code_Node"), "type", ps_, loc), loc);
+        x = u;
+      }
       if (exprs) exprs->push_back(x);
       put_u(ap, argt, "expression", ps_, x, loc);
       if (!in[i].name.empty()) put_u(ap, argt, "name", ps_, ident_node(in[i].name, nullptr, code, in[i].name_loc), loc);
@@ -1312,7 +1321,12 @@ class Machine {
     for (i64 i = 0; i < n; ++i) {
       u64 ap = data + (u64)(i * sz(argt));
       Arg x;
-      x.value = need_expr(get_u(ap, argt, "expression", ps_, loc), loc, "Code_Argument.expression");
+      u64 ex = get_u(ap, argt, "expression", ps_, loc);
+      if (ex && is_spread(ex, loc)) {
+        x.spread = true;
+        ex = get_u(ex, node_type("Code_Unary_Operator"), "subexpression", ps_, loc);
+      }
+      x.value = need_expr(ex, loc, "Code_Argument.expression");
       u64 nm = get_u(ap, argt, "name", ps_, loc);
       if (nm) {
         x.name = get_str(nm, node_type("Code_Ident"), "name", loc);
@@ -1323,6 +1337,15 @@ class Machine {
     }
     return out;
   }
+  // Whether node a is `..x` (a Code_Unary_Operator SPREAD).
+  bool is_spread(u64 a, SourceLoc loc) {
+    return read_node(a, loc).kind == NK_UNARY &&
+           get_u(a, node_type("Code_Unary_Operator"), "operator_type", 4, loc) == OP_SPREAD;
+  }
+  void set_node_flags(u64 a, u64 flags, SourceLoc loc) {
+    if (flags) put_u(a, node_type("Code_Node"), "node_flags", 4, get_u(a, node_type("Code_Node"), "node_flags", 4, loc) | flags, loc);
+  }
+  bool backtick(u64 a, SourceLoc loc) { return get_u(a, node_type("Code_Node"), "node_flags", 4, loc) & NODE_BACKTICK; }
   // The node pointers of `[] *Code_Node` member f of the struct at a.
   std::vector<u64> get_node_view(u64 a, Type* t, const char* f, SourceLoc loc) {
     u64 p = a + (u64)field(t, f);
@@ -1568,8 +1591,10 @@ class Machine {
       }
       case NK::Ident: {
         auto* id = static_cast<const Ident*>(e);
-        if (id->backtick || id->poly || id->constraint) break;
-        return ident_node(id->name, e, code, loc);
+        if (id->poly || id->constraint) break;
+        u64 a = ident_node(id->name, e, code, loc);
+        set_node_flags(a, id->backtick ? NODE_BACKTICK : 0, loc);
+        return a;
       }
       case NK::Unary: {
         auto* u = static_cast<const Unary*>(e);
@@ -1607,9 +1632,6 @@ class Machine {
       }
       case NK::Call: {
         auto* c = static_cast<const Call*>(e);
-        bool plain = true;
-        for (const Arg& x : c->args) plain = plain && !x.spread;
-        if (!plain) break;
         u64 a = new_node("Code_Procedure_Call", NK_CALL, e, code, loc);
         Type* t = node_type("Code_Procedure_Call");
         put_u(a, t, "procedure_expression", ps_, expr_nodes(c->callee, code, loc), loc);
@@ -1620,8 +1642,6 @@ class Machine {
       }
       case NK::StructLit: {
         auto* sl = static_cast<const StructLit*>(e);
-        for (const Arg& x : sl->args)
-          if (x.spread) return new_node("Code_Node", NK_OTHER, e, code, loc);
         u64 a = new_node("Code_Literal", NK_LITERAL, e, code, loc);
         Type* t = node_type("Code_Literal");
         put_u(a, t, "value_type", 4, TAG_STRUCT, loc);
@@ -1720,21 +1740,20 @@ class Machine {
       case NK::ExprStmt: return expr_nodes(static_cast<const ExprStmt*>(s)->expr, code, loc);
       case NK::Decl: {
         auto* d = static_cast<const Decl*>(s);
-        if (d->names.size() != 1 || d->names[0].name.empty() || d->values.size() > 1 || d->backtick ||
-            d->is_vararg || d->is_baked || d->auto_bake || d->add_context || d->is_as || d->insert ||
-            !d->place_name.empty() || d->align)
-          break;
+        if (d->is_vararg || d->is_baked || d->auto_bake) break;  // (parameters: param_node)
+        if (!d->place_name.empty()) {  // struct member `#place m;`
+          u64 a = directive_node("place", s, ident_node(d->place_name, nullptr, code, s->loc), code, loc);
+          return a;
+        }
+        if (d->insert)  // struct member `#insert x;`
+          return directive_node("insert", s, expr_nodes(d->insert, code, loc), code, loc);
+        if (d->names.size() != 1 || d->values.size() > 1) return compound_node(d, code, loc);
         u64 a = new_node("Code_Declaration", NK_DECLARATION, s, code, loc);
         if (const Node* c = checked_twin(s))  // the identifiers after it that name it resolve to this node
           for (Symbol* sym : static_cast<const Decl*>(c)->syms)
             if (sym) decl_nodes_[sym] = a;
-        Type* t = node_type("Code_Declaration");
-        put_str(a, t, "name", d->names[0].name, loc);
-        put_u(a, t, "type_inst", ps_, expr_nodes(d->type_expr, code, loc), loc);
-        if (!d->values.empty()) put_u(a, t, "expression", ps_, expr_nodes(d->values[0], code, loc), loc);
-        put_u(a, t, "flags", 4, (d->is_const ? DECL_CONSTANT : 0) | (d->uninit ? DECL_UNINIT : 0) |
-              (d->is_using ? DECL_USING : 0), loc);
-        put_notes(a, t, "notes", d->notes, loc);
+        decl_fields(a, d, d->type_expr, code, loc);
+        if (!d->values.empty()) put_u(a, node_type("Code_Declaration"), "expression", ps_, expr_nodes(d->values[0], code, loc), loc);
         return a;
       }
       case NK::StaticIf: {
@@ -1767,7 +1786,6 @@ class Machine {
       }
       case NK::Assign: {
         auto* as = static_cast<const Assign*>(s);
-        if (as->lhs.size() != 1 || as->rhs.size() != 1) break;
         size_t n;
         const auto* table = assign_table(&n);
         u64 op = 0;
@@ -1777,8 +1795,10 @@ class Machine {
         u64 a = new_node("Code_Binary_Operator", NK_BINARY, s, code, loc);
         Type* t = node_type("Code_Binary_Operator");
         put_u(a, t, "operator_type", 4, op, loc);
-        put_u(a, t, "left", ps_, expr_nodes(as->lhs[0], code, loc), loc);
-        put_u(a, t, "right", ps_, expr_nodes(as->rhs[0], code, loc), loc);
+        bool parallel = as->lhs.size() != 1 || as->rhs.size() != 1;  // `a, b = b, a;`: lists on both sides
+        put_u(a, t, "left", ps_, parallel ? comma_node(as->lhs, code, s->loc, loc) : expr_nodes(as->lhs[0], code, loc), loc);
+        put_u(a, t, "right", ps_, parallel ? comma_node(as->rhs, code, as->rhs.empty() ? s->loc : as->rhs[0]->loc, loc)
+                                           : expr_nodes(as->rhs[0], code, loc), loc);
         return a;
       }
       case NK::If: {
@@ -1853,8 +1873,8 @@ class Machine {
       }
       case NK::Return: {
         auto* r = static_cast<const Return*>(s);
-        if (r->backtick) break;
         u64 a = new_node("Code_Return", NK_RETURN, s, code, loc);
+        set_node_flags(a, r->backtick ? NODE_BACKTICK : 0, loc);
         Type* t = node_type("Code_Return");
         Type* argt = node_type("Code_Argument");
         u64 args = r->values.empty() ? 0 : heap_alloc((i64)r->values.size() * sz(argt), loc, al(argt));
@@ -1870,22 +1890,81 @@ class Machine {
       }
       case NK::Break: case NK::Continue: {
         auto* bc = static_cast<const BreakContinue*>(s);
-        if (bc->backtick) break;
         u64 a = new_node("Code_Break_Continue", s->kind == NK::Break ? NK_BREAK : NK_CONTINUE, s, code, loc);
+        set_node_flags(a, bc->backtick ? NODE_BACKTICK : 0, loc);
         put_str(a, node_type("Code_Break_Continue"), "label", bc->label, loc);
         return a;
       }
       case NK::Defer: {
         auto* d = static_cast<const Defer*>(s);
-        if (d->backtick) break;
         u64 a = new_node("Code_Defer", NK_DEFER, s, code, loc);
+        set_node_flags(a, d->backtick ? NODE_BACKTICK : 0, loc);
         put_u(a, node_type("Code_Defer"), "statement", ps_, stmt_nodes(d->body, code, loc), loc);
+        return a;
+      }
+      case NK::Remove: {
+        u64 a = new_node("Code_Remove", NK_REMOVE, s, code, loc);
+        put_str(a, node_type("Code_Remove"), "name", static_cast<const Remove*>(s)->name, loc);
+        return a;
+      }
+      case NK::Asm: {
+        u64 a = new_node("Code_Asm", NK_ASM, s, code, loc);
+        put_str(a, node_type("Code_Asm"), "text", static_cast<const AsmStmt*>(s)->text, loc);
         return a;
       }
       default:
         break;
     }
     return new_node("Code_Node", NK_OTHER, s, code, loc);
+  }
+
+  // The parts of a Code_Declaration a declaration's names share: name (of
+  // the first), type_inst, flags, notes, alignment, node_flags.
+  void decl_fields(u64 a, const Decl* d, const Expr* type_expr, int64_t code, SourceLoc loc) {
+    Type* t = node_type("Code_Declaration");
+    put_str(a, t, "name", d->names.empty() ? std::string() : d->names[0].name, loc);
+    put_u(a, t, "type_inst", ps_, expr_nodes(type_expr, code, loc), loc);
+    put_u(a, t, "flags", 4, (d->is_const ? DECL_CONSTANT : 0) | (d->uninit ? DECL_UNINIT : 0) |
+          (d->is_using ? DECL_USING : 0) | (d->is_as ? DECL_AS : 0), loc);
+    put_notes(a, t, "notes", d->notes, loc);
+    put_u(a, t, "alignment", ps_, expr_nodes(d->align, code, loc), loc);
+    set_node_flags(a, d->backtick ? NODE_BACKTICK : 0, loc);
+  }
+
+  // A declaration of several names (or of one name with several values) as
+  // a Code_Compound_Declaration: a Code_Declaration per name, and the values.
+  u64 compound_node(const Decl* d, int64_t code, SourceLoc loc) {
+    u64 a = new_node("Code_Compound_Declaration", NK_COMPOUND, d, code, loc);
+    Type* base = node_type("Code_Node");
+    put_u(a, base, "type", ps_, 0, loc);  // (a statement)
+    set_node_flags(a, d->backtick ? NODE_BACKTICK : 0, loc);
+    const Node* c = checked_twin(d);
+    const Decl* cd = c && c->kind == NK::Decl ? static_cast<const Decl*>(c) : nullptr;
+    std::vector<u64> members;
+    for (size_t i = 0; i < d->names.size(); ++i) {
+      u64 m = new_node("Code_Declaration", NK_DECLARATION, nullptr, code, d->names[i].loc);
+      decl_fields(m, d, d->type_expr, code, loc);
+      put_str(m, node_type("Code_Declaration"), "name", d->names[i].name, loc);
+      if (cd && i < cd->syms.size() && cd->syms[i]) {
+        decl_nodes_[cd->syms[i]] = m;
+        if (Type* st = reported_type(cd->syms[i]->type)) put_u(m, base, "type", ps_, in_.type_id(st), loc);
+      }
+      members.push_back(m);
+    }
+    put_node_view(a, node_type("Code_Compound_Declaration"), "members", members, loc);
+    if (!d->values.empty())
+      put_u(a, node_type("Code_Compound_Declaration"), "comma_separated_assignment", ps_,
+            comma_node(d->values, code, d->values[0]->loc, loc), loc);
+    return a;
+  }
+
+  // Expressions as a Code_Comma_Separated_Arguments.
+  u64 comma_node(const std::vector<Expr*>& exprs, int64_t code, SourceLoc at, SourceLoc loc) {
+    u64 a = new_node("Code_Comma_Separated_Arguments", NK_COMMA, nullptr, code, at);
+    std::vector<u64> xs;
+    for (const Expr* x : exprs) xs.push_back(expr_nodes(x, code, loc));
+    put_node_view(a, node_type("Code_Comma_Separated_Arguments"), "arguments", xs, loc);
+    return a;
   }
 
   Val code_to_nodes(int64_t code, SourceLoc loc) {
@@ -1917,7 +1996,7 @@ class Machine {
     } else {
       n.loc = loc;
     }
-    if (n.kind > NK_PUSH_CONTEXT) err(loc, "compiler_get_code: a Code_Node has kind ", n.kind, ", which is not a Code_Node.Kind");
+    if (n.kind > NK_ASM) err(loc, "compiler_get_code: a Code_Node has kind ", n.kind, ", which is not a Code_Node.Kind");
     return n;
   }
   AstContext& ast() { return in_.host.ast_context(); }
@@ -1970,7 +2049,9 @@ class Machine {
       case NK_IDENT: {
         std::string name = get_str(a, node_type("Code_Ident"), "name", loc);
         if (name.empty()) err(loc, "compiler_get_code: a Code_Ident without a name");
-        return ast().make<Ident>(l, name);
+        auto* id = ast().make<Ident>(l, name);
+        id->backtick = backtick(a, loc);
+        return id;
       }
       case NK_UNARY: {
         Type* t = node_type("Code_Unary_Operator");
@@ -1981,6 +2062,8 @@ class Machine {
           case '-': u = UnOp::Neg; break; case '+': u = UnOp::Plus; break; case '!': u = UnOp::Not; break;
           case '~': u = UnOp::BitNot; break; case '*': u = UnOp::AddrOf; break;
           case OP_DEREF: u = UnOp::Deref; break;
+          case OP_SPREAD: err(loc, "compiler_get_code: `..` (operator SPREAD) is only allowed as an argument (a "
+                              "Code_Argument's expression)");
           default: err(loc, "compiler_get_code: unary operator ", op, " is not one ojay knows");
         }
         return ast().make<Unary>(l, u, x);
@@ -2036,6 +2119,9 @@ class Machine {
       case NK_STRUCT: return struct_from_node(a, n, loc);
       case NK_ENUM: return enum_from_node(a, n, loc);
       case NK_PROCEDURE_BODY: err(loc, "compiler_get_code: a Code_Procedure_Body outside a Code_Procedure_Header (body_or_null)");
+      case NK_COMMA:
+        err(loc, "compiler_get_code: a Code_Comma_Separated_Arguments outside a parallel assignment or a "
+            "Code_Compound_Declaration");
       default:
         err(loc, "compiler_get_code: a statement node (kind ", n.kind, ") where an expression is needed");
     }
@@ -2088,12 +2174,13 @@ class Machine {
     if (n.kind == NK_BLOCK || n.kind == NK_DECLARATION || n.kind == NK_IF || n.kind == NK_WHILE ||
         n.kind == NK_FOR || n.kind == NK_RETURN || n.kind == NK_BREAK || n.kind == NK_CONTINUE ||
         n.kind == NK_DEFER || n.kind == NK_CASE || n.kind == NK_USING || n.kind == NK_PUSH_CONTEXT ||
+        n.kind == NK_COMPOUND || n.kind == NK_REMOVE || n.kind == NK_ASM ||
         (n.kind == NK_OTHER && n.src && n.src->kind >= NK::Block))
       return true;
     if (n.kind == NK_DIRECTIVE) {
       if (n.src && n.src->kind == NK::Insert) return true;
       std::string name = get_str(a, node_type("Code_Directive"), "name", SourceLoc{});
-      return name == "assert" || (name == "insert" && insert_has_options(a));
+      return name == "assert" || name == "place" || (name == "insert" && insert_has_options(a));
     }
     if (n.kind == NK_BINARY) {  // an assignment is a statement
       u64 op = get_u(a, node_type("Code_Binary_Operator"), "operator_type", 4, SourceLoc{});
@@ -2277,6 +2364,14 @@ class Machine {
     if (read_node(b, loc).kind != NK_BLOCK) err(loc, "compiler_get_code: ", what, " must be a Code_Block");
     for (u64 x : get_node_view(b, node_type("Code_Block"), "statements", loc)) {
       Stmt* s = node_stmt(x, loc);
+      if (s && s->kind == NK::Insert) {  // a struct member `#insert x;`
+        auto* ins = static_cast<Insert*>(s);
+        if (ins->remove_code || ins->break_code || ins->continue_code)
+          err(loc, "compiler_get_code: a struct member #insert with options (remove, break, continue)");
+        auto* d = ast().make<Decl>(s->loc);
+        d->insert = ins->operand;
+        s = d;
+      }
       if (!s || s->kind != NK::Decl) err(loc, "compiler_get_code: ", what, " must hold only declarations");
       out.push_back(static_cast<Decl*>(s));
     }
@@ -2391,20 +2486,52 @@ class Machine {
         Type* t = node_type("Code_Declaration");
         auto* d = ast().make<Decl>(l);
         std::string name = get_str(a, t, "name", loc);
-        if (name.empty()) err(loc, "compiler_get_code: a Code_Declaration without a name");
-        d->names.push_back(DeclName{name, l});
-        u64 flags = get_u(a, t, "flags", 4, loc);
-        d->is_const = flags & DECL_CONSTANT;
-        d->uninit = flags & DECL_UNINIT;
-        d->is_using = flags & DECL_USING;
-        if (d->is_using && d->is_const) err(loc, "compiler_get_code: a Code_Declaration with both IS_CONSTANT and USING");
-        d->notes = get_notes(a, t, "notes", loc);
         u64 ti = get_u(a, t, "type_inst", ps_, loc), ex = get_u(a, t, "expression", ps_, loc);
+        if (name.empty() && !(ti && read_node(ti, loc).kind == NK_STRUCT && !ex))
+          err(loc, "compiler_get_code: a Code_Declaration without a name (only an anonymous struct member, whose "
+              "type_inst is a Code_Struct, has none)");
+        d->names.push_back(DeclName{name, l});
+        decl_flags(d, a, loc);
         if (ti) d->type_expr = node_expr(ti, loc);
         if (ex) d->values.push_back(node_expr(ex, loc));
         if (!ti && !ex) err(loc, "compiler_get_code: a Code_Declaration needs a type_inst or an expression");
         return d;
       }
+      case NK_COMPOUND: {
+        Type* t = node_type("Code_Compound_Declaration");
+        Type* dt = node_type("Code_Declaration");
+        auto* d = ast().make<Decl>(l);
+        std::vector<u64> members = get_node_view(a, t, "members", loc);
+        if (members.empty()) err(loc, "compiler_get_code: a Code_Compound_Declaration without members");
+        for (u64 m : members) {
+          if (!m || read_node(m, loc).kind != NK_DECLARATION)
+            err(loc, "compiler_get_code: Code_Compound_Declaration.members must be Code_Declarations");
+          std::string name = get_str(m, dt, "name", loc);
+          if (name.empty()) err(loc, "compiler_get_code: a member of a Code_Compound_Declaration without a name");
+          d->names.push_back(DeclName{name, read_node(m, loc).loc});
+        }
+        decl_flags(d, members[0], loc);  // (the first member's: the members share them)
+        d->backtick = d->backtick || backtick(a, loc);
+        if (u64 ti = get_u(members[0], dt, "type_inst", ps_, loc)) d->type_expr = node_expr(ti, loc);
+        if (u64 csa = get_u(a, t, "comma_separated_assignment", ps_, loc)) {
+          d->values = comma_exprs(csa, loc);
+        } else {  // (or each member's expression)
+          for (u64 m : members)
+            if (u64 ex = get_u(m, dt, "expression", ps_, loc)) d->values.push_back(node_expr(ex, loc));
+          if (!d->values.empty() && d->values.size() != members.size())
+            err(loc, "compiler_get_code: some members of a Code_Compound_Declaration have an expression and some do not");
+        }
+        if (!d->type_expr && d->values.empty())
+          err(loc, "compiler_get_code: a Code_Compound_Declaration needs a type_inst (its first member's) or values");
+        return d;
+      }
+      case NK_REMOVE: {
+        std::string name = get_str(a, node_type("Code_Remove"), "name", loc);
+        if (name.empty()) err(loc, "compiler_get_code: a Code_Remove without a name");
+        return ast().make<Remove>(l, name);
+      }
+      case NK_ASM:
+        return ast().make<AsmStmt>(l, get_str(a, node_type("Code_Asm"), "text", loc), l);
       case NK_BINARY: {
         Type* t = node_type("Code_Binary_Operator");
         u64 op = get_u(a, t, "operator_type", 4, loc);
@@ -2413,8 +2540,12 @@ class Machine {
         for (size_t i = 0; i < cnt; ++i)
           if (table[i].first == op) {
             auto* as = ast().make<Assign>(l, table[i].second);
-            as->lhs.push_back(need_expr(get_u(a, t, "left", ps_, loc), loc, "the left side of an assignment"));
-            as->rhs.push_back(need_expr(get_u(a, t, "right", ps_, loc), loc, "the right side of an assignment"));
+            u64 left = get_u(a, t, "left", ps_, loc), right = get_u(a, t, "right", ps_, loc);
+            if (left && read_node(left, loc).kind == NK_COMMA) as->lhs = comma_exprs(left, loc);  // `a, b = ...`
+            else as->lhs.push_back(need_expr(left, loc, "the left side of an assignment"));
+            if (right && read_node(right, loc).kind == NK_COMMA) as->rhs = comma_exprs(right, loc);
+            else as->rhs.push_back(need_expr(right, loc, "the right side of an assignment"));
+            if (as->lhs.empty() || as->rhs.empty()) err(loc, "compiler_get_code: an assignment with an empty side");
             return as;
           }
         break;
@@ -2468,6 +2599,7 @@ class Machine {
         Type* t = node_type("Code_Return");
         Type* argt = node_type("Code_Argument");
         auto* r = ast().make<Return>(l);
+        r->backtick = backtick(a, loc);
         u64 p = a + (u64)field(t, "arguments_unsorted");
         i64 cnt = (i64)load_u(at(p, 8, loc), 8);
         u64 data = load_u(at(p + 8, ps_, loc), ps_);
@@ -2476,17 +2608,32 @@ class Machine {
                                         "Code_Argument.expression"));
         return r;
       }
-      case NK_BREAK: case NK_CONTINUE:
-        return ast().make<BreakContinue>(n.kind == NK_BREAK ? NK::Break : NK::Continue, l,
-                                         get_str(a, node_type("Code_Break_Continue"), "label", loc));
+      case NK_BREAK: case NK_CONTINUE: {
+        auto* bc = ast().make<BreakContinue>(n.kind == NK_BREAK ? NK::Break : NK::Continue, l,
+                                             get_str(a, node_type("Code_Break_Continue"), "label", loc));
+        bc->backtick = backtick(a, loc);
+        return bc;
+      }
       case NK_DEFER: {
         Stmt* body = node_stmt(get_u(a, node_type("Code_Defer"), "statement", ps_, loc), loc);
         if (!body) err(loc, "compiler_get_code: Code_Defer.statement is null");
-        return ast().make<Defer>(l, body);
+        auto* d = ast().make<Defer>(l, body);
+        d->backtick = backtick(a, loc);
+        return d;
       }
       case NK_DIRECTIVE: {
         Type* t = node_type("Code_Directive");
-        if (get_str(a, t, "name", loc) != "insert") break;
+        std::string dname = get_str(a, t, "name", loc);
+        if (dname == "place") {  // a struct member `#place m;`
+          u64 x = get_u(a, t, "expression", ps_, loc);
+          if (!x || read_node(x, loc).kind != NK_IDENT)
+            err(loc, "compiler_get_code: the expression of #place must be a Code_Ident (the member)");
+          auto* d = ast().make<Decl>(l);
+          d->place_name = get_str(x, node_type("Code_Ident"), "name", loc);
+          if (d->place_name.empty()) err(loc, "compiler_get_code: #place's Code_Ident has no name");
+          return d;
+        }
+        if (dname != "insert") break;
         auto* ins = ast().make<Insert>(l, need_expr(get_u(a, t, "expression", ps_, loc), loc, "#insert's expression"));
         Type* it = node_type("Code_Directive_Insert");
         ins->remove_code = option_block(get_u(a, it, "remove_block", ps_, loc), "remove", loc);
@@ -2515,6 +2662,29 @@ class Machine {
         break;
     }
     return ast().make<ExprStmt>(l, node_expr(a, loc));
+  }
+
+  // A Code_Declaration's flags, notes, alignment and backtick, on d.
+  void decl_flags(Decl* d, u64 a, SourceLoc loc) {
+    Type* t = node_type("Code_Declaration");
+    u64 flags = get_u(a, t, "flags", 4, loc);
+    d->is_const = flags & DECL_CONSTANT;
+    d->uninit = flags & DECL_UNINIT;
+    d->is_using = flags & DECL_USING;
+    d->is_as = flags & DECL_AS;
+    if (d->is_using && d->is_const) err(loc, "compiler_get_code: a Code_Declaration with both IS_CONSTANT and USING");
+    d->notes = get_notes(a, t, "notes", loc);
+    if (u64 al = get_u(a, t, "alignment", ps_, loc)) d->align = node_expr(al, loc);
+    d->backtick = backtick(a, loc);
+  }
+  // The expressions of a Code_Comma_Separated_Arguments.
+  std::vector<Expr*> comma_exprs(u64 a, SourceLoc loc) {
+    if (read_node(a, loc).kind != NK_COMMA) return {node_expr(a, loc)};
+    std::vector<Expr*> out;
+    for (u64 x : get_node_view(a, node_type("Code_Comma_Separated_Arguments"), "arguments", loc))
+      out.push_back(need_expr(x, loc, "a Code_Comma_Separated_Arguments argument"));
+    if (out.empty()) err(loc, "compiler_get_code: a Code_Comma_Separated_Arguments without arguments");
+    return out;
   }
 
   Val nodes_to_code(u64 root, SourceLoc loc) {

@@ -4,12 +4,14 @@
 // storage and thread_index.
 //
 // On Linux the threads are POSIX threads (through the C library). On bare
-// metal (OS == .NONE) they are cooperative tasks on the one core: a thread
-// runs until it yields (thread_yield, or waiting in thread_is_done, lock or
-// wait_for), and the others take turns in the order they were started. Each
-// has a stack of its own (Thread.stack_size bytes, from the allocator
-// thread_init was called with); the runtime switches stacks and the current
-// context with them.
+// metal (OS == .NONE) they are tasks on the one core, cooperative unless the
+// program turns on time slicing (thread_set_time_slice): a thread runs until
+// it yields (thread_yield, or waiting in thread_is_done, lock or wait_for),
+// or with time slicing until its slice is over, and the others take turns in
+// the order they were started. Each has a stack of its own
+// (Thread.stack_size bytes, from the allocator thread_init was called with);
+// the runtime switches stacks and the current context with them. The waits'
+// timeouts are measured with the runtime's clock (milliseconds).
 
 #import "Basic";
 
@@ -52,7 +54,7 @@ Thread :: struct {
     next: *Thread;            // the next one in the run ring
     started: bool;
     done: bool;
-    waiting: bool;            // in thread_is_done, lock or wait_for
+    waiting: bool;            // in thread_is_done, lock or wait_for without a timeout
 }
 
 }
@@ -174,6 +176,9 @@ thread_deinit :: (thread: *Thread) {
 // Lets other threads run (sched_yield).
 thread_yield :: () { sched_yield(); }
 
+// Bare metal only: Linux threads are always preemptive (this does nothing).
+thread_set_time_slice :: (milliseconds: s32) {}
+
 // ------------------------------------------------------------------ mutexes and semaphores
 
 Mutex :: struct {
@@ -202,7 +207,7 @@ wait_for :: (s: *Semaphore, milliseconds: s32 = -1) -> bool {
 } else {
 
 // Adds the thread to the run ring; it first runs when the running thread
-// next yields.
+// next yields (or its time slice is over).
 thread_start :: (thread: *Thread) {
     assert(!thread.started, "thread_start: the thread was started already");
     assert(thread.stack_size >= 1024, "thread_start: the stack size is too small (at least 1024 bytes)");
@@ -213,20 +218,22 @@ thread_start :: (thread: *Thread) {
     for i: 0..STACK_GUARD / 4 - 1  guard[i] = STACK_CANARY;
     thread.saved_sp = __ojay_task_stack_init(thread.stack + thread.stack_size, thread_entry, thread);
     thread.started = true;
+    __ojay_preempt_off();
     last := current;  // (the ring's end: the threads run in the order they were started)
     while last.next != current  last = last.next;
     thread.next = current;
     last.next = thread;
-    events += 1;
+    __ojay_preempt_on();
+    atomic_add(*events, 1);
 }
 
 // Whether the thread has finished, letting the others run first. With
-// milliseconds != 0 it waits until the thread finishes. Bare metal has no
-// clock here, so the time is not measured: the wait ends early (false) when
-// no thread can make progress, and with -1 that is an error (a deadlock).
+// milliseconds != 0 it waits until the thread finishes, up to that many
+// milliseconds (-1: as long as it takes; when no thread can make progress,
+// that is an error: a deadlock).
 thread_is_done :: (thread: *Thread, milliseconds: s32 = 0) -> bool {
     if !thread.started  return false;
-    return wait_until(thread_finished, thread, milliseconds, "thread_is_done");
+    return wait_until(thread_finished, thread, deadline_after(milliseconds), "thread_is_done");
 }
 
 // Waits for the thread (if it was started) and frees what it holds.
@@ -240,27 +247,33 @@ thread_deinit :: (thread: *Thread) {
 // Lets the other threads run (each once, in turn) before returning.
 thread_yield :: () {
     if !current || current.next == current  return;
-    from := current;
-    if from != *main_thread  check_stack(from);
-    current = from.next;
-    __ojay_task_switch(*from.saved_sp, current.saved_sp, stack_limit(current));
+    if current != *main_thread  check_stack(current);
+    __ojay_task_yield();
+}
+
+// Time slicing: with milliseconds > 0, a thread that runs that long without
+// yielding is switched out for the next one (the runtime's timer interrupt
+// does it). 0 turns it off again: the threads are cooperative (the default).
+// With time slicing, the threads share data the way threads on an operating
+// system do (with atomics, a Mutex or a Semaphore).
+thread_set_time_slice :: (milliseconds: s32) {
+    __ojay_set_time_slice(cast(u32) ifx milliseconds > 0 then milliseconds else 0);
 }
 
 // ------------------------------------------------------------------ mutexes and semaphores
 
 Mutex :: struct {
-    locked: bool;
+    locked: u8;
 }
 
-init :: (m: *Mutex) { m.locked = false; }
+init :: (m: *Mutex) { m.locked = 0; }
 destroy :: (m: *Mutex) {}
 lock :: (m: *Mutex) {
-    if m.locked  wait_until(mutex_free, m, -1, "lock");
-    m.locked = true;
+    while !compare_and_swap(*m.locked, 0, 1)  wait_until(mutex_free, m, -1, "lock");
 }
 unlock :: (m: *Mutex) {
-    m.locked = false;
-    events += 1;
+    atomic_swap(*m.locked, 0);
+    atomic_add(*events, 1);
 }
 
 Semaphore :: struct {
@@ -271,14 +284,20 @@ init :: (s: *Semaphore, initial_value: s32 = 0) { s.count = initial_value; }
 destroy :: (s: *Semaphore) {}
 signal :: (s: *Semaphore, count: s32 = 1) {
     atomic_add(*s.count, count);  // (interrupt handlers may signal)
-    events += 1;
+    atomic_add(*events, 1);
 }
-// Waits until the semaphore is signaled (-1: as long as it takes). Returns
-// whether it was. As in thread_is_done, the time is not measured.
+// Waits until the semaphore is signaled, up to `milliseconds` (-1: as long
+// as it takes). Returns whether it was.
 wait_for :: (s: *Semaphore, milliseconds: s32 = -1) -> bool {
-    if !wait_until(semaphore_signaled, s, milliseconds, "wait_for")  return false;
-    atomic_add(*s.count, -1);
-    return true;
+    deadline := deadline_after(milliseconds);
+    while true {
+        c := s.count;
+        if c > 0 {
+            if compare_and_swap(*s.count, c, c - 1)  return true;
+            continue;
+        }
+        if !wait_until(semaphore_signaled, s, deadline, "wait_for")  return false;
+    }
 }
 
 }
@@ -334,11 +353,18 @@ clock_gettime :: (clock: s32, t: *Timespec) -> s32 #foreign libc;
 
 } else {
 
-// The runtime's part (runtime/ojay_runtime.c): stack switching.
+// The runtime's part (runtime/ojay_runtime.c): the stacks, switching, the
+// clock and the preemption lock.
 runtime :: #system_library "libc";  // (resolved against the runtime library at link time)
 
-__ojay_task_switch :: (save_sp: **void, new_sp: *void, new_limit: *void) #foreign runtime;
+Switch_Hook :: #type (sp: *void, limit: **void) -> *void #c_call;
 __ojay_task_stack_init :: (stack_top: *u8, entry: (*void) #c_call, arg: *void) -> *void #foreign runtime;
+__ojay_threads_start :: (hook: Switch_Hook) #foreign runtime;
+__ojay_task_yield :: () #foreign runtime;
+__ojay_set_time_slice :: (milliseconds: u32) #foreign runtime;
+__ojay_clock_ms :: () -> u64 #foreign runtime;
+__ojay_preempt_off :: () #foreign runtime;
+__ojay_preempt_on :: () #foreign runtime;
 
 // The lowest STACK_GUARD bytes of each thread's stack hold STACK_CANARY; the
 // stack may not reach them (the Cortex-M33 faults first: its stack limit
@@ -360,23 +386,38 @@ start_scheduler :: () {
     main_thread.started = true;
     main_thread.next = *main_thread;
     current = *main_thread;
+    __ojay_threads_start(switch_threads);
 }
 
-// Where each thread starts (on its own stack, from the runtime's trampoline).
-// It never returns: when proc is done the thread leaves the ring for good.
+// The runtime's switch (a yield, or the end of a time slice): the running
+// thread's stack pointer is sp; returns the next thread's (and its stack
+// limit). Runs in the exception that switches, with no context.
+switch_threads :: (sp: *void, limit: **void) -> *void #c_call {
+    from := current;
+    from.saved_sp = sp;
+    current = from.next;  // (still the next one for a thread that just left the ring)
+    limit.* = stack_limit(current);
+    return current.saved_sp;
+}
+
+// Where each thread starts (on its own stack, as the runtime's switch first
+// returns into it). It never returns: when proc is done the thread leaves the
+// ring for good.
 thread_entry :: (arg: *void) #c_call {
     thread := cast(*Thread) arg;
     push_context thread.starting_context {
         thread.result = thread.proc(thread);
         check_stack(thread);
     }
+    __ojay_preempt_off();  // (no switch until it is out of the ring: then none back to it)
     thread.done = true;
-    events += 1;
     before := thread;
     while before.next != thread  before = before.next;
     before.next = thread.next;
-    current = thread.next;
-    __ojay_task_switch(*thread.saved_sp, current.saved_sp, stack_limit(current));
+    events += 1;
+    __ojay_preempt_on();
+    __ojay_task_yield();
+    while true {}  // (not reached)
 }
 
 // Stops the program if the thread wrote into the guard at the bottom of its
@@ -390,37 +431,44 @@ check_stack :: (thread: *Thread) {
 }
 
 thread_finished :: (thread: *void) -> bool { return (cast(*Thread) thread).done; }
-mutex_free :: (m: *void) -> bool { return !(cast(*Mutex) m).locked; }
+mutex_free :: (m: *void) -> bool { return (cast(*Mutex) m).locked == 0; }
 semaphore_signaled :: (s: *void) -> bool { return (cast(*Semaphore) s).count > 0; }
 
-// Yields until ready(data). milliseconds == 0: lets the others run once and
-// then says whether it is ready. Otherwise it waits; when a whole round of the
-// other threads changed nothing and they are all waiting too, nothing can
-// make it ready: that ends a wait with a timeout (false) and is a deadlock
-// without one.
-wait_until :: (ready: (data: *void) -> bool, data: *void, milliseconds: s32, what: string) -> bool {
+// The clock time `milliseconds` from now (-1: none, a wait without a timeout).
+deadline_after :: (milliseconds: s32) -> s64 {
+    if milliseconds < 0  return -1;
+    return cast(s64) __ojay_clock_ms() + milliseconds;
+}
+
+// Yields until ready(data), or until the clock reaches `deadline` (then
+// false; -1: no deadline). A deadline that has passed still lets the others
+// run once first. Without a deadline, when a whole round of the other
+// threads changed nothing and they are all waiting without one too, nothing
+// can make it ready: a deadlock, which stops the program. (A thread in a
+// wait with a deadline counts as running: it goes on when the time is up.)
+wait_until :: (ready: (data: *void) -> bool, data: *void, deadline: s64, what: string) -> bool {
     if ready(data)  return true;
-    if milliseconds == 0 {
-        thread_yield();
-        return ready(data);
-    }
     me := current;
-    if me  me.waiting = true;
+    if me  me.waiting = deadline < 0;
+    ok := true;
     while true {
         seen := events;
         thread_yield();
         if ready(data)  break;
-        if events == seen && !others_running(me) {
-            if me  me.waiting = false;
-            if milliseconds > 0  return false;
+        if deadline >= 0 {
+            if cast(s64) __ojay_clock_ms() >= deadline {
+                ok = false;
+                break;
+            }
+        } else if events == seen && !others_running(me) {
             write_string(what, true);
             write_string(": deadlock (every thread is waiting)\n", true);
             exit(1);
         }
     }
     if me  me.waiting = false;
-    events += 1;
-    return true;
+    if ok  atomic_add(*events, 1);
+    return ok;
 }
 
 others_running :: (me: *Thread) -> bool {
