@@ -62,6 +62,15 @@ qemu-aarch64 in user mode when it is installed (--aarch64=auto|none|skip).
 RISC-V (ESP32-C6) images are run on an attached ESP32-C6 through its built-in
 USB-JTAG (RAM images, loaded with openocd-esp32 by tools/run_esp32c6.py) when
 one is present and the ESP toolchain is installed; --riscv=board|none overrides.
+
+The RTOS examples (examples/rtos: FreeRTOS and Zephyr applications with Jai
+code) are built in <build-dir>/rtos-tests and, when the ARM32 tests run on
+the board, run on it (flash, UART console): each must exit with status 0 and
+print "all checks passed" (--rtos=auto|build|none). The FreeRTOS kernel comes
+from $FREERTOS_KERNEL_PATH, else it is fetched once. Zephyr is $ZEPHYR_BASE,
+else ~/zephyrproject/zephyr (Python: $OJAY_ZEPHYR_PYTHON, else the
+workspace's .venv); without $ZEPHYR_TOOLCHAIN_VARIANT / $ZEPHYR_SDK_INSTALL_DIR
+it builds with arm-none-eabi-gcc (cross-compile). A missing RTOS is skipped.
 """
 import argparse
 import glob
@@ -152,6 +161,82 @@ def board_responds(runner):
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60).returncode == 0
     except subprocess.TimeoutExpired:
         return False
+
+
+def find_zephyr():
+    """(ZEPHYR_BASE, the Python to build with, the environment) for building
+    the Zephyr example, or (None, why) when there is no usable Zephyr."""
+    base = os.environ.get("ZEPHYR_BASE") or os.path.expanduser("~/zephyrproject/zephyr")
+    if not os.path.isfile(os.path.join(base, "VERSION")):
+        return None, "no Zephyr (set ZEPHYR_BASE)"
+    venv = os.path.join(os.path.dirname(base), ".venv", "bin", "python")
+    py = os.environ.get("OJAY_ZEPHYR_PYTHON") or (venv if os.path.exists(venv) else sys.executable)
+    if subprocess.run([py, "-c", "import elftools, yaml, pykwalify"], capture_output=True).returncode != 0:
+        return None, f"{py} lacks Zephyr's Python packages (scripts/requirements-base.txt)"
+    env = dict(os.environ, ZEPHYR_BASE=base)
+    if not env.get("ZEPHYR_TOOLCHAIN_VARIANT") and not env.get("ZEPHYR_SDK_INSTALL_DIR"):
+        gcc = shutil.which("arm-none-eabi-gcc")
+        if not gcc:
+            return None, "no Zephyr SDK and no arm-none-eabi-gcc"
+        env["ZEPHYR_TOOLCHAIN_VARIANT"] = "cross-compile"
+        env["CROSS_COMPILE"] = gcc[:-len("gcc")]
+    return (base, py, env), None
+
+
+def rtos_examples(build_dir, mode, on_board, verbose):
+    """Builds (and with on_board runs) the examples/rtos projects. Returns
+    (passed, failures, notes)."""
+    passed, failures, notes = 0, [], []
+    if mode == "none":
+        return passed, failures, notes
+    top = os.path.join(build_dir, "rtos-tests")
+    projects = []
+    if shutil.which("arm-none-eabi-gcc") and shutil.which("ninja"):
+        args = ["-DOJAY=" + build_dir]
+        if os.environ.get("FREERTOS_KERNEL_PATH"):
+            args.append("-DFREERTOS_KERNEL_PATH=" + os.environ["FREERTOS_KERNEL_PATH"])
+        projects.append(("freertos", "freertos_app.elf", args, os.environ.copy()))
+    else:
+        notes.append("FreeRTOS example skipped: no arm-none-eabi-gcc or ninja")
+    zephyr, why = find_zephyr()
+    if zephyr:
+        base, py, env = zephyr
+        projects.append(("zephyr", os.path.join("zephyr", "zephyr.elf"),
+                         ["-DOJAY=" + build_dir, "-DBOARD=frdm_mcxn947/mcxn947/cpu0", "-DWEST_PYTHON=" + py], env))
+    else:
+        notes.append("Zephyr example skipped: " + why)
+    for name, elf, cmake_args, env in projects:
+        label = f"rtos {name}"
+        bdir = os.path.join(top, name)
+        if not os.path.exists(os.path.join(bdir, "build.ninja")):
+            r = subprocess.run(["cmake", "-S", os.path.join(REPO, "examples", "rtos", name), "-B", bdir,
+                                "-G", "Ninja"] + cmake_args, capture_output=True, env=env, timeout=900)
+            if r.returncode != 0:
+                failures.append((f"examples/rtos/{name}", label, "configure failed:\n" +
+                                 (r.stdout + r.stderr).decode(errors="replace")[-4000:]))
+                shutil.rmtree(bdir, ignore_errors=True)
+                continue
+        r = subprocess.run(["ninja", "-C", bdir], capture_output=True, env=env, timeout=900)
+        if r.returncode != 0:
+            failures.append((f"examples/rtos/{name}", label, "build failed:\n" +
+                             (r.stdout + r.stderr).decode(errors="replace")[-4000:]))
+            continue
+        if not on_board or mode == "build":
+            passed += 1
+            notes.append(f"{label}: built, not run")
+            continue
+        r = subprocess.run([sys.executable, os.path.join(REPO, "tools", "run_mcxn947.py"), "--flash", "--uart",
+                            "--timeout", "30", os.path.join(bdir, elf)],
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=400)
+        out = r.stdout.decode(errors="replace")
+        if r.returncode != 0 or "all checks passed" not in out:
+            failures.append((f"examples/rtos/{name}", label, f"exit {r.returncode}\n--- output\n{out}"
+                             f"--- stderr\n{r.stderr.decode(errors='replace')}"))
+            continue
+        passed += 1
+        if verbose:
+            print(f"ok   examples/rtos/{name} [{label}]")
+    return passed, failures, notes
 
 
 class Config:
@@ -354,6 +439,9 @@ def main():
                     help="RISC-V ilp32f / ilp32d tests: under QEMU when found (auto), linked only (none), or not at all")
     ap.add_argument("--aarch64", choices=["auto", "none", "skip"], default="auto",
                     help="AArch64 Linux tests: under qemu-aarch64 when found (auto), linked only (none), or not at all")
+    ap.add_argument("--rtos", choices=["auto", "build", "none"], default="auto",
+                    help="the RTOS examples: built and, with the ARM32 tests on the board, run (auto), "
+                         "only built, or not at all")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args()
 
@@ -465,6 +553,13 @@ def main():
             want_out = f.read()
         check_program(name, src, want_out, 0)
 
+    rtos_notes = []
+    if not args.filter or args.filter == "rtos":
+        n, rtos_failures, rtos_notes = rtos_examples(os.path.abspath(args.build_dir), args.rtos,
+                                                     where.startswith("MCX N947 board"), args.verbose)
+        passed += n
+        failures += rtos_failures
+
     err_dir = os.path.join(ROOT, "errors")
     x64 = os.path.join(args.build_dir, "bin", "ojay-x86_64")
     for name in sorted(os.listdir(err_dir)):
@@ -498,6 +593,8 @@ def main():
                 print(f"ok   {name} [error]")
 
     shutil.rmtree(tmp, ignore_errors=True)
+    for note in rtos_notes:
+        print(note)
     for name, label, msg in failures:
         print(f"FAIL {name} [{label}]\n{msg}\n")
     note = f" ({not_run} embedded programs were linked but not executed)" if not_run else ""

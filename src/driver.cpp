@@ -77,6 +77,7 @@ struct Options {
   bool pic = false;
   std::vector<std::string> import_dirs;
   bool bounds_checks = true;
+  std::string os;  // --os: an RTOS on a bare-metal target ("FREERTOS", "ZEPHYR"); empty: from the triple
 };
 
 void usage(const TargetDesc& t, std::ostream& os) {
@@ -98,6 +99,8 @@ void usage(const TargetDesc& t, std::ostream& os) {
      << "  --pic / --no-pic    position-independent code (default " << (t.pic_by_default ? "--pic" : "--no-pic")
      << ")\n"
      << "  -I <dir>            add a module search directory\n"
+     << "  --os <name>         bare metal: none (the default), or the RTOS the program runs under:\n"
+     << "                      freertos, zephyr (sets OS; link with the RTOS's runtime library)\n"
      << "  --no-bounds-check   disable array bounds checking\n"
      << "  --version           print version information\n"
      << "  -h, --help          show this help\n";
@@ -648,6 +651,8 @@ void Compilation::load(const std::function<void(Loader&)>& load_program) {
   so_.cpu = tr.isX86() ? "X64" : tr.isAArch64() ? "ARM64" : tr.isARM() || tr.isThumb() ? "ARM32"
           : tr.isRISCV() ? "RISCV32" : "X64";
   so_.os = tr.isOSLinux() ? "LINUX" : tr.isOSWindows() ? "WINDOWS" : tr.isMacOSX() ? "MACOS" : "NONE";
+  if (!o_.os.empty()) so_.os = o_.os;  // --os: an RTOS
+  prog.target_os = so_.os;
   so_.build_target_code = [this] { build(); };
   so_.write_output = [this] { return write_ok_ = write(); };
   so_.output_name = o_.output;
@@ -713,6 +718,15 @@ int driver_main(int argc, char** argv, const TargetDesc& target) {
       o.import_dirs.push_back(need("-I"));
     } else if (a.rfind("-I", 0) == 0 && a.size() > 2) {
       o.import_dirs.push_back(a.substr(2));
+    } else if (a == "--os") {
+      std::string v = need("--os");
+      if (v == "none") o.os = "";
+      else if (v == "freertos") o.os = "FREERTOS";
+      else if (v == "zephyr") o.os = "ZEPHYR";
+      else {
+        std::cerr << target.tool_name << ": unknown --os '" << v << "' (none, freertos, zephyr)\n";
+        return 2;
+      }
     } else if (a == "--no-bounds-check") {
       o.bounds_checks = false;
     } else if (!a.empty() && a[0] == '-') {
@@ -741,6 +755,10 @@ int driver_main(int argc, char** argv, const TargetDesc& target) {
 
   o.triple = llvm::Triple::normalize(o.triple);
   llvm::Triple triple(o.triple);
+  if (!o.os.empty() && (triple.getOS() != llvm::Triple::UnknownOS || !triple.isARM() && !triple.isThumb() && !triple.isRISCV())) {
+    std::cerr << target.tool_name << ": --os is for bare-metal targets (the target is " << o.triple << ")\n";
+    return 2;
+  }
   // Another architecture (--target): its generic CPU, unless --cpu / --features say otherwise.
   if (triple.getArch() != llvm::Triple(llvm::Triple::normalize(target.triple)).getArch()) {
     if (!cpu_given) o.cpu = "generic";

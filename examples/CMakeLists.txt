@@ -17,6 +17,19 @@
 #                                                flash-<name>-esp32c6 (as the application for the
 #                                                    ESP-IDF bootloader, esptool write-flash 0x10000)
 #
+# The RTOS examples (rtos/: FreeRTOS and Zephyr applications with Jai code)
+# are CMake projects of their own, built here as external projects:
+#
+#   rtos_freertos-mcxn947   rtos/freertos/freertos_app.elf   run-/flash-rtos_freertos-mcxn947
+#   rtos_zephyr-mcxn947     rtos/zephyr/zephyr/zephyr.elf    run-/flash-rtos_zephyr-mcxn947
+#
+# (run- programs the image and shows its console: tools/run_mcxn947.py --flash
+# --uart.) FREERTOS_KERNEL_PATH gives a FreeRTOS-Kernel checkout (else it is
+# fetched); ZEPHYR_BASE a Zephyr tree (default: $ZEPHYR_BASE, else
+# ~/zephyrproject/zephyr), ZEPHYR_PYTHON the Python with Zephyr's packages
+# (default: the workspace's .venv). Without the Zephyr SDK (ZEPHYR_SDK_INSTALL_DIR)
+# Zephyr builds with arm-none-eabi-gcc.
+#
 # A board whose toolchain isn't found is skipped (with a message).
 # OJAY_MCXN947_IMAGE=ram links the MCX N947 images into SRAM (mcxn947-ram.ld)
 # instead of flash; the run targets then load them without touching flash.
@@ -212,3 +225,65 @@ ojay_example(breathe     BOARDS mcxn947)                # #run-computed tables, 
 ojay_example(rgb_threads BOARDS mcxn947)                # threads, time slicing, mutex, semaphore
 ojay_example(chip_info   BOARDS linux mcxn947 esp32c6)  # #run tables, #run,host, chip registers, #asm
 ojay_example(monitor     BOARDS linux mcxn947 esp32c6)  # an interactive console: peek, poke, LEDs
+
+# ---------------------------------------------------------------- the RTOS examples
+
+include(ExternalProject)
+set(FREERTOS_KERNEL_PATH "" CACHE PATH "a FreeRTOS-Kernel checkout for rtos/freertos (default: fetch it)")
+set(_zephyr_default "$ENV{ZEPHYR_BASE}")
+if(NOT _zephyr_default AND EXISTS "$ENV{HOME}/zephyrproject/zephyr/VERSION")
+  set(_zephyr_default "$ENV{HOME}/zephyrproject/zephyr")
+endif()
+set(ZEPHYR_BASE "${_zephyr_default}" CACHE PATH "a Zephyr tree for rtos/zephyr (empty: skip it)")
+set(_python_default "")
+if(ZEPHYR_BASE AND EXISTS "${ZEPHYR_BASE}/../.venv/bin/python")
+  get_filename_component(_python_default "${ZEPHYR_BASE}/../.venv/bin/python" ABSOLUTE)
+endif()
+set(ZEPHYR_PYTHON "${_python_default}" CACHE FILEPATH "the Python with Zephyr's packages (empty: Zephyr's choice)")
+
+# Adds run- and flash- targets for an external project's image.
+function(_ojay_rtos_targets name elf)
+  if(Python3_Interpreter_FOUND)
+    set(run "${Python3_EXECUTABLE}" "${OJAY_TOOLS}/run_mcxn947.py")
+    add_custom_target(run-${name} COMMAND ${run} --flash --uart "${elf}" DEPENDS ${name} USES_TERMINAL VERBATIM)
+    add_custom_target(flash-${name} COMMAND ${run} --program-only "${elf}" DEPENDS ${name} USES_TERMINAL VERBATIM)
+  endif()
+endfunction()
+
+if("mcxn947" IN_LIST _boards)
+  set(_args "-DOJAY=${OJAY}")
+  if(FREERTOS_KERNEL_PATH)
+    list(APPEND _args "-DFREERTOS_KERNEL_PATH=${FREERTOS_KERNEL_PATH}")
+  endif()
+  ExternalProject_Add(rtos_freertos-mcxn947
+    SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/rtos/freertos"
+    BINARY_DIR "${CMAKE_CURRENT_BINARY_DIR}/rtos/freertos"
+    CMAKE_ARGS ${_args}
+    INSTALL_COMMAND ""
+    BUILD_ALWAYS TRUE
+    USES_TERMINAL_BUILD TRUE)
+  _ojay_rtos_targets(rtos_freertos-mcxn947 "${CMAKE_CURRENT_BINARY_DIR}/rtos/freertos/freertos_app.elf")
+
+  if(ZEPHYR_BASE)
+    set(_env "ZEPHYR_BASE=${ZEPHYR_BASE}")
+    set(_args "-DOJAY=${OJAY}" "-DBOARD=frdm_mcxn947/mcxn947/cpu0")
+    if(ZEPHYR_PYTHON)
+      list(APPEND _args "-DWEST_PYTHON=${ZEPHYR_PYTHON}")
+    endif()
+    if(NOT DEFINED ENV{ZEPHYR_TOOLCHAIN_VARIANT} AND NOT DEFINED ENV{ZEPHYR_SDK_INSTALL_DIR})
+      string(REGEX REPLACE "gcc$" "" _prefix "${ARM_CC}")
+      list(APPEND _args "-DZEPHYR_TOOLCHAIN_VARIANT=cross-compile" "-DCROSS_COMPILE=${_prefix}")
+    endif()
+    ExternalProject_Add(rtos_zephyr-mcxn947
+      SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/rtos/zephyr"
+      BINARY_DIR "${CMAKE_CURRENT_BINARY_DIR}/rtos/zephyr"
+      CMAKE_COMMAND ${CMAKE_COMMAND} -E env ${_env} ${CMAKE_COMMAND}
+      CMAKE_ARGS ${_args}
+      INSTALL_COMMAND ""
+      BUILD_ALWAYS TRUE
+      USES_TERMINAL_BUILD TRUE)
+    _ojay_rtos_targets(rtos_zephyr-mcxn947 "${CMAKE_CURRENT_BINARY_DIR}/rtos/zephyr/zephyr/zephyr.elf")
+  else()
+    message(STATUS "ojay examples: no Zephyr (set ZEPHYR_BASE); rtos/zephyr is skipped")
+  endif()
+endif()

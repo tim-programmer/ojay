@@ -12,10 +12,19 @@
 // (Thread.stack_size bytes, from the allocator thread_init was called with);
 // the runtime switches stacks and the current context with them. The waits'
 // timeouts are measured with the runtime's clock (milliseconds).
+//
+// Under an RTOS (OS == .FREERTOS or .ZEPHYR: ojay-arm32 --os freertos|zephyr)
+// a thread is an RTOS task at the priority of the task that starts it, with
+// a stack of Thread.stack_size bytes from the RTOS; Mutex and Semaphore are
+// the RTOS's, and the waits block in the RTOS (timeouts in its ticks). The
+// runtime's RTOS glue (runtime/rtos/) does the calls. The RTOS schedules the
+// threads (preemptively, by priority); thread_set_time_slice sets Zephyr's
+// time slice (CONFIG_TIMESLICING) and does nothing on FreeRTOS, which slices
+// equal priorities at every tick.
 
 #import "Basic";
 
-#assert OS == .LINUX || OS == .NONE, "the Thread module needs Linux (POSIX threads) or bare metal (cooperative tasks)";
+#assert OS == .LINUX || OS == .NONE || OS == .FREERTOS || OS == .ZEPHYR, "the Thread module needs Linux (POSIX threads), bare metal (cooperative tasks) or an RTOS (FreeRTOS, Zephyr)";
 
 Thread_Proc :: #type (thread: *Thread) -> s64;
 
@@ -34,6 +43,22 @@ Thread :: struct {
     temporary_storage: Temporary_Storage;
     stack_size: s64;          // used on bare metal only
     handle: u64;              // pthread_t
+    started: bool;
+    joined: bool;
+}
+
+} else #if OS == .FREERTOS || OS == .ZEPHYR {
+
+Thread :: struct {
+    proc: Thread_Proc;
+    data: *void;              // for the procedure
+    index: u32;               // its context.thread_index
+    result: s64;              // what proc returned (once it is done)
+
+    starting_context: Context;
+    temporary_storage: Temporary_Storage;
+    stack_size: s64;          // bytes of stack (set by thread_init; may be changed before thread_start)
+    task: *void;              // the RTOS glue's task (thread_start; thread_deinit frees it)
     started: bool;
     joined: bool;
 }
@@ -176,7 +201,7 @@ thread_deinit :: (thread: *Thread) {
 // Lets other threads run (sched_yield).
 thread_yield :: () { sched_yield(); }
 
-// Bare metal only: Linux threads are always preemptive (this does nothing).
+// Bare metal and RTOS only: Linux threads are always preemptive (this does nothing).
 thread_set_time_slice :: (milliseconds: s32) {}
 
 // ------------------------------------------------------------------ mutexes and semaphores
@@ -202,6 +227,82 @@ wait_for :: (s: *Semaphore, milliseconds: s32 = -1) -> bool {
     if milliseconds < 0  return sem_wait(s) == 0;
     deadline := deadline_after(milliseconds);
     return sem_timedwait(s, *deadline) == 0;
+}
+
+} else #if OS == .FREERTOS || OS == .ZEPHYR {
+
+// Starts the thread as an RTOS task (at the priority of the running task); it
+// may run at once.
+thread_start :: (thread: *Thread) {
+    assert(!thread.started, "thread_start: the thread was started already");
+    assert(thread.stack_size >= 512, "thread_start: the stack size is too small (at least 512 bytes)");
+    thread.task = __ojay_rtos_thread_start(thread_entry, thread, cast(s32) thread.stack_size);
+    assert(thread.task != null, "thread_start: the RTOS could not make the task (out of memory?)");
+    thread.started = true;
+}
+
+// Whether the thread has finished, waiting up to `milliseconds` for it
+// (-1: until it finishes).
+thread_is_done :: (thread: *Thread, milliseconds: s32 = 0) -> bool {
+    if !thread.started  return false;
+    if thread.joined  return true;
+    thread.joined = __ojay_rtos_thread_join(thread.task, milliseconds) != 0;
+    return thread.joined;
+}
+
+// Waits for the thread (if it was started) and frees what it holds.
+thread_deinit :: (thread: *Thread) {
+    if thread.started && !thread.joined  thread_is_done(thread, -1);
+    if thread.task  __ojay_rtos_thread_free(thread.task);
+    thread.task = null;
+    __free_temporary_storage(*thread.temporary_storage);
+}
+
+// Lets other tasks of the same priority run.
+thread_yield :: () { __ojay_rtos_sleep_ms(0); }
+
+// Zephyr: the time slice of preemptible threads of equal priority
+// (CONFIG_TIMESLICING; 0: none). FreeRTOS: nothing (configUSE_TIME_SLICING
+// slices at every tick).
+thread_set_time_slice :: (milliseconds: s32) {
+    __ojay_rtos_set_time_slice(cast(u32) ifx milliseconds > 0 then milliseconds else 0);
+}
+
+// ------------------------------------------------------------------ mutexes and semaphores
+
+Mutex :: struct {
+    handle: *void;  // the RTOS's mutex (FreeRTOS: SemaphoreHandle_t; Zephyr: *k_mutex)
+}
+
+init :: (m: *Mutex) {
+    m.handle = __ojay_rtos_mutex_create();
+    assert(m.handle != null, "init: the RTOS could not make the mutex");
+}
+destroy :: (m: *Mutex) {
+    if m.handle  __ojay_rtos_mutex_destroy(m.handle);
+    m.handle = null;
+}
+lock :: (m: *Mutex) { __ojay_rtos_mutex_lock(m.handle); }
+unlock :: (m: *Mutex) { __ojay_rtos_mutex_unlock(m.handle); }
+
+Semaphore :: struct {
+    handle: *void;  // the RTOS's counting semaphore (FreeRTOS: SemaphoreHandle_t; Zephyr: *k_sem)
+}
+
+init :: (s: *Semaphore, initial_value: s32 = 0) {
+    s.handle = __ojay_rtos_semaphore_create(initial_value);
+    assert(s.handle != null, "init: the RTOS could not make the semaphore");
+}
+destroy :: (s: *Semaphore) {
+    if s.handle  __ojay_rtos_semaphore_destroy(s.handle);
+    s.handle = null;
+}
+// (Interrupt handlers may signal.)
+signal :: (s: *Semaphore, count: s32 = 1) { __ojay_rtos_semaphore_signal(s.handle, count); }
+// Waits until the semaphore is signaled, up to `milliseconds` (-1: as long
+// as it takes). Returns whether it was.
+wait_for :: (s: *Semaphore, milliseconds: s32 = -1) -> bool {
+    return __ojay_rtos_semaphore_wait(s.handle, milliseconds) != 0;
 }
 
 } else {
@@ -350,6 +451,33 @@ sem_wait :: (s: *Semaphore) -> s32 #foreign libc;
 sem_timedwait :: (s: *Semaphore, deadline: *Timespec) -> s32 #foreign libc;
 sched_yield :: () -> s32 #foreign libc;
 clock_gettime :: (clock: s32, t: *Timespec) -> s32 #foreign libc;
+
+} else #if OS == .FREERTOS || OS == .ZEPHYR {
+
+// Where each thread starts (the RTOS glue's task calls it, then ends the task).
+thread_entry :: (arg: *void) #c_call {
+    thread := cast(*Thread) arg;
+    push_context thread.starting_context {
+        thread.result = thread.proc(thread);
+    }
+}
+
+// The RTOS glue (runtime/rtos/freertos/ojay_freertos.c, runtime/rtos/zephyr/ojay_zephyr.c).
+glue :: #system_library "libc";  // (resolved against the application at link time)
+
+__ojay_rtos_thread_start :: (entry: (*void) #c_call, arg: *void, stack_size: s32) -> *void #foreign glue;
+__ojay_rtos_thread_join :: (task: *void, milliseconds: s32) -> s32 #foreign glue;
+__ojay_rtos_thread_free :: (task: *void) #foreign glue;
+__ojay_rtos_sleep_ms :: (milliseconds: u32) #foreign glue;
+__ojay_rtos_set_time_slice :: (milliseconds: u32) #foreign glue;
+__ojay_rtos_mutex_create :: () -> *void #foreign glue;
+__ojay_rtos_mutex_destroy :: (m: *void) #foreign glue;
+__ojay_rtos_mutex_lock :: (m: *void) #foreign glue;
+__ojay_rtos_mutex_unlock :: (m: *void) #foreign glue;
+__ojay_rtos_semaphore_create :: (initial: s32) -> *void #foreign glue;
+__ojay_rtos_semaphore_destroy :: (s: *void) #foreign glue;
+__ojay_rtos_semaphore_signal :: (s: *void, count: s32) #foreign glue;
+__ojay_rtos_semaphore_wait :: (s: *void, milliseconds: s32) -> s32 #foreign glue;
 
 } else {
 

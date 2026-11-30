@@ -1,0 +1,35 @@
+# ojay: Jai code in Zephyr applications (the ojay compilers' Zephyr module).
+
+config OJAY
+	bool "Jai code compiled with ojay"
+	depends on CPU_CORTEX_M && FPU
+	depends on TOOLCHAIN_SUPPORTS_THREAD_LOCAL_STORAGE
+	select THREAD_LOCAL_STORAGE
+	select DYNAMIC_THREAD
+	select DYNAMIC_THREAD_ALLOC
+	select FPU_SHARING
+	help
+	  Links the ojay runtime (libojayrt_arm32_zephyr.a) and its Zephyr glue,
+	  and provides ojay_target_jai() to the application's CMakeLists.txt.
+	  The Jai context is thread-local, so the toolchain must support thread
+	  local storage (with ZEPHYR_TOOLCHAIN_VARIANT=cross-compile set
+	  CONFIG_TOOLCHAIN_CROSS_COMPILE_SUPPORTS_THREAD_LOCAL_STORAGE=y).
+	  ojay-arm32 objects use the hard-float ABI: CONFIG_FP_HARDABI=y.
+
+if OJAY
+
+config OJAY_HEAP_SIZE
+	int "The least size of the system heap, for Jai code"
+	default 32768
+	help
+	  The system heap (k_malloc, CONFIG_HEAP_MEM_POOL_SIZE) is made at least
+	  this big (Zephyr takes the largest of the HEAP_MEM_POOL_ADD_SIZE_*
+	  requests and CONFIG_HEAP_MEM_POOL_SIZE). It holds what the Jai code's
+	  default allocator gives out, and the Thread module's threads (their
+	  k_thread, and their stacks: CONFIG_DYNAMIC_THREAD_ALLOC).
+
+config HEAP_MEM_POOL_ADD_SIZE_OJAY
+	int
+	default OJAY_HEAP_SIZE
+
+endif

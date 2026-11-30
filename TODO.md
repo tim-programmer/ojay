@@ -17,12 +17,9 @@ What is implemented is documented in `README.md`; this file lists only what is n
 
 ## Targets and boards
 
-- [ ] Running under an RTOS (FreeRTOS, Zephyr), verified on the MCX N947:
-      * a runtime library build without the startup code (vector table, `Reset_Handler`,
-        `memcpy` / `memset`) whose heap is the RTOS's (`pvPortMalloc` / `k_malloc`: locked)
-      * the context pointer per task: thread-local on Zephyr (`CONFIG_THREAD_LOCAL_STORAGE`,
-        `__aeabi_read_tp`), switched in the task-switch hooks on FreeRTOS
-      * a compiler option or `OS` value (`.FREERTOS`, `.ZEPHYR`) for the above
-      * the Thread module over RTOS tasks, mutexes and semaphores (wait timeouts from the RTOS clock)
-      * an example project for each
+- [ ] RTOS support beyond the Cortex-M33 under FreeRTOS and Zephyr: RISC-V (the ESP32-C6 under
+      ESP-IDF's FreeRTOS or Zephyr), other RTOSes (a glue file implementing
+      `runtime/rtos/ojay_rtos.h`), the File module under an RTOS (no semihosting there)
+- [ ] A context for `#c_call` procedures that C calls before any Jai code ran (Jai's
+      `#Context`: a default-initialized `Context` that works, with its own temporary storage)
 - [ ] More RISC-V chips beyond the ESP32-C6

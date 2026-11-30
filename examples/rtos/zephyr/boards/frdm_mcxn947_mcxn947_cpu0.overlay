@@ -1,0 +1,4 @@
+/* The blue LED (P1_2), which the board's devicetree leaves disabled. */
+&blue_led {
+	status = "okay";
+};

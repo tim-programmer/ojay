@@ -110,7 +110,7 @@ function(ojay_add_runtime arch mode triple)
     COMMAND ${OJAY_CLANG} --target=${triple} ${OJAY_RUNTIME_COMMON_FLAGS} ${ARGN} -c ${OJAY_RUNTIME_SRC} -o ${obj}
     COMMAND ${CMAKE_COMMAND} -E rm -f ${lib}
     COMMAND ${OJAY_AR} rcs ${lib} ${obj}
-    DEPENDS ${OJAY_RUNTIME_SRC}
+    DEPENDS ${OJAY_RUNTIME_SRC} ${CMAKE_SOURCE_DIR}/runtime/rtos/ojay_rtos.h
     COMMENT "Building runtime ${arch} (${mode})"
     VERBATIM)
   set(OJAY_RUNTIME_LIBS ${OJAY_RUNTIME_LIBS} ${lib} PARENT_SCOPE)
@@ -123,6 +123,15 @@ ojay_add_runtime(aarch64 hosted aarch64-unknown-linux-gnu -fPIC -DOJAY_PLATFORM_
 ojay_add_runtime(arm32 baremetal thumbv8m.main-none-eabihf
   -mcpu=cortex-m33 -mfloat-abi=hard -mfpu=fpv5-sp-d16 -fshort-enums -ffunction-sections -fdata-sections
   -DOJAY_PLATFORM_CORTEXM)
+# The same under an RTOS (ojay-arm32 --os freertos|zephyr): no startup code, the
+# RTOS's heap, lock, clock (and Zephyr's console), through the glue in
+# runtime/rtos/, which the application compiles with the RTOS's headers.
+ojay_add_runtime(arm32 freertos thumbv8m.main-none-eabihf
+  -mcpu=cortex-m33 -mfloat-abi=hard -mfpu=fpv5-sp-d16 -fshort-enums -ffunction-sections -fdata-sections
+  -DOJAY_PLATFORM_CORTEXM -DOJAY_RTOS_FREERTOS)
+ojay_add_runtime(arm32 zephyr thumbv8m.main-none-eabihf
+  -mcpu=cortex-m33 -mfloat-abi=hard -mfpu=fpv5-sp-d16 -fshort-enums -ffunction-sections -fdata-sections
+  -DOJAY_PLATFORM_CORTEXM -DOJAY_RTOS_ZEPHYR)
 ojay_add_runtime(riscv32 esp32c6 riscv32-unknown-none-elf
   -march=rv32imac_zicsr_zifencei -mabi=ilp32 -ffunction-sections -fdata-sections
   -DOJAY_PLATFORM_ESP32C6)
@@ -147,7 +156,20 @@ foreach(script ${OJAY_BOARD_SCRIPTS})
   list(APPEND OJAY_BOARD_OUTPUTS ${out})
 endforeach()
 
-add_custom_target(ojay_runtime ALL DEPENDS ${OJAY_RUNTIME_LIBS} ${OJAY_BOARD_OUTPUTS})
+# The RTOS glue (rtos/freertos, the Zephyr module rtos/zephyr) and the CMake
+# helper for C projects (cmake/ojay.cmake), as they are in an install.
+file(GLOB_RECURSE OJAY_SUPPORT_FILES RELATIVE ${CMAKE_SOURCE_DIR}/runtime
+  ${CMAKE_SOURCE_DIR}/runtime/rtos/* ${CMAKE_SOURCE_DIR}/runtime/cmake/*)
+set(OJAY_SUPPORT_OUTPUTS)
+foreach(f ${OJAY_SUPPORT_FILES})
+  set(out ${OJAY_RUNTIME_DIR}/${f})
+  add_custom_command(OUTPUT ${out}
+    COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_SOURCE_DIR}/runtime/${f} ${out}
+    DEPENDS ${CMAKE_SOURCE_DIR}/runtime/${f} VERBATIM)
+  list(APPEND OJAY_SUPPORT_OUTPUTS ${out})
+endforeach()
+
+add_custom_target(ojay_runtime ALL DEPENDS ${OJAY_RUNTIME_LIBS} ${OJAY_BOARD_OUTPUTS} ${OJAY_SUPPORT_OUTPUTS})
 
 # ---------------------------------------------------------------- tests
 
@@ -163,3 +185,4 @@ endif()
 install(TARGETS ojay-x86_64 ojay-arm32 ojay-riscv RUNTIME DESTINATION bin)
 install(FILES ${OJAY_RUNTIME_LIBS} DESTINATION lib/ojay)
 install(FILES ${OJAY_BOARD_SCRIPTS} DESTINATION lib/ojay/boards)
+install(DIRECTORY runtime/rtos runtime/cmake DESTINATION lib/ojay)

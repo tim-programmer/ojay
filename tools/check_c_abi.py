@@ -57,7 +57,7 @@ TARGETS = {
 }
 
 # The runtime libraries (CMakeLists.txt: ojay_add_runtime): library, ojay
-# target (above), clang flags.
+# target (above), clang flags[, further ojay flags: the RTOS ones' --os].
 RT_COMMON = ["-std=c11", "-O0", "-ffreestanding", "-fno-stack-protector"]  # (-O0: no inferred attributes)
 RUNTIMES = [
     ("x86_64_hosted", "x86_64", ["--target=x86_64-pc-linux-gnu", "-fPIC", "-DOJAY_PLATFORM_LINUX_HOSTED"]),
@@ -65,6 +65,12 @@ RUNTIMES = [
                                        "-DOJAY_PLATFORM_LINUX_FREESTANDING"]),
     ("arm32_baremetal", "arm32", ["--target=thumbv8m.main-none-eabihf", "-mcpu=cortex-m33", "-mfloat-abi=hard",
                                   "-mfpu=fpv5-sp-d16", "-fshort-enums", "-DOJAY_PLATFORM_CORTEXM"]),
+    ("arm32_freertos", "arm32", ["--target=thumbv8m.main-none-eabihf", "-mcpu=cortex-m33", "-mfloat-abi=hard",
+                                 "-mfpu=fpv5-sp-d16", "-fshort-enums", "-DOJAY_PLATFORM_CORTEXM",
+                                 "-DOJAY_RTOS_FREERTOS"], ["--os", "freertos"]),
+    ("arm32_zephyr", "arm32", ["--target=thumbv8m.main-none-eabihf", "-mcpu=cortex-m33", "-mfloat-abi=hard",
+                               "-mfpu=fpv5-sp-d16", "-fshort-enums", "-DOJAY_PLATFORM_CORTEXM",
+                               "-DOJAY_RTOS_ZEPHYR"], ["--os", "zephyr"]),
     ("riscv32_esp32c6", "riscv", ["--target=riscv32-unknown-none-elf", "-march=rv32imac_zicsr_zifencei",
                                   "-mabi=ilp32", "-DOJAY_PLATFORM_ESP32C6"]),
     ("riscv32_ilp32f", "riscv-ilp32f", ["--target=riscv32-unknown-none-elf", "-march=rv32imafc_zicsr_zifencei",
@@ -105,6 +111,12 @@ main :: () {
     thread_init(*t, worker);
     thread_start(*t);
     thread_is_done(*t, -1);
+    thread_deinit(*t);
+    thread_set_time_slice(1);
+    m: Mutex;
+    init(*m); lock(*m); unlock(*m); destroy(*m);
+    sem: Semaphore;
+    init(*sem, 1); signal(*sem); wait_for(*sem, 10); destroy(*sem);
     ok := file_exists("x");
     assert(s == "3", "x is %", x);
     if a[args.count] == 0  exit(2);
@@ -558,22 +570,37 @@ def main():
     # The runtime libraries' entry points.
     with open(os.path.join(tmp, "runtime_user.jai"), "w") as f:
         f.write(RUNTIME_USER)
+    # Under an RTOS there is no File module (no semihosting).
+    with open(os.path.join(tmp, "runtime_user_rtos.jai"), "w") as f:
+        f.write(RUNTIME_USER.replace('#import "File";\n', "").replace('    ok := file_exists("x");\n', ""))
     rt_src = os.path.join(REPO, "runtime", "ojay_runtime.c")
+    # The RTOS glue's functions (the Thread module calls them too), from its header.
+    glue_h = os.path.join(REPO, "runtime", "rtos", "ojay_rtos.h")
+    with open(glue_h) as f:
+        glue_names = sorted(set(re.findall(r"\b(__ojay_rtos_\w+)\(", f.read())))
+    glue_c = os.path.join(tmp, "rtos_glue.c")
+    with open(glue_c, "w") as f:
+        f.write(f'#include "{glue_h}"\nvoid *const glue[] = {{ {", ".join("(void *)" + n for n in glue_names)} }};\n')
     rt_failures = rt_checked = 0
-    for lib, target, cflags in RUNTIMES:
+    for lib, target, cflags, *rtos in RUNTIMES:
         compiler, _, *ojay_flags = TARGETS[target]
-        ojay_flags = ojay_flags[0] if ojay_flags else []
-        r = subprocess.run([clang] + cflags + RT_COMMON + ["-S", "-emit-llvm", "-o", "-", rt_src],
-                           capture_output=True, text=True)
-        if r.returncode:
-            print(r.stderr)
-            return 2
-        # (Only the runtime's entry points: other functions have heads the parser does not take.)
-        ir = "\n".join(l for l in r.stdout.splitlines()
-                       if re.match(r"^define\b[^@]*@__ojay", l) or re.match(r"^%\S+ = type ", l))
+        ojay_flags = (ojay_flags[0] if ojay_flags else []) + (rtos[0] if rtos else [])
+        ir = ""
+        for src in [rt_src] + ([glue_c] if rtos else []):
+            r = subprocess.run([clang] + cflags + RT_COMMON + ["-S", "-emit-llvm", "-o", "-", src],
+                               capture_output=True, text=True)
+            if r.returncode:
+                print(r.stderr)
+                return 2
+            # (Only the runtime's entry points, and the glue's: other functions have heads the
+            # parser does not take.)
+            ir += "\n".join(l for l in r.stdout.splitlines()
+                            if re.match(r"^define\b[^@]*@__ojay", l) or re.match(r"^%\S+ = type ", l)
+                            or (src == glue_c and re.match(r"^declare\b[^@]*@__ojay_rtos_", l))) + "\n"
         defined = signatures(ir)
+        user = "runtime_user_rtos.jai" if rtos else "runtime_user.jai"
         r = subprocess.run([os.path.join(args.build_dir, "bin", compiler)] + ojay_flags +
-                           ["--emit-llvm", "-o", "-", os.path.join(tmp, "runtime_user.jai")],
+                           ["--emit-llvm", "-o", "-", os.path.join(tmp, user)],
                            capture_output=True, text=True)
         if r.returncode:
             print(r.stderr)

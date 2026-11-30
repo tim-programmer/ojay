@@ -13,6 +13,12 @@
  *   riscv generic       - bare metal RISC-V with an FPU (ilp32f / ilp32d):
  *                         FPU on, trap handler, console via semihosting or
  *                         the program's __ojay_console_write
+ *   cortex-m + RTOS     - OJAY_RTOS_FREERTOS / OJAY_RTOS_ZEPHYR: the cortex-m
+ *                         runtime without the startup code (vector table,
+ *                         reset and fault handlers, PendSV / SysTick, memcpy
+ *                         and friends: the RTOS and its C library have them),
+ *                         its heap, lock and clock the RTOS's, through the
+ *                         glue in runtime/rtos/ (see "RTOS glue" below)
  *
  * This file must not include any libc headers; only compiler-provided
  * freestanding headers are used so it can be cross-compiled without a sysroot.
@@ -23,6 +29,20 @@
 /* The RISC-V bare-metal platforms share most of their code. */
 #if defined(OJAY_PLATFORM_ESP32C6) || defined(OJAY_PLATFORM_RISCV_GENERIC)
 #define OJAY_RISCV_BAREMETAL 1
+#endif
+
+/* Cortex-M under an RTOS (libojayrt_arm32_freertos.a, libojayrt_arm32_zephyr.a). */
+#if defined(OJAY_RTOS_FREERTOS) || defined(OJAY_RTOS_ZEPHYR)
+#define OJAY_RTOS 1
+#if !defined(OJAY_PLATFORM_CORTEXM)
+#error "the RTOS runtimes are Cortex-M runtimes"
+#endif
+#endif
+
+/* The platforms whose default heap is the runtime's own allocator (see
+ * "Heap"); hosted Linux uses malloc, an RTOS its own heap. */
+#if !defined(OJAY_PLATFORM_LINUX_HOSTED) && !defined(OJAY_RTOS)
+#define OJAY_OWN_HEAP 1
 #endif
 
 /* ------------------------------------------------------------------------ */
@@ -235,8 +255,16 @@ static int plat_more_heap(size_t min, uint8_t **start, uint8_t **end) {
 
 #elif defined(OJAY_PLATFORM_CORTEXM)
 
+#if defined(OJAY_RTOS)
+/* RTOS glue: runtime/rtos/freertos/ojay_freertos.c or
+ * runtime/rtos/zephyr/ojay_zephyr.c, compiled in the application's build with
+ * the RTOS's headers (so this library needs none of them). The Thread module
+ * calls the glue's task, mutex and semaphore functions directly. */
+#include "rtos/ojay_rtos.h"
+#else
 /* Symbols provided by the board linker script. */
 extern uint8_t __heap_start[], __heap_end[];
+#endif
 /* Defined (to any address) by linker scripts for simulators such as QEMU,
  * where semihosting works without a debugger attached. */
 extern uint8_t __ojay_semihost_always __attribute__((weak));
@@ -284,6 +312,9 @@ static int have_console(void) {
 }
 
 static int semihost_available(void) {
+#if defined(OJAY_RTOS_ZEPHYR)
+  return 0;  /* (Zephyr's console is its UART) */
+#endif
   if ((uintptr_t)&__ojay_semihost_always != 0) return 1;
   if ((SCB_DHCSR & 1u) == 0) return 0; /* C_DEBUGEN clear: bkpt would fault */
   return debugger_announced || !have_console();
@@ -309,10 +340,16 @@ static int semihost_available(void) {
 
 #define NVIC_ISER(n) MMIO(0xE000E100u + 4u * (n))
 
-/* Which built-in UART the board script selected. */
-static int uart_is_mcx(void) { return (uintptr_t)&__ojay_console_mcxn947 != 0; }
-static int uart_is_mps2(void) { return (uintptr_t)&__ojay_console_mps2 != 0; }
-static int have_uart(void) { return uart_is_mcx() || uart_is_mps2(); }
+/* Which built-in UART the board script selected. Under Zephyr it is
+ * Zephyr's console UART (through the glue), whatever the board. */
+#if defined(OJAY_RTOS_ZEPHYR)
+static int uart_is_rtos(void) { return 1; }
+#else
+static int uart_is_rtos(void) { return 0; }
+#endif
+static int uart_is_mcx(void) { return !uart_is_rtos() && (uintptr_t)&__ojay_console_mcxn947 != 0; }
+static int uart_is_mps2(void) { return !uart_is_rtos() && (uintptr_t)&__ojay_console_mps2 != 0; }
+static int have_uart(void) { return uart_is_rtos() || uart_is_mcx() || uart_is_mps2(); }
 
 static int uart_ready;
 
@@ -397,7 +434,8 @@ static void mps2_uart_init(void) {
 }
 
 static void uart_init(void) {
-  if (uart_is_mcx()) mcx_uart_init();
+  if (uart_is_rtos()) {}  /* (Zephyr set it up) */
+  else if (uart_is_mcx()) mcx_uart_init();
   else mps2_uart_init();
   uart_ready = 1;
 }
@@ -406,6 +444,10 @@ static void uart_init(void) {
 static int uart_stream = 1;
 
 static void uart_put(uint8_t c) {
+#if defined(OJAY_RTOS_ZEPHYR)
+  __ojay_rtos_console_putc(c);
+  return;
+#endif
   if (uart_is_mcx()) {
     while (!(MMIO(MCX_FC4 + LPUART_STAT) & LPUART_STAT_TDRE)) {}
     MMIO(MCX_FC4 + LPUART_DATA) = c;
@@ -442,13 +484,21 @@ static int64_t uart_read(uint8_t *p, int64_t n) {
   if (!uart_ready) uart_init();
   int64_t got = 0;
   while (got < n) {
+#if defined(OJAY_RTOS_ZEPHYR)
+    for (int c; uart_rx_head - uart_rx_tail < UART_RX_RING && (c = __ojay_rtos_console_getc()) >= 0;)
+      uart_received((uint8_t)c);
+#endif
     if (uart_rx_tail == uart_rx_head) {
       if (got > 0) break;
+#if defined(OJAY_RTOS)
+      __ojay_rtos_sleep_ms(1);  /* (the other tasks run meanwhile) */
+#else
       /* Sleep until the next interrupt; with interrupts masked between the
        * check and the wfi, a byte arriving in between still wakes it. */
       __asm__ volatile("cpsid i" ::: "memory");
       if (uart_rx_tail == uart_rx_head) __asm__ volatile("wfi");
       __asm__ volatile("cpsie i" ::: "memory");
+#endif
       continue;
     }
     uint32_t t = uart_rx_tail;
@@ -483,7 +533,7 @@ static int64_t console_read(uint8_t *buf, int64_t n) {
 }
 
 static void console_drain(void) {
-  if (!__ojay_console_write && uart_ready) {
+  if (!__ojay_console_write && uart_ready && !uart_is_rtos()) {
     uart_switch(1);  /* (the terminal's color back to the default) */
     if (uart_is_mcx()) while (!(MMIO(MCX_FC4 + LPUART_STAT) & LPUART_STAT_TC)) {}
     else while (MMIO(MPS2_UART0 + CMSDK_STATE) & 1u) {}
@@ -545,6 +595,11 @@ __asm__(".section .text.__ojay_exited, \"ax\", %progbits\n"
 __attribute__((noreturn)) void __ojay_exited(uint32_t magic, uint32_t status);
 
 __attribute__((noreturn)) static void plat_exit(int code) {
+#if defined(OJAY_RTOS)
+  /* The whole program stops: no task runs again (no interrupt either; the
+   * UART is polled). */
+  __asm__ volatile("cpsid i" ::: "memory");
+#endif
   if (!semihost_available()) {
     console_drain();
     __ojay_exited(OJAY_EXITED_MAGIC, (uint32_t)code);
@@ -559,6 +614,7 @@ __attribute__((noreturn)) static void plat_exit(int code) {
   for (;;) __asm__ volatile("wfi");
 }
 
+#if !defined(OJAY_RTOS)
 /* The heap is the RAM between .bss and the stack, given out once. */
 static int plat_more_heap(size_t min, uint8_t **start, uint8_t **end) {
   static int given;
@@ -569,6 +625,7 @@ static int plat_more_heap(size_t min, uint8_t **start, uint8_t **end) {
   *end = __heap_end;
   return 1;
 }
+#endif
 
 #elif defined(OJAY_RISCV_BAREMETAL)
 
@@ -1206,7 +1263,11 @@ static void format(Out *o, const uint8_t *fmt, int64_t len, const OAny *args, in
 /* that ends meanwhile switches threads at preempt_on instead. The count     */
 /* only changes while its holder runs, so a plain increment is enough.       */
 
-#if defined(OJAY_PLATFORM_CORTEXM) || defined(OJAY_RISCV_BAREMETAL)
+#if defined(OJAY_RTOS)
+/* Under an RTOS: the RTOS's scheduler lock. */
+#define preempt_off __ojay_rtos_lock
+#define preempt_on __ojay_rtos_unlock
+#elif defined(OJAY_PLATFORM_CORTEXM) || defined(OJAY_RISCV_BAREMETAL)
 volatile uint32_t __ojay_preempt_lock;
 volatile uint32_t __ojay_preempt_pending;
 void __ojay_task_yield(void);
@@ -1302,7 +1363,7 @@ typedef struct Heap {
   HeapArena *arenas; /* max_arenas of them (for a separate heap, right after this struct) */
 } Heap;
 
-#if !defined(OJAY_PLATFORM_LINUX_HOSTED)
+#if defined(OJAY_OWN_HEAP)
 static HeapArena default_heap_arenas[HEAP_MAX_ARENAS];
 static Heap default_heap = {.max_arenas = HEAP_MAX_ARENAS, .arenas = default_heap_arenas};
 #define HEAP_IS_DEFAULT(h) ((h) == &default_heap)
@@ -1403,7 +1464,7 @@ static void chunk_free(void *p);
 static int heap_add_arena(Heap *h, size_t min) {
   size_t want = min + 2 * HEAP_HDR + HEAP_ALIGN;
   if (h->narenas == h->max_arenas) return 0;
-#if !defined(OJAY_PLATFORM_LINUX_HOSTED)
+#if defined(OJAY_OWN_HEAP)
   if (HEAP_IS_DEFAULT(h)) {
     uint8_t *start, *end;
     return plat_more_heap(want, &start, &end) && heap_arena_init(h, start, end, 0);
@@ -1551,7 +1612,59 @@ static void *heap_realloc(Heap *h, void *p, int64_t n) {
   return q;
 }
 
-#if !defined(OJAY_PLATFORM_LINUX_HOSTED)
+#if defined(OJAY_RTOS)
+/* Under an RTOS the default heap is the RTOS's (pvPortMalloc / k_malloc
+ * through the glue; they are thread-safe). Each block starts with a header
+ * giving its size, for realloc, and how far it is from the start of what the
+ * RTOS gave (more than the header for blocks aligned beyond 8 bytes). Running
+ * out of memory stops the program, as with the runtime's own heap. */
+typedef struct {
+  uint32_t size, offset;
+} RtosBlock;
+
+static void *rtos_try_alloc(int64_t n, int64_t align) {
+  if (align < 8) align = 8;
+  if (n < 0 || n > 0x7FFF0000 || align > 0x10000 || (align & (align - 1))) return 0;
+  uint8_t *raw = (uint8_t *)__ojay_rtos_malloc((size_t)n + sizeof(RtosBlock) + (size_t)align - 1);
+  if (!raw) return 0;
+  uintptr_t p = ((uintptr_t)raw + sizeof(RtosBlock) + (uintptr_t)align - 1) & ~(uintptr_t)(align - 1);
+  RtosBlock *b = (RtosBlock *)p - 1;
+  b->size = (uint32_t)n;
+  b->offset = (uint32_t)(p - (uintptr_t)raw);
+  return (void *)p;
+}
+__attribute__((noreturn)) static void rtos_out_of_memory(int64_t n) {
+  Out o;
+  out_init_fd(&o, 2);
+  out_cstr(&o, "Out of memory: cannot allocate ");
+  out_s64(&o, n);
+  out_cstr(&o, " bytes (the RTOS heap).\n");
+  out_flush(&o);
+  plat_exit(1);
+}
+static void *plat_alloc_aligned(int64_t n, int64_t align) {
+  void *r = rtos_try_alloc(n, align);
+  if (!r) rtos_out_of_memory(n);
+  return r;
+}
+static void *plat_alloc(int64_t n) { return plat_alloc_aligned(n, 8); }
+static void plat_free(void *p) {
+  if (!p) return;
+  __ojay_rtos_free((uint8_t *)p - ((RtosBlock *)p - 1)->offset);
+}
+static void *plat_realloc(void *p, int64_t n) {
+  if (!p) return plat_alloc(n);
+  uint32_t size = ((RtosBlock *)p - 1)->size;
+  if (n >= 0 && (uint64_t)n <= size) return p;  /* (shrinks in place) */
+  uint8_t *q = (uint8_t *)plat_alloc(n);
+  for (uint32_t i = 0; i < size; ++i) q[i] = ((uint8_t *)p)[i];
+  plat_free(p);
+  return q;
+}
+/* Separate heaps take their chunks from the RTOS heap. */
+static void *chunk_alloc(size_t n) { return n > 0x7FFF0000u ? 0 : rtos_try_alloc((int64_t)n, 8); }
+static void chunk_free(void *p) { plat_free(p); }
+#elif !defined(OJAY_PLATFORM_LINUX_HOSTED)
 /* (Each between preempt_off and preempt_on: see "Preemption lock".) */
 static void *plat_alloc(int64_t n) {
   preempt_off();
@@ -1715,7 +1828,7 @@ __attribute__((noreturn)) static void heap_out_of_memory(Heap *h, int64_t n) {
   out_cstr(&o, "Out of memory: cannot allocate ");
   out_s64(&o, n);
   out_cstr(&o, " bytes");
-#if !defined(OJAY_PLATFORM_LINUX_HOSTED)
+#if defined(OJAY_OWN_HEAP)
   if (!h) h = &default_heap;
 #endif
   if (h) {
@@ -1774,7 +1887,7 @@ const OString *__ojay_command_line_arguments(int64_t *count) {
 /* Bare metal: the program's arguments from a semihosting SYS_GET_CMDLINE
  * string (the program name first), split at spaces; "double quotes" group
  * words (and "" is an empty argument). The buffers are static. */
-#if defined(OJAY_PLATFORM_CORTEXM) || defined(OJAY_RISCV_BAREMETAL)
+#if (defined(OJAY_PLATFORM_CORTEXM) && !defined(OJAY_RTOS)) || defined(OJAY_RISCV_BAREMETAL)
 #define OJAY_CMDLINE_MAX 512
 #define OJAY_ARGS_MAX 32
 static char cmdline_buf[OJAY_CMDLINE_MAX];
@@ -1805,8 +1918,14 @@ static int split_cmdline(char *s, int64_t len, char ***argv_out) {
 #endif
 
 void __ojay_runtime_init(int argc, char **argv) {
+#if defined(OJAY_RTOS)
+  /* (The RTOS calls main without arguments.) */
+  (void)argc;
+  (void)argv;
+#else
   __ojay_argc = argc;
   __ojay_argv = argv;
+#endif
 }
 
 int64_t __ojay_print(const uint8_t *fmt, int64_t len, const OAny *args, int64_t n, int fd) {
@@ -1957,7 +2076,7 @@ __attribute__((noreturn)) void __ojay_assert_fail(const uint8_t *file, int64_t f
 /* ------------------------------------------------------------------------ */
 /* Program startup and compiler support routines (no-libc platforms)        */
 
-#if !defined(OJAY_PLATFORM_LINUX_HOSTED)
+#if !defined(OJAY_PLATFORM_LINUX_HOSTED) && !defined(OJAY_RTOS)
 
 int main(int argc, char **argv);
 
@@ -2020,6 +2139,28 @@ __asm__(
     "  and $-16, %rsp\n"
     "  call __ojay_start_c\n"
     "  hlt\n");
+
+#elif defined(OJAY_PLATFORM_CORTEXM) && defined(OJAY_RTOS)
+
+/* Under an RTOS the startup code, the vector table and the exception
+ * handlers are the RTOS's (or the application's), and the C library has
+ * memcpy and friends. The ARM EABI memory helpers that LLVM calls on
+ * bare-metal targets are here in case the C library lacks them (newlib has
+ * them; Zephyr's minimal libc does not): weak, over the C library's. */
+void *memcpy(void *dst, const void *src, size_t n);
+void *memmove(void *dst, const void *src, size_t n);
+__attribute__((weak)) void __aeabi_memcpy(void *d, const void *s, size_t n) { memcpy(d, s, n); }
+__attribute__((weak)) void __aeabi_memcpy4(void *d, const void *s, size_t n) { memcpy(d, s, n); }
+__attribute__((weak)) void __aeabi_memcpy8(void *d, const void *s, size_t n) { memcpy(d, s, n); }
+__attribute__((weak)) void __aeabi_memmove(void *d, const void *s, size_t n) { memmove(d, s, n); }
+__attribute__((weak)) void __aeabi_memmove4(void *d, const void *s, size_t n) { memmove(d, s, n); }
+__attribute__((weak)) void __aeabi_memmove8(void *d, const void *s, size_t n) { memmove(d, s, n); }
+__attribute__((weak)) void __aeabi_memset(void *d, size_t n, int c) { memset(d, c, n); }
+__attribute__((weak)) void __aeabi_memset4(void *d, size_t n, int c) { memset(d, c, n); }
+__attribute__((weak)) void __aeabi_memset8(void *d, size_t n, int c) { memset(d, c, n); }
+__attribute__((weak)) void __aeabi_memclr(void *d, size_t n) { memset(d, 0, n); }
+__attribute__((weak)) void __aeabi_memclr4(void *d, size_t n) { memset(d, 0, n); }
+__attribute__((weak)) void __aeabi_memclr8(void *d, size_t n) { memset(d, 0, n); }
 
 #elif defined(OJAY_PLATFORM_CORTEXM)
 
@@ -2460,7 +2601,13 @@ OJAY_ATOMICS(64, int64_t)
  * Cortex-M (the core clock: the board script's __ojay_core_clock_hz, else 48
  * MHz), SYSTIMER unit 0 (16 MHz) on the ESP32-C6, and the CLINT's mtime (10
  * MHz, QEMU virt) on the other RISC-V targets. It starts when first read. */
-#if defined(OJAY_PLATFORM_CORTEXM) || defined(OJAY_RISCV_BAREMETAL)
+#if defined(OJAY_RTOS)
+
+/* Under an RTOS the Thread module's threads are RTOS tasks (it calls the
+ * glue), and the clock is the RTOS's. */
+uint64_t __ojay_clock_ms(void) { return __ojay_rtos_clock_ms(); }
+
+#elif defined(OJAY_PLATFORM_CORTEXM) || defined(OJAY_RISCV_BAREMETAL)
 
 extern void *__ojay_context __attribute__((weak));
 typedef void *(*SwitchHook)(void *sp, void **limit);

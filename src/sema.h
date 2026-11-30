@@ -88,6 +88,7 @@ struct Program {
   bool import_math = false;
   bool import_hardware = false;  // ojay extension: volatile_load / volatile_store
   bool uses_threads = false;     // imports Thread: the context pointer is thread-local
+  std::string target_os;         // the OS constant's member name (LINUX, NONE, FREERTOS, ZEPHYR, ...)
   // Filled in by Sema:
   std::vector<ProcLit*> procs;        // every procedure literal, in discovery order
   std::vector<Symbol*> global_vars;

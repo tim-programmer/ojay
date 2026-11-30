@@ -1124,7 +1124,25 @@ class CodeGen {
     // With threads each thread has its own current context (and starts with
     // the default one): thread-local on an OS; on bare metal the runtime's
     // task switch (__ojay_task_switch) saves and restores it per task.
-    if (prog_.uses_threads) {
+    // Under an RTOS every task may run Jai code (tasks made in C too), so it
+    // is per task whether or not the program imports Thread: thread-local on
+    // Zephyr (CONFIG_THREAD_LOCAL_STORAGE: __aeabi_read_tp), and on FreeRTOS
+    // a global that the task-switch hooks (runtime/rtos/freertos) save to and
+    // load from each task's thread-local storage pointer; a task that has none
+    // yet gets the default context (__ojay_default_context).
+    const std::string& os = prog_.target_os;
+    if (os == "ZEPHYR") {
+      context_ptr_->setLinkage(llvm::GlobalValue::ExternalLinkage);
+      context_ptr_->setVisibility(llvm::GlobalValue::HiddenVisibility);
+      context_ptr_->setThreadLocal(true);
+    } else if (os == "FREERTOS") {
+      context_ptr_->setLinkage(llvm::GlobalValue::ExternalLinkage);
+      context_ptr_->setVisibility(llvm::GlobalValue::HiddenVisibility);
+      auto* dc = llvm::cast<llvm::GlobalValue>(prog_.default_context->llvm_value);
+      auto* alias = llvm::GlobalAlias::create(dc->getValueType(), dc->getAddressSpace(),
+                                              llvm::GlobalValue::ExternalLinkage, "__ojay_default_context", dc, mod_.get());
+      alias->setVisibility(llvm::GlobalValue::HiddenVisibility);
+    } else if (prog_.uses_threads) {
       if (llvm::Triple(mod_->getTargetTriple()).getOS() == llvm::Triple::UnknownOS) {
         context_ptr_->setLinkage(llvm::GlobalValue::ExternalLinkage);
         context_ptr_->setVisibility(llvm::GlobalValue::HiddenVisibility);

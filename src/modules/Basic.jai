@@ -204,7 +204,7 @@ is_space :: (c: u8) -> bool {
 // needs one), each `subsequent_buffer_size` bytes or as large as an append
 // needs. A builder works without init_string_builder (it starts empty), and
 // must not be copied once used (its first buffer points into it).
-#if OS == .NONE  STRING_BUILDER_BUFFER_SIZE :: 512;  // (small stacks)
+#if OS == .NONE || OS == .FREERTOS || OS == .ZEPHYR  STRING_BUILDER_BUFFER_SIZE :: 512;  // (small stacks)
 else             STRING_BUILDER_BUFFER_SIZE :: 4096;
 
 String_Builder :: struct {

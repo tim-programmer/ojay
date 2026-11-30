@@ -1,0 +1,4 @@
+name: ojay
+build:
+  cmake: .
+  kconfig: Kconfig

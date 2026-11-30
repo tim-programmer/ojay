@@ -14,8 +14,9 @@ For_Flags :: enum_flags u32 {
 // ------------------------------------------------------------------ the target
 //
 // CPU and OS (constants of these types) say what the program is compiled for:
-// `#if CPU == .X64 { ... }`. ARM32 (Cortex-M), RISCV32 and OS NONE (bare
-// metal) are ojay's.
+// `#if CPU == .X64 { ... }`. ARM32 (Cortex-M), RISCV32, OS NONE (bare
+// metal) and the RTOSes (bare metal under FreeRTOS or Zephyr: ojay-arm32
+// --os freertos|zephyr) are ojay's.
 
 CPU_Tag :: enum u32 {
     X64;
@@ -30,7 +31,9 @@ Operating_System_Tag :: enum u32 {
     MACOS;
     ANDROID;
     IOS;
-    NONE;  // bare metal
+    NONE;      // bare metal
+    FREERTOS;  // bare metal under FreeRTOS
+    ZEPHYR;    // bare metal under Zephyr
 }
 
 // ------------------------------------------------------------------ runtime type information

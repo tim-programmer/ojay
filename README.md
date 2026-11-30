@@ -9,7 +9,7 @@ Each target architecture has its own compiler executable:
 | Executable    | Target                                   | Output          |
 |---------------|------------------------------------------|-----------------|
 | `ojay-x86_64` | x86-64 Linux (AArch64 Linux with `--target aarch64-unknown-linux-gnu`) | ELF object file |
-| `ojay-arm32`  | ARM Cortex-M33 (ARMv8-M Mainline, FPU), bare metal | ELF object file |
+| `ojay-arm32`  | ARM Cortex-M33 (ARMv8-M Mainline, FPU), bare metal, or under FreeRTOS / Zephyr (`--os`) | ELF object file |
 | `ojay-riscv`  | RISC-V RV32IMAC (ESP32-C6), bare metal   | ELF object file |
 
 ## Building
@@ -32,6 +32,9 @@ as `$OJAY_QEMU_ARM`), otherwise they are only built
 `board-flash` programs every test into flash, through OpenOCD; `board-uart`
 and `qemu-uart` run them without semihosting, with the console on the UART).
 OpenOCD is needed for the board.
+The RTOS examples (`examples/rtos`, FreeRTOS and Zephyr) are built too, and
+run on the board when the ARM32 tests are (`--rtos=auto|build|none`; see
+*Running under an RTOS*).
 AArch64 Linux tests (`ojay-x86_64 --target aarch64-unknown-linux-gnu`) link
 with `aarch64-linux-gnu-gcc` and its glibc and run under `qemu-aarch64` in
 user mode (on `PATH`, or `$OJAY_AARCH64_GCC` / `$OJAY_QEMU_AARCH64`); without
@@ -61,7 +64,8 @@ build/bin/ojay-riscv  -O2 hello.jai -o hello.riscv.o
 
 Options: `-o`, `-c` (object, the default), `-S` (assembly), `--emit-llvm`,
 `-O0..-O3`, `--target`, `--cpu`, `--features`, `--abi`, `--pic`/`--no-pic`, `-I`,
-`--no-bounds-check`. See `--help`. If the program defines `main`, the object
+`--no-bounds-check`, `--os none|freertos|zephyr` (bare-metal targets: the RTOS
+the program runs under; see *Running under an RTOS*). See `--help`. If the program defines `main`, the object
 also defines the C entry point `main`; otherwise it is a library object.
 `#system_library` dependencies are recorded in the object's `.deplibs`
 section, which `ld.lld` honors; with other linkers pass them as `-l` options.
@@ -133,6 +137,11 @@ riscv-none-elf-gcc -march=rv32imafc_zicsr_zifencei -mabi=ilp32f \
 qemu-system-riscv32 -M virt -bios none -nographic -monitor none -serial none \
     -semihosting-config enable=on,target=native,arg=hello -kernel hello-rv32f.elf
 ```
+
+ARM Cortex-M33 under FreeRTOS or Zephyr: compile with `--os freertos` /
+`--os zephyr` and link the object into the RTOS application with
+`libojayrt_arm32_freertos.a` / `libojayrt_arm32_zephyr.a` and the RTOS glue
+(see *Running under an RTOS*).
 
 For ilp32d: `--features +m,+a,+c,+f,+d --abi ilp32d`, `-march=rv32imafdc_zicsr_zifencei
 -mabi=ilp32d` and `libojayrt_riscv32_ilp32d.a`. Mixing objects of different
@@ -292,7 +301,9 @@ These are development tools, separate from the compiler:
   MCU-Link, forwarding its output and returning its exit status. RAM images
   (`mcxn947-ram.ld`) are loaded with OpenOCD (`tools/mcxn947.cfg`) without
   touching flash. Flash images need `--flash`: they are programmed through
-  OpenOCD, then started from their reset vector under it. OpenOCD 0.12 has
+  OpenOCD, then started from their reset vector under it (images linked at
+  the flash's secure alias, 0x10000000 up, as Zephyr links them, are
+  programmed at the same flash). OpenOCD 0.12 has
   no MCX N flash driver, so `tools/mcxn947.cfg` calls the chip's ROM flash
   API (`mcxn947_flash_write file.bin address`: `flash_init`, `flash_erase`
   of the 8 KB sectors, `flash_program` in 64 KB chunks staged in SRAM, then
@@ -335,6 +346,113 @@ exit status, which it reads through QEMU's gdbstub (a breakpoint at
 `__ojay_exited`, then r0/r1). `tests/run_tests.py --arm=qemu-uart` runs the
 tests that way. QEMU is `qemu-system-arm` on `PATH`, in
 `~/.local/xpack/*/bin` (xPack QEMU Arm) or `$OJAY_QEMU_ARM`.
+
+### Running under an RTOS (FreeRTOS, Zephyr)
+
+Jai code can be part of a FreeRTOS or Zephyr application on a Cortex-M33
+(verified on the FRDM-MCXN947; `examples/rtos` has one of each). The code is
+compiled with `ojay-arm32 --os freertos` or `--os zephyr`, which sets `OS`
+(`.FREERTOS`, `.ZEPHYR`) and the context's lowering, and the object is linked
+into the C application with the RTOS runtime and the RTOS glue:
+
+| From `lib/ojay/`              | What it is |
+|-------------------------------|------------|
+| `libojayrt_arm32_freertos.a`, `libojayrt_arm32_zephyr.a` | the Cortex-M runtime without the startup code: no vector table, reset or fault handlers, PendSV / SysTick, `memcpy` and friends (the RTOS and its C library have them; weak `__aeabi_mem*` over the C library's are there for C libraries that lack them) |
+| `rtos/ojay_rtos.h`            | what the runtime and the Thread module need from the RTOS: heap, scheduler lock, clock, sleep, tasks, mutexes, semaphores (and a console) |
+| `rtos/freertos/ojay_freertos.c`, `ojay_freertos.h` | that over FreeRTOS: compile the `.c` with the application, include the `.h` at the end of `FreeRTOSConfig.h` |
+| `rtos/zephyr/`                | a Zephyr module (`EXTRA_ZEPHYR_MODULES`, `CONFIG_OJAY=y`) holding that over Zephyr: it links the runtime, turns on what the Jai code needs and defines `ojay_target_jai` |
+| `cmake/ojay.cmake`            | `ojay_target_jai(<target> <file.jai> [OS ...] [OPTIONS ...])`: compiles the Jai file (rebuilt when it or a file it `#load`s changes) into an object of the target |
+
+A FreeRTOS application (`examples/rtos/freertos/CMakeLists.txt`):
+
+```cmake
+include(<ojay>/lib/ojay/cmake/ojay.cmake)
+add_executable(app startup.c main.c ${OJAY_LIB}/rtos/freertos/ojay_freertos.c)
+ojay_target_jai(app app.jai OS freertos)
+target_link_libraries(app PRIVATE freertos_kernel freertos_config ${OJAY_LIB}/libojayrt_arm32_freertos.a m)
+```
+
+```c
+/* FreeRTOSConfig.h */
+#define configNUM_THREAD_LOCAL_STORAGE_POINTERS 1   /* the Jai context's */
+#include "ojay_freertos.h"                          /* the task-switch hooks */
+```
+
+A Zephyr application (`examples/rtos/zephyr`):
+
+```cmake
+list(APPEND EXTRA_ZEPHYR_MODULES <ojay>/lib/ojay/rtos/zephyr)
+find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
+project(app)
+target_sources(app PRIVATE src/main.c)
+ojay_target_jai(app app.jai)                 # (--os zephyr)
+```
+
+```
+# prj.conf
+CONFIG_OJAY=y
+CONFIG_FPU=y
+CONFIG_FP_HARDABI=y      # ojay-arm32 objects use the hard-float ABI
+```
+
+With `ZEPHYR_TOOLCHAIN_VARIANT=cross-compile` (e.g. the system's
+`arm-none-eabi-gcc` instead of the Zephyr SDK) Zephyr also needs
+`CONFIG_TOOLCHAIN_CROSS_COMPILE_SUPPORTS_THREAD_LOCAL_STORAGE=y`.
+
+How the pieces work:
+
+* The context: under an RTOS every task may run Jai code, so each has its own
+  current context, whether or not the program imports Thread. On Zephyr the
+  context pointer `__ojay_context` is a thread-local variable
+  (`CONFIG_THREAD_LOCAL_STORAGE`, which `CONFIG_OJAY` selects; the code
+  reads it through `__aeabi_read_tp`). On FreeRTOS it is a global that the
+  task-switch trace hooks (`traceTASK_SWITCHED_OUT` / `_IN`, defined by
+  `ojay_freertos.h`) save into the outgoing task's thread-local storage
+  pointer and load from the incoming one's (`OJAY_FREERTOS_TLS_INDEX`,
+  default 0); a task that has none yet starts with the default context
+  (`__ojay_default_context`). A `#c_call` procedure called from C still has
+  no context of its own: it pushes one that Jai code saved, as on any target
+  (`push_context saved { ... }`), and that push stays in its task.
+* The heap: the default allocator is the RTOS's heap (`pvPortMalloc` /
+  `k_malloc`, which are thread-safe; each block has an 8-byte header with
+  its size, for `realloc`). Running out of memory stops the program, as on
+  bare metal. Separate heaps (`CREATE_HEAP`) take their chunks from it. The
+  Zephyr module makes the system heap at least `CONFIG_OJAY_HEAP_SIZE` bytes
+  (default 32 KB).
+* What the runtime must not have interrupted (its heap bookkeeping, a line
+  of `print` output) runs under the RTOS's scheduler lock (`vTaskSuspendAll`,
+  `k_sched_lock`; nothing in an interrupt handler or before FreeRTOS's
+  scheduler starts).
+* The console: on FreeRTOS the runtime's own, chosen by the linker script as
+  on bare metal (on the FRDM-MCXN947 `__ojay_console_mcxn947 = 1;`: LPUART4,
+  the MCU-Link's virtual COM port; console input needs the application's
+  vector table to send IRQ 39 to `__ojay_mcx_uart_irq`), or the program's
+  `__ojay_console_write`. On Zephyr it is Zephyr's console UART
+  (`zephyr,console`, polled), shared with `printk`. Stderr is marked as on
+  bare metal. A read waits by sleeping in the RTOS (the other tasks run).
+  There is no semihosting (so no File module).
+* `exit` stops the whole program: interrupts off, then the `__ojay_exited`
+  loop with r0 = 0xE417C0DE and r1 = the status, as on bare metal without a
+  debugger (`tools/run_mcxn947.py --uart` reads the status from there).
+* The Thread module: a thread is an RTOS task (FreeRTOS: `xTaskCreate`;
+  Zephyr: `k_thread_create`, its stack from `k_thread_stack_alloc`) with
+  `stack_size` bytes of stack, at the priority of the task that starts it.
+  `Mutex` and `Semaphore` are the RTOS's, and the waits block in the RTOS
+  with their timeouts in its ticks. The RTOS schedules the threads, so they
+  are preemptive; `thread_set_time_slice(ms)` sets Zephyr's time slice
+  (`CONFIG_TIMESLICING`) and does nothing on FreeRTOS, which slices
+  equal priorities at every tick (`configUSE_TIME_SLICING`).
+* Jai's `main` may be the application's (Zephyr calls `main` in its main
+  thread; on FreeRTOS `main` starts the scheduler), or the C side keeps
+  `main` and calls `#program_export` procedures. Jai calls the RTOS's
+  functions with `#foreign` (`xTaskCreate`, `vTaskDelay`, Zephyr's `printk`);
+  Zephyr's API that is C macros or inline functions (devicetree, GPIO,
+  `k_msleep`) goes through a C function.
+* FreeRTOS needs `configSUPPORT_DYNAMIC_ALLOCATION`, `configUSE_MUTEXES`,
+  `configUSE_COUNTING_SEMAPHORES`, `INCLUDE_xTaskGetSchedulerState`,
+  `INCLUDE_uxTaskPriorityGet` and `INCLUDE_vTaskDelete`; the glue checks
+  those it can.
+* A port to another RTOS implements `rtos/ojay_rtos.h`.
 
 ### Register definitions from SVD files and CMSIS headers
 
@@ -712,6 +830,8 @@ Implemented:
       deadlock, which stops the program. 64-bit atomics mask interrupts
       (these cores have no 64-bit exclusive access; the narrower ones are
       lock-free); `signal` may be called from an interrupt handler.
+    * Under an RTOS (`OS == .FREERTOS` or `.ZEPHYR`): RTOS tasks, mutexes and
+      semaphores, preemptive (see *Running under an RTOS*).
   * Compiler (all Jai, `src/modules/Compiler.jai`; compile time only):
     `Code_Node` and its node types, `compiler_get_nodes`, `compiler_get_code`,
     `get_children`, and the message loop (`get_current_workspace`,
@@ -927,8 +1047,9 @@ SHIFT :: 2;
   (`b: gpr === b;`), which also makes it clobbered. Assembler errors are
   reported at the block. `#asm` cannot run in `#run` code.
 * `CPU` (`CPU_Tag`: `.X64`, `.ARM32`, `.RISCV32`, `.ARM64`) and `OS`
-  (`Operating_System_Tag`: `.LINUX`, `.NONE` on bare metal, ...) are
-  constants for the target, for `#if`.
+  (`Operating_System_Tag`: `.LINUX`, `.NONE` on bare metal, `.FREERTOS` and
+  `.ZEPHYR` under those RTOSes (`--os`), ...) are constants for the target,
+  for `#if`.
 
 ### C interop
 
@@ -1266,7 +1387,8 @@ reset_temporary_storage();
   keep the same calling convention. The price is that the context is shared
   by everything that runs, which is fine without threads (with the Thread
   module it is per thread: thread-local on Linux, switched with each task on
-  bare metal). An interrupt
+  bare metal; under an RTOS it is always per task: thread-local on Zephyr,
+  switched by the task-switch hooks on FreeRTOS). An interrupt
   handler runs with the context of the code it interrupted; if it pushes one,
   it restores the pointer before returning.
 * The Preload (`src/preload.jai`, compiled into the compiler) declares all
@@ -1791,6 +1913,27 @@ toolchain is missing are skipped.
 | `rgb_threads`   | MCX N947                 | the Thread module on bare metal: a thread per LED colour and a busy one counting primes, first cooperative, then with 1 ms time slices (the blinkers' worst lateness drops from about 35 ms to 0), with a Mutex and a Semaphore |
 | `chip_info`     | Linux, MCX N947, ESP32-C6 | each CPU identified through `#asm` (`cpuid`, `mrs` of CONTROL/PRIMASK/MSP/MSPLIM, `csrr` of the machine ID CSRs) and each chip through its ID registers (the MCX N947's SYSCON IDs, the ESP32-C6's MAC from eFuse), a CRC-32 table made by `#run` and checked by `#assert` while compiling, `#run,host` |
 | `monitor`       | Linux, MCX N947, ESP32-C6 | an interactive console (the Console and String modules): `peek` / `poke` registers, `led`, `uptime`, `sum`, `quit`; `echo on` for serial terminals |
+| `rtos/freertos`, `rtos/zephyr` | MCX N947, under FreeRTOS / Zephyr | Jai in an RTOS application (the same `rtos/app.jai` in both): Jai's `main` as the application's, Jai calling the RTOS (`xTaskCreate`, `vTaskDelay`, `printk`, ...) and the C side, a C task calling `#program_export` procedures, the Thread module over RTOS tasks (an LED thread per colour, a Mutex, a Semaphore), and two threads checking that each task keeps its own context while the RTOS switches between them every millisecond; exits 0 when every check passed |
+
+The RTOS examples are CMake projects of their own (a FreeRTOS application
+with its startup code, `FreeRTOSConfig.h` and a linker script, which fetches
+the FreeRTOS kernel; a Zephyr application with the ojay module), built by
+`examples/CMakeLists.txt` as external projects: targets
+`rtos_freertos-mcxn947` and `rtos_zephyr-mcxn947`, with `run-` (program, run,
+show the console: `tools/run_mcxn947.py --flash --uart`) and `flash-`
+targets. `-DFREERTOS_KERNEL_PATH=` gives a FreeRTOS-Kernel checkout instead
+of fetching one; `-DZEPHYR_BASE=` a Zephyr tree (default `$ZEPHYR_BASE`, else
+`~/zephyrproject/zephyr`; without one the Zephyr example is skipped) and
+`-DZEPHYR_PYTHON=` the Python with Zephyr's packages (default: the
+workspace's `.venv`). Without the Zephyr SDK, Zephyr builds with
+`arm-none-eabi-gcc` (`ZEPHYR_TOOLCHAIN_VARIANT=cross-compile`). Each also
+builds on its own:
+
+```sh
+cmake -S examples/rtos/freertos -B build-freertos -G Ninja && ninja -C build-freertos run
+west build -b frdm_mcxn947/mcxn947/cpu0 examples/rtos/zephyr      # (-- -DOJAY=<ojay build or prefix>)
+tools/run_mcxn947.py --flash --uart build/zephyr/zephyr.elf
+```
 
 `frdm_mcxn947.jai` is the FRDM-MCXN947 support the MCX examples `#load`: the
 LED pins, peripheral clocks and resets, the NVIC, the RAM vector table
@@ -1806,7 +1949,8 @@ the MRT's clock and the core clock (SysTick) were found to differ by 0.1% to
 ```
 src/        compiler: lexer, parser, sema (types/checking), interp (#run), codegen (LLVM),
             abi (C calling conventions), driver
-runtime/    C runtime (printing, allocation, startup) and board linker scripts
+runtime/    C runtime (printing, allocation, startup) and board linker scripts; rtos/: the RTOS
+            glue and the Zephyr module; cmake/ojay.cmake: ojay_target_jai for C projects
 tools/      development tools: running images on the MCX N947, the ESP32-C6 and QEMU mps2-an505,
             converting SVD files / CMSIS headers to Jai, checking the C ABI against clang
 tests/      run tests (programs + expected output, optionally a C file linked in) and error tests

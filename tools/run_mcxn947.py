@@ -49,6 +49,16 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 RAM_START, RAM_END = 0x20000000, 0x20080000
 FLASH_START, FLASH_END = 0x00000000, 0x00200000
+SECURE_ALIAS = 0x10000000     # the flash's secure alias (Zephyr links there), the same memory
+
+
+def flash_address(a):
+    """The flash address of `a` (in flash or its secure alias), else None."""
+    if FLASH_START <= a < FLASH_END:
+        return a
+    if FLASH_START + SECURE_ALIAS <= a < FLASH_END + SECURE_ALIAS:
+        return a - SECURE_ALIAS
+    return None
 DEVICE = "MCXN947:FRDM-MCXN947"
 DEBUGGER_MAGIC = 0x5E41D0B6   # runtime/ojay_runtime.c: OJAY_DEBUGGER_MAGIC
 EXITED_MAGIC = 0xE417C0DE     # OJAY_EXITED_MAGIC
@@ -175,8 +185,8 @@ def flash_contents(path):
     pieces = []
     for i in range(e_phnum):
         p_type, p_offset, p_vaddr, p_paddr, p_filesz = struct.unpack_from("<IIIII", data, e_phoff + i * e_phentsize)
-        if p_type == 1 and p_filesz > 0 and FLASH_START <= p_paddr < FLASH_END:
-            pieces.append((p_paddr, data[p_offset:p_offset + p_filesz]))
+        if p_type == 1 and p_filesz > 0 and flash_address(p_paddr) is not None:
+            pieces.append((flash_address(p_paddr), data[p_offset:p_offset + p_filesz]))
     start = min(a for a, _ in pieces) & ~0x1FFF
     end = max(a + len(d) for a, d in pieces)
     image = bytearray(b"\xff" * ((end - start + 511) // 512 * 512))
@@ -235,7 +245,7 @@ def main():
     except (OSError, ValueError) as e:
         print(f"run_mcxn947: {args.elf}: {e}", file=sys.stderr)
         return 125
-    in_flash = FLASH_START <= base < FLASH_END
+    in_flash = flash_address(base) is not None
     if args.program_only and not in_flash:
         print(f"run_mcxn947: {args.elf} is not a flash image (link it with mcxn947-flash.ld)", file=sys.stderr)
         return 125
