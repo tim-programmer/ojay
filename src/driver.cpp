@@ -197,7 +197,8 @@ class Loader {
   std::set<std::string> loaded_;
   std::map<std::string, int> modules_;  // module name -> unit index
 
-  void load_file(const std::string& path, SourceLoc from, int unit) {
+  // `into`: where the file's statements go; null: the unit's top level.
+  void load_file(const std::string& path, SourceLoc from, int unit, std::vector<Stmt*>* into = nullptr) {
     llvm::SmallString<256> abs(path);
     llvm::sys::fs::make_absolute(abs);
     llvm::sys::path::remove_dots(abs, true);
@@ -209,18 +210,20 @@ class Loader {
     prog_.files.push_back({id, unit, key});
     std::vector<Stmt*> stmts = parse_file(ast_, sm_, id);
     std::string dir(llvm::sys::path::parent_path(path));
-    scan(stmts, dir, unit);
-    auto& tl = prog_.modules[unit].top_level;
+    scan(stmts, dir, unit, into != nullptr);
+    auto& tl = into ? *into : prog_.modules[unit].top_level;
     tl.insert(tl.end(), stmts.begin(), stmts.end());
   }
 
-  void scan(const std::vector<Stmt*>& stmts, const std::string& dir, int unit) {
+  // `conditional`: the statements are inside a top-level #if (or in a file
+  // loaded there), so the files they #load belong to their #load statement.
+  void scan(const std::vector<Stmt*>& stmts, const std::string& dir, int unit, bool conditional = false) {
     for (Stmt* s : stmts) {
       if (s->kind == NK::Load) {
         auto* l = static_cast<Load*>(s);
         std::string p = l->path;
         if (!llvm::sys::path::is_absolute(p) && !dir.empty()) p = dir + "/" + p;
-        load_file(p, s->loc, unit);
+        load_file(p, s->loc, unit, conditional ? &l->stmts : nullptr);
       } else if (s->kind == NK::Import) {
         auto* im = static_cast<Import*>(s);
         im->module_id = import_module(im->module, s->loc, dir);
@@ -232,11 +235,17 @@ class Loader {
           if (de->name.rfind("import:", 0) == 0) de->module_id = import_module(de->name.substr(7), de->loc, dir);
         }
       } else if (s->kind == NK::StaticIf) {
-        // Imports/loads inside #if blocks are loaded unconditionally; sema only
-        // makes the taken branch's imports visible.
+        // Imports inside #if blocks are loaded unconditionally; sema only makes
+        // the taken branch's imports visible. Files #loaded there are read
+        // too, but their declarations exist only when the branch is taken.
+        // Each branch may load a file the other loads.
         auto* si = static_cast<StaticIf*>(s);
-        scan(si->then_s, dir, unit);
-        scan(si->else_s, dir, unit);
+        std::set<std::string> before = loaded_;
+        scan(si->then_s, dir, unit, true);
+        std::set<std::string> after_then = std::move(loaded_);
+        loaded_ = std::move(before);
+        scan(si->else_s, dir, unit, true);
+        loaded_.insert(after_then.begin(), after_then.end());
       }
     }
   }

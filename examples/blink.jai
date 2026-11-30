@@ -1,7 +1,7 @@
 // Blink the red user LED on an NXP FRDM-MCXN947 board.
 //
 //   ojay-arm32 -O2 blink.jai -o blink.o
-//   (link with mcxn947-flash.ld, see examples/Makefile and README.md)
+//   (link with mcxn947-flash.ld; examples/CMakeLists.txt does: ninja blink-mcxn947)
 //
 // The red LED of the board's RGB LED is on pin P0_10 and is active low.
 // Register addresses come from NXP's MCUXpresso SDK headers for the MCX N947;

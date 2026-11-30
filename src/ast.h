@@ -560,6 +560,10 @@ struct UsingStmt : Stmt {
 
 struct Load : Stmt {
   std::string path;
+  // A #load inside a top-level #if: the loaded file's statements (the driver
+  // fills them in; sema collects them only when the branch is taken). A
+  // #load outside any #if puts them in the unit's top level instead.
+  std::vector<Stmt*> stmts;
   Load(SourceLoc l, std::string p) : Stmt(NK::Load, l), path(std::move(p)) {}
 };
 

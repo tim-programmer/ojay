@@ -69,8 +69,8 @@ section, which `ld.lld` honors; with other linkers pass them as `-l` options.
 ### Linking
 
 `build/lib/ojay/` (or `<prefix>/lib/ojay/` after `ninja install`) holds the
-runtime libraries and the board linker scripts. `examples/Makefile` shows
-the complete flow.
+runtime libraries and the board linker scripts. `examples/CMakeLists.txt`
+shows the complete flow for every board (see *Examples*).
 
 x86-64 Linux, with libc:
 
@@ -524,7 +524,9 @@ Implemented:
   after `#scope_file` only in their own file, so two files (of a module or
   the program, `#load`ed or not) can each have a private declaration of the
   same name. The directive in effect also applies inside top-level `#if` and
-  to what a top-level `#insert` declares.
+  to what a top-level `#insert` declares. A `#load` inside a top-level `#if`
+  (`#if CPU == .ARM32  #load "board.jai";`) declares the file's contents
+  only when its branch is taken; each branch may load the same file.
 * Compile-time execution: `#run` (see *Compile-time execution* below)
 * Metaprogramming: `#code`, `#insert`, `#expand` macros and `#modify` (see
   *Metaprogramming* below)
@@ -1756,6 +1758,49 @@ add :: (a: $T, b: T) -> T #modify { if T == s16  T = s64; return true; } { retur
   resolves names in the macro's scope (the insertion point), while inserted
   `Code` follows the rules above.
 
+## Examples
+
+`examples/` holds programs for the boards, built with CMake (compile with
+the ojay compiler of each target, then link with the platform's linker,
+the same commands as in *Linking*):
+
+```sh
+cmake -S examples -B examples/build -G Ninja   # -DOJAY=<ojay build or install prefix>
+ninja -C examples/build                        # all examples, for each board they support
+ninja -C examples/build run-timer_irq-mcxn947  # build, then run on the attached board
+```
+
+Each example has targets per board: `<name>-linux`, `<name>-mcxn947` and
+`<name>-esp32c6` build `<name>`, `<name>-mcxn947.elf` and
+`<name>-esp32c6.elf`; `run-<name>-<board>` runs one (on the board through
+`tools/run_mcxn947.py --flash` / `tools/run_esp32c6.py`, which loads it into
+SRAM); `flash-<name>-mcxn947` programs it and resets the board, so it runs
+without a debugger (console on the MCU-Link's virtual COM port);
+`flash-<name>-esp32c6` writes `<name>-esp32c6-app.bin` (made by
+`<name>-esp32c6-app`) to the ESP-IDF application partition at 0x10000.
+`-DOJAY_MCXN947_IMAGE=ram` links the MCX N947 images for SRAM instead of
+flash; their `run-` targets then leave the flash alone. Boards whose
+toolchain is missing are skipped.
+
+| Example         | Boards                   | What it shows |
+|-----------------|--------------------------|---------------|
+| `hello`         | Linux, MCX N947, ESP32-C6 | a tour of the language |
+| `blink`         | MCX N947                 | the red LED from registers written by hand, timed by polling SysTick |
+| `timer_irq`     | MCX N947                 | a `#c_call` procedure as an interrupt handler: the vector table copied to a `#align 256` global and VTOR pointed at it, the MRT timer interrupting 1000 times a second, `#asm` (`cpsie`, `dsb`/`isb`, `wfi`), and the timer's count compared with the runtime's clock |
+| `breathe`       | MCX N947                 | the RGB LED fading through the colours by software PWM from the timer interrupt (12800 a second), with a gamma-corrected brightness curve computed by `#run` (Math's `cos` and `pow` at compile time) into a constant table, checked by `#assert` and previewed in the build log |
+| `rgb_threads`   | MCX N947                 | the Thread module on bare metal: a thread per LED colour and a busy one counting primes, first cooperative, then with 1 ms time slices (the blinkers' worst lateness drops from about 35 ms to 0), with a Mutex and a Semaphore |
+| `chip_info`     | Linux, MCX N947, ESP32-C6 | each CPU identified through `#asm` (`cpuid`, `mrs` of CONTROL/PRIMASK/MSP/MSPLIM, `csrr` of the machine ID CSRs) and each chip through its ID registers (the MCX N947's SYSCON IDs, the ESP32-C6's MAC from eFuse), a CRC-32 table made by `#run` and checked by `#assert` while compiling, `#run,host` |
+| `monitor`       | Linux, MCX N947, ESP32-C6 | an interactive console (the Console and String modules): `peek` / `poke` registers, `led`, `uptime`, `sum`, `quit`; `echo on` for serial terminals |
+
+`frdm_mcxn947.jai` is the FRDM-MCXN947 support the MCX examples `#load`: the
+LED pins, peripheral clocks and resets, the NVIC, the RAM vector table
+(`set_interrupt_handler`) and the MRT. Interrupt handlers are `#c_call`
+procedures (the Cortex-M saves the caller-saved registers on exception
+entry); they have no context, so what they call must be `#c_call` too
+(`read`, `write`, `led_set`, `led_toggle`, `mrt_acknowledge`). On the board
+the MRT's clock and the core clock (SysTick) were found to differ by 0.1% to
+1% depending on how the program was started.
+
 ## Layout
 
 ```
@@ -1765,5 +1810,5 @@ runtime/    C runtime (printing, allocation, startup) and board linker scripts
 tools/      development tools: running images on the MCX N947, the ESP32-C6 and QEMU mps2-an505,
             converting SVD files / CMSIS headers to Jai, checking the C ABI against clang
 tests/      run tests (programs + expected output, optionally a C file linked in) and error tests
-examples/   sample programs
+examples/   programs for the boards, with their CMake build (see *Examples*)
 ```

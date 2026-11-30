@@ -1268,8 +1268,9 @@ class Checker : public InterpHost {
             scope_->imports.push_back(m);
           break;
         }
-        case NK::Load:
-          break;  // handled by the driver
+        case NK::Load:  // read by the driver; under an #if its statements are here
+          if (!static_cast<Load*>(s)->stmts.empty()) collect(static_cast<Load*>(s)->stmts, false);
+          break;
         case NK::StaticIf:
           static_ifs.push_back({static_cast<StaticIf*>(s), fs});
           break;
