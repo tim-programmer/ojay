@@ -49,7 +49,7 @@ runtime (the same commands as in README.md) and runs the result. ARM32
   qemu         qemu-system-arm -M mps2-an505 (PATH, ~/.local/xpack or
                $OJAY_QEMU_ARM), with semihosting
 otherwise they are only linked and checked. Override with
---arm=board|board-flash|board-uart|qemu|qemu-uart|none (board-flash programs
+--arm=board|board-flash|board-uart|qemu|qemu-uart|none|skip (board-flash programs
 each test into flash; board-uart runs RAM images without semihosting and reads
 their output from the board's UART, which also carries what they write to
 stderr; qemu-uart does the same under QEMU with mps2-an505-uart.ld, through
@@ -419,16 +419,21 @@ def make_configs(build_dir, arm_mode, riscv_mode, riscv_fpu_mode, aarch64_mode="
             configs_a64 = [Config("aarch64 -O0", a64, link_a64, a64_run, [a64_gcc, "-c", "-O0"]),
                            Config("aarch64 -O2", a64 + ["-O2"], link_a64, a64_run, [a64_gcc, "-c", "-O2"])]
 
+    configs_arm = [
+        Config("arm32 -O0" + arm_suffix, [arm], arm_link, arm_run,
+               ["arm-none-eabi-gcc"] + ARM_GCC_FLAGS + ["-c", "-O0"]),
+        Config("arm32 -O2" + arm_suffix, [arm, "-O2"], arm_link, arm_run,
+               ["arm-none-eabi-gcc"] + ARM_GCC_FLAGS + ["-c", "-O2"]),
+    ]
+    if arm_mode == "skip" or not shutil.which("arm-none-eabi-gcc"):
+        configs_arm = []
+        where = "skipped" if arm_mode == "skip" else "toolchain (arm-none-eabi-gcc) not found; skipped"
     return [
         Config("x86_64 -O0", [x64], link_hosted, None, ["cc", "-c", "-O0"]),
         Config("x86_64 -O2", [x64, "-O2"], link_hosted, None, ["cc", "-c", "-O2"]),
         Config("x86_64 static", [x64, "-O1", "--no-pic"], link_static, None,
                ["cc", "-c", "-O2", "-fno-pic", "-ffreestanding", "-fno-stack-protector"]),
-        Config("arm32 -O0" + arm_suffix, [arm], arm_link, arm_run,
-               ["arm-none-eabi-gcc"] + ARM_GCC_FLAGS + ["-c", "-O0"]),
-        Config("arm32 -O2" + arm_suffix, [arm, "-O2"], arm_link, arm_run,
-               ["arm-none-eabi-gcc"] + ARM_GCC_FLAGS + ["-c", "-O2"]),
-    ] + configs_rv + configs_fpu + configs_a64, where, rv_where, fpu_where, a64_where
+    ] + configs_arm + configs_rv + configs_fpu + configs_a64, where, rv_where, fpu_where, a64_where
 
 
 def runner_cmd(runner, exe, args):
@@ -457,8 +462,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--build-dir", default=os.path.join(REPO, "build"))
     ap.add_argument("--filter", default="")
-    ap.add_argument("--arm", choices=["auto", "board", "board-flash", "board-uart", "qemu", "qemu-uart", "none"], default="auto",
-                    help="where to execute ARM32 tests (default: auto)")
+    ap.add_argument("--arm", choices=["auto", "board", "board-flash", "board-uart", "qemu", "qemu-uart", "none", "skip"],
+                    default="auto", help="where to execute ARM32 tests (default: auto; skip: not even link them)")
     ap.add_argument("--riscv", choices=["auto", "board", "none", "skip"], default="auto",
                     help="where to execute RISC-V tests (default: auto)")
     ap.add_argument("--riscv-fpu", choices=["auto", "none", "skip"], default="auto",

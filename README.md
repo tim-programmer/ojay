@@ -28,7 +28,7 @@ python3 tests/run_tests.py      # or: ctest --test-dir build
 ARM32 tests run on an attached FRDM-MCXN947 when one is connected, otherwise
 under `qemu-system-arm` if installed (on `PATH`, in `~/.local/xpack/*/bin` or
 as `$OJAY_QEMU_ARM`), otherwise they are only built
-(`--arm=board|board-flash|board-uart|qemu|qemu-uart|none` to choose;
+(`--arm=board|board-flash|board-uart|qemu|qemu-uart|none|skip` to choose;
 `board-flash` programs every test into flash, through OpenOCD; `board-uart`
 and `qemu-uart` run them without semihosting, with the console on the UART).
 OpenOCD is needed for the board.
@@ -85,6 +85,23 @@ sets `OJAY_PREFIX`, `OJAY_LIB` (`lib/ojay`), `OJAY_TOOLS`, `OJAY_ARM32`,
 project; `tests/run_tests.py` installs the build into a temporary prefix
 and builds and runs it there (`--install=auto|none`). The examples build
 against an install with `-DOJAY=<prefix>`.
+
+### Arch Linux package
+
+`packaging/arch/PKGBUILD` builds the package `ojay-git` from git (the
+GitHub repository, or another clone given as `OJAY_GIT_URL`, e.g.
+`OJAY_GIT_URL=file://$(git rev-parse --show-toplevel)` for this one's
+committed state), installs it under `/usr` with the CMake install above
+and runs the host's tests in `check()` (`run_tests.py --arm skip --riscv
+skip ...`):
+
+```sh
+cd packaging/arch && makepkg -si
+```
+
+It depends on LLVM 23's `llvm-libs` (the compilers link its shared
+library) and Python (the tools); the cross toolchains, `lld`, OpenOCD and
+QEMU are optional dependencies.
 
 ## Usage
 
@@ -1990,6 +2007,7 @@ runtime/    C runtime (printing, allocation, startup) and board linker scripts; 
             glue and the Zephyr module; cmake/ojay.cmake: ojay_target_jai for C projects
 tools/      development tools: running images on the MCX N947, the ESP32-C6 and QEMU mps2-an505,
             converting SVD files / CMSIS headers to Jai, checking the C ABI against clang
+packaging/  arch/PKGBUILD: the Arch Linux package
 tests/      run tests (programs + expected output, optionally a C file linked in), error tests,
             install/ (a find_package(ojay) project built against an install)
 cmake/      ojayConfig.cmake (the CMake package)

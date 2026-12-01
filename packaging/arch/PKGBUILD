@@ -1,0 +1,63 @@
+# Arch Linux package for ojay, built from git: the compilers (ojay-x86_64,
+# ojay-arm32, ojay-riscv), their runtime libraries, board linker scripts, RTOS
+# glue, the CMake package (find_package(ojay)) and the board tools, installed
+# under /usr by ojay's CMake install (see README.md, Installing).
+#
+#   cd packaging/arch && makepkg -si
+#
+# OJAY_GIT_URL=<git URL> builds from another clone, e.g. the local one (its
+# committed state): OJAY_GIT_URL=file://$(git rev-parse --show-toplevel) makepkg The compilers link LLVM's shared library,
+# so the package is rebuilt when llvm-libs changes major version.
+
+pkgname=ojay-git
+pkgver=0.1.0.r0.g0000000
+pkgrel=1
+pkgdesc="A compiler for the Jai programming language (LLVM backend): x86-64 Linux, Cortex-M33 and RISC-V bare metal, FreeRTOS and Zephyr"
+arch=('x86_64')
+url="https://github.com/tim-programmer/ojay"
+license=('Apache-2.0')
+depends=('llvm-libs>=23' 'llvm-libs<24' 'libstdc++' 'libgcc' 'glibc' 'python')
+makedepends=('git' 'cmake' 'ninja' 'llvm>=23' 'llvm<24' 'clang>=23' 'clang<24')
+checkdepends=('lld')
+optdepends=(
+  'lld: linking static x86-64 programs without libc (ld.lld)'
+  'arm-none-eabi-gcc: linking Cortex-M33 programs'
+  'arm-none-eabi-newlib: libc and libm for Cortex-M33 programs'
+  'openocd: running programs on the FRDM-MCXN947 (share/ojay/tools/run_mcxn947.py)'
+  'qemu-system-arm: running Cortex-M33 programs under QEMU (mps2-an505)'
+  'aarch64-linux-gnu-gcc: linking AArch64 Linux programs'
+)
+provides=('ojay')
+conflicts=('ojay')
+# The runtime libraries are static archives (makepkg removes those by default),
+# and many hold ARM or RISC-V code that the host's strip must not touch.
+options=('staticlibs' '!strip' '!lto' '!debug')
+source=("ojay::git+${OJAY_GIT_URL:-https://github.com/tim-programmer/ojay.git}")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd ojay
+  local version
+  version=$(sed -n 's/^project(ojay VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)
+  printf '%s.r%s.g%s' "$version" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+build() {
+  cmake -S ojay -B build -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX=/usr
+  cmake --build build
+}
+
+check() {
+  # The host's tests (x86-64 Linux, and the error tests); the boards, QEMU,
+  # cross toolchains and RTOS examples are left out.
+  python3 ojay/tests/run_tests.py --build-dir build --arm skip --riscv skip --riscv-fpu skip \
+    --aarch64 skip --rtos none --install none
+}
+
+package() {
+  DESTDIR="$pkgdir" cmake --install build
+  # Release builds: the compilers stripped here (the runtime archives are not).
+  strip --strip-unneeded "$pkgdir"/usr/bin/ojay-*
+}

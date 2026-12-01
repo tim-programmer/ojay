@@ -1,0 +1,6 @@
+# makepkg's work
+/src/
+/pkg/
+/ojay/
+*.pkg.tar.*
+*.log
