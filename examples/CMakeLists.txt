@@ -44,7 +44,7 @@ set(OJAY_MCXN947_IMAGE "flash" CACHE STRING "MCX N947 images: flash (mcxn947-fla
 set_property(CACHE OJAY_MCXN947_IMAGE PROPERTY STRINGS flash ram)
 
 set(OJAY_LIB "${OJAY}/lib/ojay")
-set(OJAY_TOOLS "${_ojay_root}/tools")
+set(OJAY_TOOLS "${OJAY}/share/ojay/tools")   # (the board runners)
 find_package(Python3 COMPONENTS Interpreter)
 
 # ---------------------------------------------------------------- toolchains

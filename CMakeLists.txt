@@ -169,6 +169,26 @@ foreach(f ${OJAY_SUPPORT_FILES})
   list(APPEND OJAY_SUPPORT_OUTPUTS ${out})
 endforeach()
 
+# The development tools (board runners, regs2jai.py), in share/ojay/tools.
+set(OJAY_TOOL_SCRIPTS run_mcxn947.py run_esp32c6.py run_mps2.py regs2jai.py)
+set(OJAY_TOOL_FILES mcxn947.cfg)
+foreach(f ${OJAY_TOOL_SCRIPTS} ${OJAY_TOOL_FILES})
+  set(out ${CMAKE_BINARY_DIR}/share/ojay/tools/${f})
+  add_custom_command(OUTPUT ${out}
+    COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_SOURCE_DIR}/tools/${f} ${out}
+    DEPENDS ${CMAKE_SOURCE_DIR}/tools/${f} VERBATIM)
+  list(APPEND OJAY_SUPPORT_OUTPUTS ${out})
+endforeach()
+
+# The CMake package (find_package(ojay)): lib/cmake/ojay, and the version for
+# lib/ojay/cmake/ojay.cmake.
+include(CMakePackageConfigHelpers)
+set(OJAY_PACKAGE_DIR ${CMAKE_BINARY_DIR}/lib/cmake/ojay)
+configure_file(cmake/ojayConfig.cmake ${OJAY_PACKAGE_DIR}/ojayConfig.cmake COPYONLY)
+write_basic_package_version_file(${OJAY_PACKAGE_DIR}/ojayConfigVersion.cmake
+  VERSION ${PROJECT_VERSION} COMPATIBILITY SameMinorVersion)
+file(WRITE ${OJAY_RUNTIME_DIR}/cmake/version.cmake "set(OJAY_VERSION ${PROJECT_VERSION})\n")
+
 add_custom_target(ojay_runtime ALL DEPENDS ${OJAY_RUNTIME_LIBS} ${OJAY_BOARD_OUTPUTS} ${OJAY_SUPPORT_OUTPUTS})
 
 # ---------------------------------------------------------------- tests
@@ -181,8 +201,25 @@ if(Python3_FOUND)
 endif()
 
 # ---------------------------------------------------------------- install
+#
+# cmake --install build --prefix <prefix> (or ninja -C build install): the same
+# layout as the build tree, which is relocatable:
+#   bin/ojay-*                    the compilers
+#   lib/ojay/                     runtime libraries, boards/ (linker scripts),
+#                                 rtos/ (RTOS glue, the Zephyr module), cmake/ojay.cmake
+#   lib/cmake/ojay/               find_package(ojay)
+#   share/ojay/tools/             board runners, regs2jai.py
+#   share/doc/ojay/               README.md, LICENSE.md
 
 install(TARGETS ojay-x86_64 ojay-arm32 ojay-riscv RUNTIME DESTINATION bin)
 install(FILES ${OJAY_RUNTIME_LIBS} DESTINATION lib/ojay)
 install(FILES ${OJAY_BOARD_SCRIPTS} DESTINATION lib/ojay/boards)
 install(DIRECTORY runtime/rtos runtime/cmake DESTINATION lib/ojay)
+install(FILES ${OJAY_RUNTIME_DIR}/cmake/version.cmake DESTINATION lib/ojay/cmake)
+install(FILES ${OJAY_PACKAGE_DIR}/ojayConfig.cmake ${OJAY_PACKAGE_DIR}/ojayConfigVersion.cmake
+  DESTINATION lib/cmake/ojay)
+list(TRANSFORM OJAY_TOOL_SCRIPTS PREPEND tools/)
+list(TRANSFORM OJAY_TOOL_FILES PREPEND tools/)
+install(PROGRAMS ${OJAY_TOOL_SCRIPTS} DESTINATION share/ojay/tools)
+install(FILES ${OJAY_TOOL_FILES} DESTINATION share/ojay/tools)
+install(FILES README.md LICENSE.md DESTINATION share/doc/ojay)

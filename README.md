@@ -49,6 +49,43 @@ linked (`--riscv-fpu=auto|none|skip`).
 The build produces `build/bin/ojay-*`, plus the runtime libraries and board
 linker scripts in `build/lib/ojay/`.
 
+### Installing
+
+```sh
+cmake --install build --prefix ~/.local/ojay     # or: cmake -DCMAKE_INSTALL_PREFIX=... ; ninja -C build install
+```
+
+The install has the same layout as the build tree, so either can be used as
+`<ojay>` below, and it can be moved:
+
+| Path                  | What it holds |
+|-----------------------|---------------|
+| `bin/ojay-*`          | the compilers |
+| `lib/ojay/`           | the runtime libraries (`libojayrt_*.a`), `boards/` (linker scripts), `rtos/` (the RTOS glue and the Zephyr module), `cmake/ojay.cmake` |
+| `lib/cmake/ojay/`     | the CMake package: `find_package(ojay)` |
+| `share/ojay/tools/`   | `run_mcxn947.py` (with `mcxn947.cfg`), `run_esp32c6.py`, `run_mps2.py`, `regs2jai.py` |
+| `share/doc/ojay/`     | this README and the licence |
+
+A CMake project uses it with `find_package(ojay)` (the prefix in
+`CMAKE_PREFIX_PATH`, or `-Dojay_DIR=<ojay>/lib/cmake/ojay`):
+
+```cmake
+find_package(ojay 0.1 REQUIRED)
+add_executable(app main.c)
+ojay_target_jai(app logic.jai ARCH x86_64)            # arm32 (default), riscv, x86_64; OS none|freertos|zephyr
+target_link_libraries(app PRIVATE ojay::rt_x86_64_hosted)
+```
+
+`ojay_target_jai` compiles the Jai file (rebuilt when it or a file it
+`#load`s changes) into an object of the target. Each runtime library is an
+imported target `ojay::rt_<name>` (`ojay::rt_arm32_baremetal`,
+`ojay::rt_arm32_freertos`, `ojay::rt_riscv32_esp32c6`, ...). The package also
+sets `OJAY_PREFIX`, `OJAY_LIB` (`lib/ojay`), `OJAY_TOOLS`, `OJAY_ARM32`,
+`OJAY_RISCV`, `OJAY_X86_64` and `OJAY_VERSION`. `tests/install` is such a
+project; `tests/run_tests.py` installs the build into a temporary prefix
+and builds and runs it there (`--install=auto|none`). The examples build
+against an install with `-DOJAY=<prefix>`.
+
 ## Usage
 
 The compilers only compile: each run turns one Jai program (plus whatever it
@@ -361,7 +398,7 @@ into the C application with the RTOS runtime and the RTOS glue:
 | `rtos/ojay_rtos.h`            | what the runtime and the Thread module need from the RTOS: heap, scheduler lock, clock, sleep, tasks, mutexes, semaphores (and a console) |
 | `rtos/freertos/ojay_freertos.c`, `ojay_freertos.h` | that over FreeRTOS: compile the `.c` with the application, include the `.h` at the end of `FreeRTOSConfig.h` |
 | `rtos/zephyr/`                | a Zephyr module (`EXTRA_ZEPHYR_MODULES`, `CONFIG_OJAY=y`) holding that over Zephyr: it links the runtime, turns on what the Jai code needs and defines `ojay_target_jai` |
-| `cmake/ojay.cmake`            | `ojay_target_jai(<target> <file.jai> [OS ...] [OPTIONS ...])`: compiles the Jai file (rebuilt when it or a file it `#load`s changes) into an object of the target |
+| `cmake/ojay.cmake`            | `ojay_target_jai(<target> <file.jai> [ARCH ...] [OS ...] [OPTIONS ...])` and the runtimes as `ojay::rt_<name>` (also through `find_package(ojay)`, see *Installing*) |
 
 A FreeRTOS application (`examples/rtos/freertos/CMakeLists.txt`):
 
@@ -369,7 +406,7 @@ A FreeRTOS application (`examples/rtos/freertos/CMakeLists.txt`):
 include(<ojay>/lib/ojay/cmake/ojay.cmake)
 add_executable(app startup.c main.c ${OJAY_LIB}/rtos/freertos/ojay_freertos.c)
 ojay_target_jai(app app.jai OS freertos)
-target_link_libraries(app PRIVATE freertos_kernel freertos_config ${OJAY_LIB}/libojayrt_arm32_freertos.a m)
+target_link_libraries(app PRIVATE freertos_kernel freertos_config ojay::rt_arm32_freertos m)
 ```
 
 ```c
@@ -1953,6 +1990,8 @@ runtime/    C runtime (printing, allocation, startup) and board linker scripts; 
             glue and the Zephyr module; cmake/ojay.cmake: ojay_target_jai for C projects
 tools/      development tools: running images on the MCX N947, the ESP32-C6 and QEMU mps2-an505,
             converting SVD files / CMSIS headers to Jai, checking the C ABI against clang
-tests/      run tests (programs + expected output, optionally a C file linked in) and error tests
+tests/      run tests (programs + expected output, optionally a C file linked in), error tests,
+            install/ (a find_package(ojay) project built against an install)
+cmake/      ojayConfig.cmake (the CMake package)
 examples/   programs for the boards, with their CMake build (see *Examples*)
 ```

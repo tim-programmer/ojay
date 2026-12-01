@@ -15,7 +15,8 @@
 #     of the executable;
 #   * lib/ojay/rtos/freertos: ojay_freertos.h, included at the end of
 #     FreeRTOSConfig.h, and ojay_freertos.c, compiled with the application;
-#   * libojayrt_arm32_freertos.a, the runtime, linked after the objects.
+#   * libojayrt_arm32_freertos.a, the runtime (ojay::rt_arm32_freertos), linked
+#     after the objects.
 cmake_minimum_required(VERSION 3.20)
 if(NOT CMAKE_TOOLCHAIN_FILE)
   set(CMAKE_TOOLCHAIN_FILE "${CMAKE_CURRENT_SOURCE_DIR}/arm-none-eabi.cmake")
@@ -61,14 +62,13 @@ ojay_target_jai(app ../app.jai OS freertos)
 target_link_options(app PRIVATE
   -T "${CMAKE_CURRENT_SOURCE_DIR}/mcxn947-freertos.ld" "-L${OJAY_LIB}/boards"
   "-Wl,-Map=${CMAKE_CURRENT_BINARY_DIR}/freertos_app.map")
-target_link_libraries(app PRIVATE "${OJAY_LIB}/libojayrt_arm32_freertos.a" m)
-set_property(TARGET app APPEND PROPERTY LINK_DEPENDS
-  "${CMAKE_CURRENT_SOURCE_DIR}/mcxn947-freertos.ld" "${OJAY_LIB}/libojayrt_arm32_freertos.a")
+target_link_libraries(app PRIVATE ojay::rt_arm32_freertos m)
+set_property(TARGET app APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/mcxn947-freertos.ld")
 
 # ---------------------------------------------------------------- running it
 
 find_package(Python3 COMPONENTS Interpreter)
-set(_runner "${_ojay_root}/tools/run_mcxn947.py")
+set(_runner "${OJAY_TOOLS}/run_mcxn947.py")
 if(Python3_Interpreter_FOUND AND EXISTS "${_runner}")
   # --uart: the program's console is the UART (FreeRTOS takes no semihosting);
   # the runner reads its exit status from the core once it has stopped.

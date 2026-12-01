@@ -71,6 +71,11 @@ from $FREERTOS_KERNEL_PATH, else it is fetched once. Zephyr is $ZEPHYR_BASE,
 else ~/zephyrproject/zephyr (Python: $OJAY_ZEPHYR_PYTHON, else the
 workspace's .venv); without $ZEPHYR_TOOLCHAIN_VARIANT / $ZEPHYR_SDK_INSTALL_DIR
 it builds with arm-none-eabi-gcc (cross-compile). A missing RTOS is skipped.
+
+The install: `cmake --install` of the build into a temporary prefix, then
+tests/install (a C program with Jai code, using find_package(ojay)) is built
+against it and run; its output must equal tests/install/expected.out
+(--install=auto|none).
 """
 import argparse
 import glob
@@ -237,6 +242,27 @@ def rtos_examples(build_dir, mode, on_board, verbose):
         if verbose:
             print(f"ok   examples/rtos/{name} [{label}]")
     return passed, failures, notes
+
+
+def install_check(build_dir, tmp):
+    """Installs the build into a prefix under tmp and builds and runs
+    tests/install against it. Returns None, or what went wrong."""
+    prefix = os.path.join(tmp, "prefix")
+    bdir = os.path.join(tmp, "install-test")
+    for cmd in (["cmake", "--install", build_dir, "--prefix", prefix],
+                ["cmake", "-S", os.path.join(ROOT, "install"), "-B", bdir, "-DCMAKE_PREFIX_PATH=" + prefix]
+                + (["-G", "Ninja"] if shutil.which("ninja") else []),
+                ["cmake", "--build", bdir]):
+        r = subprocess.run(cmd, capture_output=True, timeout=600)
+        if r.returncode != 0:
+            return f"{' '.join(cmd[:2])} failed:\n" + (r.stdout + r.stderr).decode(errors="replace")[-4000:]
+    r = subprocess.run([os.path.join(bdir, "install_test")], capture_output=True, timeout=60)
+    with open(os.path.join(ROOT, "install", "expected.out")) as f:
+        want = f.read()
+    out = r.stdout.decode(errors="replace")
+    if r.returncode != 0 or out != want:
+        return f"exit {r.returncode}\n--- got\n{out}--- want\n{want}"
+    return None
 
 
 class Config:
@@ -442,6 +468,8 @@ def main():
     ap.add_argument("--rtos", choices=["auto", "build", "none"], default="auto",
                     help="the RTOS examples: built and, with the ARM32 tests on the board, run (auto), "
                          "only built, or not at all")
+    ap.add_argument("--install", choices=["auto", "none"], default="auto",
+                    help="install the build into a temporary prefix and build tests/install against it")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args()
 
@@ -552,6 +580,15 @@ def main():
         with open(os.path.join(regs_dir, name[:-4] + ".out")) as f:
             want_out = f.read()
         check_program(name, src, want_out, 0)
+
+    if args.install == "auto" and (not args.filter or args.filter == "install"):
+        problem = install_check(os.path.abspath(args.build_dir), tmp)
+        if problem:
+            failures.append(("tests/install", "install", problem))
+        else:
+            passed += 1
+            if args.verbose:
+                print("ok   tests/install [install]")
 
     rtos_notes = []
     if not args.filter or args.filter == "rtos":
