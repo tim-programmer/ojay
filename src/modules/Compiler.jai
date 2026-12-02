@@ -79,6 +79,8 @@ Operator_Type :: enum u32 {
     LOGICAL_OR       :: 0x105;  // ||
     SHIFT_LEFT       :: 0x106;  // <<
     SHIFT_RIGHT      :: 0x107;  // >>
+    ROTATE_LEFT      :: 0x108;  // <<<
+    ROTATE_RIGHT     :: 0x109;  // >>>
     PLUS_EQUALS      :: 0x110;  // +=
     MINUS_EQUALS     :: 0x111;
     TIMES_EQUALS     :: 0x112;
@@ -89,6 +91,8 @@ Operator_Type :: enum u32 {
     BITWISE_XOR_EQUALS :: 0x117;
     SHIFT_LEFT_EQUALS  :: 0x118;
     SHIFT_RIGHT_EQUALS :: 0x119;
+    ROTATE_LEFT_EQUALS  :: 0x11A;
+    ROTATE_RIGHT_EQUALS :: 0x11B;
     DEREFERENCE      :: 0x120;  // unary: x.*
     SPREAD           :: 0x121;  // unary: `..x`, an argument (a call's or a struct literal's) spread out
 }
@@ -312,6 +316,8 @@ Code_Procedure_Header :: struct {
         COMPILER    :: 0x10;
         SHORT_LAMBDA :: 0x20;  // ojay: `(params) => expression`
         INSERT_GENERATOR :: 0x40;  // ojay: `#insert -> T { ... }` (no arguments; the one result's type)
+        NO_CALL     :: 0x80;   // ojay's value: #no_call (no other effect)
+        ENTRY_POINT :: 0x100;  // ojay's value: #entry_point
     }
     name: string;
     procedure_flags: Flags;

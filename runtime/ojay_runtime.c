@@ -989,12 +989,16 @@ static void out_f64(Out *o, double x) {
   }
 }
 
+/* Values printed may sit at any address (members of #no_padding structs):
+   they are read with memcpy, which compiles to plain loads where that is safe. */
+#define LOAD(T, p) ({ T load_tmp_; __builtin_memcpy(&load_tmp_, (p), sizeof load_tmp_); load_tmp_; })
+
 static int64_t read_int(const void *p, int64_t size, int is_signed) {
   switch (size) {
-    case 1: return is_signed ? (int64_t) * (const int8_t *)p : (int64_t) * (const uint8_t *)p;
-    case 2: return is_signed ? (int64_t) * (const int16_t *)p : (int64_t) * (const uint16_t *)p;
-    case 4: return is_signed ? (int64_t) * (const int32_t *)p : (int64_t) * (const uint32_t *)p;
-    default: return *(const int64_t *)p;
+    case 1: return is_signed ? (int64_t)LOAD(int8_t, p) : (int64_t)LOAD(uint8_t, p);
+    case 2: return is_signed ? (int64_t)LOAD(int16_t, p) : (int64_t)LOAD(uint16_t, p);
+    case 4: return is_signed ? (int64_t)LOAD(int32_t, p) : (int64_t)LOAD(uint32_t, p);
+    default: return LOAD(int64_t, p);
   }
 }
 
@@ -1174,20 +1178,20 @@ static void print_value(Out *o, const OTypeInfo *t, const void *v, int depth) {
     case TI_BOOL: out_cstr(o, *(const uint8_t *)v ? "true" : "false"); return;
     case TI_INTEGER:
       if (((const OTypeInfoInteger *)t)->is_signed) out_s64(o, read_int(v, t->runtime_size, 1));
-      else if (t->runtime_size == 8) out_u64(o, *(const uint64_t *)v);
+      else if (t->runtime_size == 8) out_u64(o, LOAD(uint64_t, v));
       else out_u64(o, (uint64_t)read_int(v, t->runtime_size, 0));
       return;
     case TI_FLOAT:
-      out_f64(o, t->runtime_size == 4 ? (double)*(const float *)v : *(const double *)v);
+      out_f64(o, t->runtime_size == 4 ? (double)LOAD(float, v) : LOAD(double, v));
       return;
     case TI_STRING: {
-      const OString *s = (const OString *)v;
-      out_bytes(o, s->data, s->count);
+      OString s = LOAD(OString, v);
+      out_bytes(o, s.data, s.count);
       return;
     }
     case TI_POINTER:
     case TI_PROCEDURE: {
-      uintptr_t p = *(const uintptr_t *)v;
+      uintptr_t p = LOAD(uintptr_t, v);
       if (!p) out_cstr(o, "null");
       else out_hex(o, (uint64_t)p);
       return;
@@ -1200,9 +1204,9 @@ static void print_value(Out *o, const OTypeInfo *t, const void *v, int depth) {
         count = at->array_count;
         data = (const uint8_t *)v;
       } else {
-        const OString *view = (const OString *)v; /* same layout as a view */
-        count = view->count;
-        data = view->data;
+        OString view = LOAD(OString, v); /* same layout as a view */
+        count = view.count;
+        data = view.data;
       }
       out_bytes(o, "[", 1);
       for (int64_t i = 0; i < count; ++i) {
@@ -1222,11 +1226,11 @@ static void print_value(Out *o, const OTypeInfo *t, const void *v, int depth) {
     case TI_ENUM: print_enum(o, t, v); return;
     case TI_VARIANT: print_value(o, ((const OTypeInfoVariant *)t)->variant_of, v, depth); return;
     case TI_ANY: {
-      const OAny *a = (const OAny *)v;
-      print_value(o, a->type, a->value, depth + 1);
+      OAny a = LOAD(OAny, v);
+      print_value(o, a.type, a.value, depth + 1);
       return;
     }
-    case TI_TYPE: print_type_name(o, *(const OTypeInfo *const *)v, 0); return;
+    case TI_TYPE: print_type_name(o, LOAD(const OTypeInfo *, v), 0); return;
     default: out_cstr(o, "(unknown)"); return;
   }
 }

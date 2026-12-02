@@ -1,0 +1,5 @@
+compile time / run time
+show(a * 2 + 1) = 41
+show(a) = 20
+failed: check(a > 100)
+true

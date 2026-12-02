@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <map>
 #include <memory>
+#include <set>
 #include <optional>
 #include <unordered_set>
 #include <unordered_set>
@@ -28,6 +29,7 @@ extern const char* const kScalarSource;   // scalar.jai: min, max, abs
 namespace {
 
 using i128 = __int128;
+using u128 = unsigned __int128;
 
 bool int_fits(i128 v, const Type* t) {
   if (t->is_signed) {
@@ -231,7 +233,10 @@ class Checker : public InterpHost {
       // (also to its top-level #if conditions: `#if CPU == .X64`).
       scope_->imports.push_back(preload_);
       scope_->imports.push_back(core_);
+      collect_unit_ = (int)i;
       collect(prog_.modules[i].top_level, false);
+      check_module_arguments_used((int)i);
+      collect_unit_ = -1;
       auto& im = scope_->imports;
       std::erase(im, preload_);
       std::erase(im, core_);
@@ -366,6 +371,8 @@ class Checker : public InterpHost {
   std::unordered_map<For*, MacroExpansion*> for_expansions_;  // a for over a value -> its expansion
   Symbol* context_sym_ = nullptr;   // `context`
   bool lazy_collect_ = false;       // collecting the Preload: declarations are not resolved eagerly
+  int collect_unit_ = -1;           // the unit (prog_.modules) whose top level is being collected
+  std::set<int> units_with_params_; // units whose #module_parameters were declared
   bool context_ready_ = false;
   bool context_resolving_ = false;
   Type* context_type_ = nullptr;
@@ -776,6 +783,24 @@ class Checker : public InterpHost {
 
   static bool is_caller_location(const Expr* e) {
     return e && e->kind == NK::Directive && static_cast<const DirectiveExpr*>(e)->name == "caller_location";
+  }
+  static bool is_caller_code(const Expr* e) {
+    return e && e->kind == NK::Directive && static_cast<const DirectiveExpr*>(e)->name == "caller_code";
+  }
+
+  // The argument a call passes for a `#caller_code` default: the call itself as Code,
+  // meaning what it means where the call is.
+  Expr* caller_code_of(Call* c) {
+    CodeEntry ce;
+    ce.expr = clone_expr(ast_, c);
+    ce.loc = c->loc;
+    ce.scope = scope_;
+    ce.macro_id = macros_.empty() ? 0 : macros_.back().id;
+    codes_.push_back(ce);
+    auto* e = ast_.make<DirectiveExpr>(c->loc, "caller_code", nullptr);
+    e->type = T.code_t;
+    e->cv = ConstValue::code((i128)codes_.size());
+    return e;
   }
 
   // The argument a call at `loc` passes for a `#caller_location` default.
@@ -1233,6 +1258,64 @@ class Checker : public InterpHost {
 
   // `nested`: statements of a taken #if branch or a top-level #insert, which
   // belong to the file of the statement that made them (cur_file_scope_).
+  // `#module_parameters (A := 1, B: int = 2) (C := false);`: constants of the
+  // module, given by the import that made this instance (else their defaults),
+  // and the program parameters, given by the main program.
+  void declare_module_parameters(ModuleParams* mp) {
+    if (collect_unit_ <= 0) fail(mp->loc, "#module_parameters is only allowed in a module");
+    ModuleUnit& u = prog_.modules[(size_t)collect_unit_];
+    if (!units_with_params_.insert(collect_unit_).second) fail(mp->loc, "a module can only have one #module_parameters");
+    auto declare_list = [&](std::vector<Decl*>& params, const std::vector<ImportArg>* args, int importer,
+                            const char* what) {
+      if (args)
+        for (const ImportArg& a : *args) {
+          bool found = false;
+          for (Decl* p : params) found |= p->names[0].name == a.name;
+          if (!found)
+            fail(a.loc, "'", a.name, "' is not one of module \"", u.name, "\"'s ", what, " (#module_parameters at ",
+                 sm_.get(mp->loc.file).path, ":", mp->loc.line, ")");
+        }
+      std::vector<Stmt*> decls;
+      for (Decl* p : params) {
+        const ImportArg* given = nullptr;
+        if (args)
+          for (const ImportArg& a : *args)
+            if (a.name == p->names[0].name) given = &a;
+        auto* c = ast_.make<Decl>(p->loc);
+        c->names = p->names;
+        c->is_const = true;
+        c->type_expr = p->type_expr;
+        if (given) {
+          auto* v = ast_.make<DirectiveExpr>(given->loc, "module_argument", given->value);
+          v->arg_unit = importer;
+          c->values.push_back(v);
+        } else if (!p->values.empty()) {
+          c->values.push_back(p->values[0]);
+        } else {
+          fail(p->loc, "module parameter '", p->names[0].name, "' has no default value, and the #import of \"", u.name,
+               "\" does not give it one");
+        }
+        decls.push_back(c);
+      }
+      collect(decls, false);
+    };
+    declare_list(mp->module, u.args ? &u.args->module : nullptr, u.importer, "module parameters");
+    auto pp = prog_.program_params.find(u.name);
+    declare_list(mp->program, pp != prog_.program_params.end() ? &pp->second->program : nullptr, 0,
+                 "program parameters (the second list of #module_parameters)");
+  }
+
+  // An import gave arguments to a module that has no #module_parameters.
+  void check_module_arguments_used(int unit) {
+    if (unit <= 0 || units_with_params_.count(unit)) return;
+    ModuleUnit& u = prog_.modules[(size_t)unit];
+    if (u.args && !u.args->module.empty())
+      fail(u.args->module[0].loc, "module \"", u.name, "\" has no #module_parameters");
+    auto pp = prog_.program_params.find(u.name);
+    if (pp != prog_.program_params.end())
+      fail(pp->second->program[0].loc, "module \"", u.name, "\" has no #module_parameters");
+  }
+
   void collect(const std::vector<Stmt*>& stmts, bool nested) {
     std::vector<std::pair<StaticIf*, Scope*>> static_ifs;
     std::vector<std::pair<UsingStmt*, Scope*>> top_usings;
@@ -1268,6 +1351,9 @@ class Checker : public InterpHost {
             scope_->imports.push_back(m);
           break;
         }
+        case NK::ModuleParams:
+          declare_module_parameters(static_cast<ModuleParams*>(s));
+          break;
         case NK::Load:  // read by the driver; under an #if its statements are here
           if (!static_cast<Load*>(s)->stmts.empty()) collect(static_cast<Load*>(s)->stmts, false);
           break;
@@ -2103,7 +2189,10 @@ class Checker : public InterpHost {
       scope_ = prog_.modules[i].scope;
       scope_->imports.push_back(preload_);
       scope_->imports.push_back(core_);
+      collect_unit_ = (int)i;
       collect(prog_.modules[i].top_level, false);
+      check_module_arguments_used((int)i);
+      collect_unit_ = -1;
       auto& im = scope_->imports;
       std::erase(im, preload_);
       std::erase(im, core_);
@@ -2268,6 +2357,15 @@ class Checker : public InterpHost {
     s->align = align_value(d->align);
     s->init = init;
     s->is_global = true;
+    if (d->elsewhere) {
+      if (d->elsewhere_lib) {
+        check(d->elsewhere_lib, nullptr);
+        auto* id = static_cast<Ident*>(d->elsewhere_lib);
+        if (!id->sym || id->sym->kind != SymKind::Library)
+          fail(id->loc, "'", id->name, "' is not a library (declare it with #system_library or #library)");
+      }
+      s->extern_name = d->elsewhere_name.empty() ? s->name : d->elsewhere_name;
+    }
     prog_.global_vars.push_back(s);
   }
 
@@ -2308,6 +2406,7 @@ class Checker : public InterpHost {
     if (sd->struct_type) return sd->struct_type;
     Type* t = T.new_struct(name.empty() ? (sd->is_union ? "union" : "struct") : name);
     t->is_union = sd->is_union;
+    t->no_padding = sd->no_padding;
     t->struct_notes = sd->notes;
     sd->struct_type = t;
     def_locs_[t] = sd->loc;
@@ -2425,7 +2524,7 @@ class Checker : public InterpHost {
     lambda_hint_ = nullptr;
     lambda_hint_results_ = true;
     if (p->signature_done) return;
-    if (hint && (!p->short_expr || hint->params.size() != p->params.size())) hint = nullptr;
+    if (hint && (!p->lambda || hint->params.size() != p->params.size())) hint = nullptr;
     if (p->modify && !poly_instances_.count(p))
       fail(p->modify->loc, "#modify is only allowed on polymorphic procedures");
     p->scope = scope_;
@@ -2451,8 +2550,12 @@ class Checker : public InterpHost {
         if (caller_loc && t && t != source_loc_t_)
           fail(d->values[0]->loc, "#caller_location is a Source_Code_Location, but parameter '", d->names[0].name,
                "' has type ", type_name(t));
+        bool caller_code = is_caller_code(d->values[0]);
+        if (caller_code && t && t != T.code_t)
+          fail(d->values[0]->loc, "#caller_code is a Code, but parameter '", d->names[0].name, "' has type ",
+               type_name(t));
         bool saved = in_param_default_;
-        in_param_default_ = caller_loc;
+        in_param_default_ = caller_loc || caller_code;
         check_value(d->values[0], t);
         in_param_default_ = saved;
         if (!t) t = d->values[0]->type;
@@ -2488,7 +2591,7 @@ class Checker : public InterpHost {
       rets.push_back(t);
     }
     if (rets.empty()) p->returns.clear();
-    if (p->short_expr) {
+    if (p->lambda) {
       if (p->returns.empty()) {
         // Without `-> T`: the results of the procedure type it is used as (if
         // the parameters match), else the type of the expression.
@@ -2497,9 +2600,9 @@ class Checker : public InterpHost {
         if (same) {
           rets = hint->returns;
           if (hint->c_call) p->c_call = true;
-        } else {
+        } else if (p->short_expr) {
           rets = short_lambda_results(p, params);
-        }
+        }  // (a block body without `-> T` or a procedure type to take them from: no results)
       }
       if (!p->body) {
         p->body = ast_.make<Block>(p->short_expr->loc);
@@ -3284,6 +3387,8 @@ class Checker : public InterpHost {
       case Tok::CaretEq: op = BinOp::BitXor; break;
       case Tok::ShlEq: op = BinOp::Shl; break;
       case Tok::ShrEq: op = BinOp::Shr; break;
+      case Tok::RotlEq: op = BinOp::Rotl; break;
+      case Tok::RotrEq: op = BinOp::Rotr; break;
       default: fail(a->loc, "bad assignment operator");
     }
     if (lt->is_pointer() && (op == BinOp::Add || op == BinOp::Sub)) {
@@ -3291,7 +3396,7 @@ class Checker : public InterpHost {
       if (!r->type->is_integer()) fail(r->loc, "pointer arithmetic needs an integer offset");
       return;
     }
-    if (op == BinOp::Shl || op == BinOp::Shr) {
+    if (is_shift(op)) {
       if (lt->kind != TypeKind::Int) fail(l->loc, "shift needs an integer");
       check_value(r, nullptr);
       if (r->type->kind != TypeKind::Int) fail(r->loc, "shift amount must be an integer");
@@ -3663,7 +3768,24 @@ class Checker : public InterpHost {
       e = ast_.make<ImplicitConv>(e->loc, e, to);
       return;
     }
-    fail(e->loc, "type mismatch: expected ", type_name(to), ", got ", type_name(from));
+    std::string want = type_name(to), got = type_name(from);
+    if (want == got) {  // two types of one name (instances of a module, or files' #scope_file types)
+      want += declared_at(to);
+      got += declared_at(from);
+    }
+    fail(e->loc, "type mismatch: expected ", want, ", got ", got);
+  }
+
+  // " (declared at file:line)" for a struct, enum or distinct type, else empty.
+  std::string declared_at(const Type* t) {
+    auto it = def_locs_.find(t);
+    if (it == def_locs_.end() || it->second.file >= sm_.count()) return "";
+    std::string path = sm_.get(it->second.file).path;
+    for (const auto& f : prog_.files)  // a module instance made by an import with arguments
+      if (f.id == it->second.file && f.unit > 0 && prog_.modules[(size_t)f.unit].args)
+        return cat(" (declared at ", path, ":", it->second.line, ", in the instance of module \"",
+                   prog_.modules[(size_t)f.unit].name, "\" imported with arguments)");
+    return cat(" (declared at ", path, ":", it->second.line, ")");
   }
 
   void default_untyped(Expr*& e) {
@@ -3818,6 +3940,7 @@ class Checker : public InterpHost {
       }
       case NK::FloatLit:
         e->cv = ConstValue::of_float(static_cast<FloatLit*>(e)->value);
+        if (int bits = static_cast<FloatLit*>(e)->bits) return bits == 64 ? T.f64 : T.f32;
         return T.untyped_float;
       case NK::StringLit:
         e->cv = ConstValue::of_string(static_cast<StringLit*>(e)->value);
@@ -4003,6 +4126,32 @@ class Checker : public InterpHost {
           e->type = source_loc_t_;
           e->cv = location_value(e->loc);
           return e->type;
+        }
+        if (d->name == "caller_code") {
+          if (!in_param_default_)
+            fail(e->loc, "#caller_code is only allowed as a parameter's default value (code := #caller_code)");
+          // Never used: every call that leaves the argument out passes itself instead (caller_code_of).
+          e->type = T.code_t;
+          e->cv = ConstValue::code(0);
+          return e->type;
+        }
+        if (d->name == "module_argument") {  // an #import's module parameter: checked where the import is
+          {
+            ContextGuard guard(*this);
+            scope_ = prog_.modules.at((size_t)d->arg_unit).scope;
+            proc_ = nullptr;
+            loops_.clear();
+            macros_.clear();
+            check(d->operand, hint);
+          }
+          if (!d->operand->is_const())
+            fail(d->operand->loc, "a module parameter's value must be a compile-time constant");
+          e->cv = d->operand->cv;
+          return d->operand->type;
+        }
+        if (d->name == "compile_time") {  // true in code run at compile time; not a constant
+          if (!proc_) fail(e->loc, "#compile_time is only allowed inside a procedure");
+          return T.bool_t;
         }
         if (d->name == "this") return check_this(e);
         if (d->name == "procedure_name") {
@@ -4689,7 +4838,7 @@ class Checker : public InterpHost {
         if (!t->is_integer() && !t->is_enum() && t->kind != TypeKind::Bool)
           fail(loc, "operator '", binop_str(op), "' is not defined for ", type_name(t));
         return;
-      case BinOp::Shl: case BinOp::Shr:
+      case BinOp::Shl: case BinOp::Shr: case BinOp::Rotl: case BinOp::Rotr:
         if (!t->is_integer()) fail(loc, "shift needs an integer, not ", type_name(t));
         return;
       case BinOp::Eq: case BinOp::Ne:
@@ -4787,6 +4936,17 @@ class Checker : public InterpHost {
         if (y < 0 || y >= 64) fail(loc, "shift amount out of range in constant expression");
         r = x >> (int)y;
         break;
+      case BinOp::Rotl: case BinOp::Rotr: {
+        // Rotates need the operand's width; check_binary gives them a typed left operand.
+        if (!t || t->kind != TypeKind::Int) return ConstValue{};
+        int w = t->bits;
+        u128 mask = w == 128 ? ~(u128)0 : (((u128)1 << w) - 1);
+        u128 ux = (u128)x & mask;
+        int n = (int)(((y % w) + w) % w);
+        if (op == BinOp::Rotr) n = (w - n) % w;
+        r = n == 0 ? (i128)ux : (i128)(((ux << n) | (ux >> (w - n))) & mask);
+        break;
+      }
       default: return ConstValue{};
     }
     if (t && (t->kind == TypeKind::Int || t->kind == TypeKind::Enum)) r = int_wrap(r, t);
@@ -4847,9 +5007,11 @@ class Checker : public InterpHost {
     }
 
     // Shifts: the result has the type of the left operand.
-    if (b->op == BinOp::Shl || b->op == BinOp::Shr) {
-      if (!lt->is_integer() || !rt->is_integer()) fail(b->loc, "shift needs integer operands");
-      if (lt->is_untyped() && rt->is_untyped()) {
+    if (is_shift(b->op)) {
+      bool rotate = b->op == BinOp::Rotl || b->op == BinOp::Rotr;
+      if (!lt->is_integer() || !rt->is_integer())
+        fail(b->loc, rotate ? "rotate needs integer operands" : "shift needs integer operands");
+      if (lt->is_untyped() && rt->is_untyped() && !rotate) {
         b->cv = fold(b->op, b->lhs->cv, b->rhs->cv, nullptr, b->loc);
         return T.untyped_int;
       }
@@ -4858,7 +5020,7 @@ class Checker : public InterpHost {
         lt = b->lhs->type;
       }
       if (rt->is_untyped()) {
-        if (b->rhs->cv.i < 0 || b->rhs->cv.i >= lt->bits) fail(b->rhs->loc, "shift amount out of range");
+        if (!rotate && (b->rhs->cv.i < 0 || b->rhs->cv.i >= lt->bits)) fail(b->rhs->loc, "shift amount out of range");
         coerce(b->rhs, T.s64);
       }
       if (b->lhs->is_const() && b->rhs->is_const()) b->cv = fold(b->op, b->lhs->cv, b->rhs->cv, lt, b->loc);
@@ -6458,6 +6620,7 @@ class Checker : public InterpHost {
     Type* t = inst->poly_source;
     t->poly_source_described = true;
     t->is_union = inst->is_union;
+    t->no_padding = inst->no_padding;
     t->struct_notes = inst->struct_notes;
     StructDef* sd = poly_struct_def(tmpl);
     std::vector<std::string> names;
@@ -7606,7 +7769,7 @@ class Checker : public InterpHost {
       }
       if (lit && !lit->params[i]->values.empty()) {
         Expr* dv = lit->params[i]->values[0];  // default value (already checked)
-        out[i] = is_caller_location(dv) ? caller_location_at(c->loc) : dv;
+        out[i] = is_caller_location(dv) ? caller_location_at(c->loc) : is_caller_code(dv) ? caller_code_of(c) : dv;
         continue;
       }
       std::string pname = lit ? "'" + lit->params[i]->names[0].name + "'" : std::to_string(i + 1);

@@ -9,7 +9,10 @@
 #include <llvm/IR/DataLayout.h>
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/Function.h>
+#include <llvm/IR/GetElementPtrTypeIterator.h>
 #include <llvm/IR/InlineAsm.h>
+#include <llvm/IR/IntrinsicInst.h>
+#include <llvm/IR/Operator.h>
 #include <llvm/Support/Error.h>
 #include <llvm/TargetParser/Triple.h>
 #include <llvm/IR/GlobalVariable.h>
@@ -87,6 +90,7 @@ class CodeGen {
       if (p->body) emit_proc_body(p);
     if (prog_.main_proc) emit_c_main();
     emit_dependent_libraries();
+    unalign_packed_accesses();
 
     std::string err;
     llvm::raw_string_ostream os(err);
@@ -95,6 +99,39 @@ class CodeGen {
       throw CompileError(SourceLoc{}, "internal compiler error: invalid LLVM IR generated:\n" + os.str());
     }
     return std::move(mod_);
+  }
+
+  // Members of #no_padding structs may sit at any address: the loads, stores and
+  // copies that reach them through the struct (a GEP into a packed struct) are
+  // made byte-aligned.
+  void unalign_packed_accesses() {
+    auto through_packed = [](llvm::Value* p) {
+      for (int depth = 0; p && depth < 32; ++depth) {
+        auto* gep = llvm::dyn_cast<llvm::GEPOperator>(p);
+        if (!gep) return false;
+        if (auto* st = llvm::dyn_cast<llvm::StructType>(gep->getSourceElementType()))
+          if (st->isPacked()) return true;
+        for (auto it = llvm::gep_type_begin(gep); it != llvm::gep_type_end(gep); ++it)
+          if (auto* st = it.getStructTypeOrNull())
+            if (st->isPacked()) return true;
+        p = gep->getPointerOperand();
+      }
+      return false;
+    };
+    for (llvm::Function& f : *mod_)
+      for (llvm::BasicBlock& bb : f)
+        for (llvm::Instruction& inst : bb) {
+          if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+            if (through_packed(ld->getPointerOperand())) ld->setAlignment(llvm::Align(1));
+          } else if (auto* st = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+            if (through_packed(st->getPointerOperand())) st->setAlignment(llvm::Align(1));
+          } else if (auto* mt = llvm::dyn_cast<llvm::MemTransferInst>(&inst)) {
+            if (through_packed(mt->getRawDest())) mt->setDestAlignment(llvm::Align(1));
+            if (through_packed(mt->getRawSource())) mt->setSourceAlignment(llvm::Align(1));
+          } else if (auto* ms = llvm::dyn_cast<llvm::MemSetInst>(&inst)) {
+            if (through_packed(ms->getRawDest())) ms->setDestAlignment(llvm::Align(1));
+          }
+        }
   }
 
  private:
@@ -193,7 +230,7 @@ class CodeGen {
           if (t->size > best_size) body.push_back(llvm::ArrayType::get(i8_, t->size - best_size));
           st->setBody(body);
         } else {
-          st->setBody(struct_body(t));
+          st->setBody(struct_body(t), /*isPacked=*/t->no_padding);
         }
         return st;
       }
@@ -231,7 +268,7 @@ class CodeGen {
         continue;
       }
       llvm::Type* et = lt(f.type);
-      uint64_t ea = dl_.getABITypeAlign(et).value();
+      uint64_t ea = t->no_padding ? 1 : dl_.getABITypeAlign(et).value();
       uint64_t natural = (cur + ea - 1) / ea * ea;
       if (natural > (uint64_t)f.offset)
         throw CompileError(SourceLoc{}, cat("internal error: member '", f.name, "' of ", type_name(t),
@@ -967,7 +1004,7 @@ class CodeGen {
       }
       case TypeKind::Struct: {
         v["name"] = string_const(name);
-        v["textual_flags"] = i32c((t->is_union ? 0x2 : 0) | (t->has_align ? 0x10 : 0));
+        v["textual_flags"] = i32c((t->is_union ? 0x2 : 0) | (t->no_padding ? 0x4 : 0) | (t->has_align ? 0x10 : 0));
         std::vector<llvm::Constant*> ms;
         size_t next_const = 0;
         auto add_constants = [&](size_t before) {  // the constants declared before field `before`
@@ -1094,12 +1131,20 @@ class CodeGen {
   }
 
   void declare_global(Symbol* g) {
+    if (!g->extern_name.empty()) {  // #elsewhere: defined by another object or library
+      auto* gv = new llvm::GlobalVariable(*mod_, lt(g->type), false, llvm::GlobalValue::ExternalLinkage, nullptr,
+                                          g->extern_name);
+      gv->setAlignment(llvm::Align(std::max<uint64_t>(align_of(g->type), (uint64_t)g->align)));
+      g->llvm_value = gv;
+      return;
+    }
     auto* gv = new llvm::GlobalVariable(*mod_, lt(g->type), false, llvm::GlobalValue::InternalLinkage, nullptr, g->name);
     gv->setAlignment(llvm::Align(std::max<uint64_t>(align_of(g->type), (uint64_t)g->align)));
     g->llvm_value = gv;
   }
 
   void init_global(Symbol* g) {
+    if (!g->extern_name.empty()) return;  // #elsewhere
     llvm::Constant* init = g->init ? const_init(g->init, g->type) : default_value(g->type);
     if (g->decl && g->decl->uninit) init = llvm::Constant::getNullValue(lt(g->type));
     auto* gv = llvm::cast<llvm::GlobalVariable>(g->llvm_value);
@@ -1473,6 +1518,8 @@ class CodeGen {
       case Tok::PipeEq: op = BinOp::BitOr; break;
       case Tok::CaretEq: op = BinOp::BitXor; break;
       case Tok::ShlEq: op = BinOp::Shl; break;
+      case Tok::RotlEq: op = BinOp::Rotl; break;
+      case Tok::RotrEq: op = BinOp::Rotr; break;
       default: op = BinOp::Shr; break;
     }
     llvm::Value* res = arith(op, cur, rv, l->type, r->type);
@@ -1757,6 +1804,27 @@ class CodeGen {
     }
   }
 
+  // Whether lvalue `e` may be at an address its type's alignment does not
+  // allow: it is (or is inside) a member of a #no_padding struct.
+  bool maybe_misaligned(Expr* e) {
+    if (e->kind == NK::Index) {
+      auto* ix = static_cast<Index*>(e);
+      return ix->base->type->is_fixed_array() && addressable(ix->base) && maybe_misaligned(ix->base);
+    }
+    if (e->kind != NK::Member) return false;
+    auto* m = static_cast<Member*>(e);
+    if (m->mkind != MemberKind::Field) return false;
+    Type* st = m->through_pointer ? m->base->type->underlying()->elem : m->base->type;
+    for (int i : m->field_path) {
+      st = const_cast<Type*>(st->underlying());
+      if (st->kind != TypeKind::Struct || (size_t)i >= st->fields.size()) return false;
+      const StructField& f = st->fields[(size_t)i];
+      if (st->no_padding && f.type->align > 1) return true;
+      st = f.type;
+    }
+    return !m->through_pointer && addressable(m->base) && maybe_misaligned(m->base);
+  }
+
   // Address of any value: lvalues directly, other values via a temporary.
   // With `read_only` (the code only reads through the address), an aggregate
   // constant is not copied: its read-only global is used.
@@ -1875,6 +1943,9 @@ class CodeGen {
       }
       case NK::Unary: return emit_unary(static_cast<Unary*>(e));
       case NK::Binary: return emit_binary(static_cast<Binary*>(e));
+      case NK::Directive:  // #compile_time: compiled code runs at run time
+        if (static_cast<DirectiveExpr*>(e)->name == "compile_time") return b_.getInt1(false);
+        throw CompileError(e->loc, "internal error: directive used as a value");
       case NK::Call: {
         llvm::Value* v = emit_call(static_cast<Call*>(e));
         if (!v) throw CompileError(e->loc, "internal error: void call used as value");
@@ -2029,6 +2100,12 @@ class CodeGen {
       if (op == BinOp::Sub) off = b_.CreateNeg(off);
       return b_.CreateGEP(mem_t(t->elem), a, {off});
     }
+    if (op == BinOp::Rotl || op == BinOp::Rotr) {
+      // fshl(a, a, n) rotates a left by n modulo its width.
+      if (b->getType() != a->getType()) b = b_.CreateZExtOrTrunc(b, a->getType());
+      return b_.CreateIntrinsic(op == BinOp::Rotl ? llvm::Intrinsic::fshl : llvm::Intrinsic::fshr,
+                                {a->getType()}, {a, a, b});
+    }
     if (op == BinOp::Shl || op == BinOp::Shr) {
       if (b->getType() != a->getType()) b = b_.CreateZExtOrTrunc(b, a->getType());
       if (op == BinOp::Shl) return b_.CreateShl(a, b);
@@ -2126,7 +2203,13 @@ class CodeGen {
     Type* from = e->type;
     if (to->kind == TypeKind::Any) {
       if (from->kind == TypeKind::Any) return rvalue(e);
-      llvm::Value* addr = addr_of(e, /*read_only=*/true);  // Any values are read (print)
+      llvm::Value* addr;
+      if (maybe_misaligned(e)) {  // a #no_padding struct's member: an aligned copy, as Any's readers expect
+        addr = make_alloca(from, "tmp");
+        b_.CreateStore(rvalue(e), addr);
+      } else {
+        addr = addr_of(e, /*read_only=*/true);  // Any values are read (print)
+      }
       llvm::Value* any = llvm::UndefValue::get(lt(T.any_t));
       any = b_.CreateInsertValue(any, type_info(from), 0);
       return b_.CreateInsertValue(any, addr, 1);

@@ -2,6 +2,12 @@
 
 What is implemented is documented in `README.md`; this file lists only what is not done yet.
 
+## Language
+
+- [ ] `#elsewhere` on procedures (only global variables take it so far)
+- [ ] `#module_parameters`: the block after the parameter lists (declarations the defaults
+      may use), and instances shared by argument values rather than by the lists as written
+
 ## C ABI
 
 - [ ] Other targets' C ABIs (only scalars cross the C boundary there): Apple's AArch64 variant,

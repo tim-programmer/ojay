@@ -102,6 +102,7 @@ struct Type {
   bool is_union = false;
   bool has_place = false;    // some member follows a `#place`: members may overlap
   bool has_align = false;    // some member has `#align` (Struct_Textual_Flags.ALIGNED)
+  bool no_padding = false;   // `struct #no_padding`: members packed, alignment 1 (Struct_Textual_Flags.NO_PADDING)
   std::vector<StructConstant> constants;
   // An instance of a polymorphic struct: its template (a struct type of that
   // name with no members: Type_Info_Struct.polymorph_source_struct) and the

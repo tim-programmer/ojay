@@ -33,6 +33,8 @@ operator_to_string :: (op: u32) -> string #compiler {
         case .LOGICAL_OR;      return "||";
         case .SHIFT_LEFT;      return "<<";
         case .SHIFT_RIGHT;     return ">>";
+        case .ROTATE_LEFT;     return "<<<";
+        case .ROTATE_RIGHT;    return ">>>";
         case .PLUS_EQUALS;     return "+=";
         case .MINUS_EQUALS;    return "-=";
         case .TIMES_EQUALS;    return "*=";
@@ -43,6 +45,8 @@ operator_to_string :: (op: u32) -> string #compiler {
         case .BITWISE_XOR_EQUALS; return "^=";
         case .SHIFT_LEFT_EQUALS;  return "<<=";
         case .SHIFT_RIGHT_EQUALS; return ">>=";
+        case .ROTATE_LEFT_EQUALS;  return "<<<=";
+        case .ROTATE_RIGHT_EQUALS; return ">>>=";
         case .DEREFERENCE;     return ".*";
         case .SPREAD;          return "..";
     }
@@ -57,7 +61,8 @@ indent :: (b: *String_Builder, depth: int) #compiler { for 1..depth  append(b, "
 precedence :: (op: u32) -> int #compiler {
     if op == #char "."  return 7;
     if op == #char "*" || op == #char "/" || op == #char "%" || op == #char "&" ||
-       op == xx Operator_Type.SHIFT_LEFT || op == xx Operator_Type.SHIFT_RIGHT  return 5;
+       op == xx Operator_Type.SHIFT_LEFT || op == xx Operator_Type.SHIFT_RIGHT ||
+       op == xx Operator_Type.ROTATE_LEFT || op == xx Operator_Type.ROTATE_RIGHT  return 5;
     if op == #char "+" || op == #char "-" || op == #char "|" || op == #char "^"  return 4;
     if op == #char "<" || op == #char ">" || op == xx Operator_Type.ISEQUAL || op == xx Operator_Type.ISNOTEQUAL ||
        op == xx Operator_Type.LESS_EQUALS || op == xx Operator_Type.GREATER_EQUALS  return 3;

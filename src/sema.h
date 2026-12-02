@@ -2,6 +2,7 @@
 #pragma once
 
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -34,6 +35,7 @@ struct Symbol {
   Scope* module_scope = nullptr;  // Module symbols (`Name :: #import "M";`)
   Expr* init = nullptr;      // global variable initializer
   bool is_global = false;
+  std::string extern_name;   // a global declared #elsewhere: its symbol (else empty)
   ProcLit* owner = nullptr;  // procedure owning a local variable
   // Overloading: the symbol in the scope's table heads the set; `overloads`
   // lists every procedure of the set (itself included) once there are two.
@@ -72,6 +74,11 @@ struct ModuleUnit {
   enum class Kind { Main, File, Builtin } kind;
   std::vector<Stmt*> top_level;
   Scope* scope = nullptr;  // sema: the unit's top-level scope
+  // An instance of a module with #module_parameters: the arguments of the
+  // import that made it (null: the defaults), and the unit that imported it
+  // (the arguments are checked in its scope).
+  const ImportArgs* args = nullptr;
+  int importer = 0;
 };
 
 struct Program {
@@ -84,6 +91,9 @@ struct Program {
     std::string path;
   };
   std::vector<File> files;
+  // Program parameters (`#import "M"()(NAME = value)`, only in the main
+  // program): per module name, the arguments, checked in the main program.
+  std::map<std::string, const ImportArgs*> program_params;
   bool import_basic = false;
   bool import_math = false;
   bool import_hardware = false;  // ojay extension: volatile_load / volatile_store

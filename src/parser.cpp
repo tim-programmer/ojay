@@ -14,6 +14,8 @@ const char* binop_str(BinOp op) {
     case BinOp::BitXor: return "^";
     case BinOp::Shl: return "<<";
     case BinOp::Shr: return ">>";
+    case BinOp::Rotl: return "<<<";
+    case BinOp::Rotr: return ">>>";
     case BinOp::Eq: return "==";
     case BinOp::Ne: return "!=";
     case BinOp::Lt: return "<";
@@ -214,6 +216,9 @@ class Parser {
         return parse_block();
       case Tok::KwIf:
         return parse_if();
+      case Tok::KwIfx:
+        if (!top_level) return parse_ifx_stmt();
+        break;
       case Tok::KwWhile: {
         advance();
         Expr* c = parse_expr();
@@ -327,8 +332,31 @@ class Parser {
       advance();
       skip_directive_modifiers();
       std::string name = expect(Tok::String, "module name").text;
+      auto* im = ast_.make<Import>(loc, name);
+      parse_import_args(im->args);
       expect(Tok::Semi);
-      return ast_.make<Import>(loc, name);
+      return im;
+    }
+    if (d == "module_parameters") {
+      if (!top_level) fail(loc, "#module_parameters must be at the top level of a module");
+      advance();
+      auto* mp = ast_.make<ModuleParams>(loc);
+      auto list = [&](std::vector<Decl*>& out) {
+        expect(Tok::LParen, "after #module_parameters");
+        while (!at(Tok::RParen)) {
+          Decl* p = parse_param(nullptr);
+          if (p->is_using || p->is_baked || p->auto_bake || p->is_vararg)
+            fail(p->loc, "a module parameter is `NAME := value` or `NAME: T = value`");
+          out.push_back(p);
+          if (!accept(Tok::Comma)) break;
+        }
+        expect(Tok::RParen, "after the module parameters");
+      };
+      list(mp->module);
+      if (at(Tok::LParen)) list(mp->program);
+      if (at(Tok::LBrace)) fail(cur().loc, "a block after #module_parameters is not supported");
+      expect(Tok::Semi, "after #module_parameters");
+      return mp;
     }
     if (d == "load") {
       advance();
@@ -549,6 +577,37 @@ class Parser {
     return ast_.make<DirectiveExpr>(loc, "run", ast_.make<Call>(loc, p));
   }
 
+  // `#import "M"` arguments: `(A = 1, B = 2)` (module parameters) and a second
+  // list `(C = true)` (program parameters).
+  void parse_import_args(ImportArgs& args) {
+    if (!at(Tok::LParen)) return;
+    args.given = true;
+    auto list = [&](std::vector<ImportArg>& out, std::string* key) {
+      expect(Tok::LParen);
+      size_t start = p_;
+      while (!at(Tok::RParen)) {
+        ImportArg a;
+        a.loc = cur().loc;
+        a.name = expect_ident("module parameter name");
+        expect(Tok::Eq, "after the module parameter's name (#import \"M\"(NAME = value))");
+        a.value = parse_expr();
+        for (auto& o : out)
+          if (o.name == a.name) fail(a.loc, "module parameter '", a.name, "' is given twice");
+        out.push_back(a);
+        if (!accept(Tok::Comma)) break;
+      }
+      if (key)
+        for (size_t i = start; i < p_; ++i) {
+          const Token& t = toks_[i];
+          *key += std::to_string((int)t.kind) + ":" + t.text + ":" + std::to_string((uint64_t)t.ival) + ":" +
+                  std::to_string(t.fval) + " ";
+        }
+      expect(Tok::RParen, "after the module parameters");
+    };
+    list(args.module, &args.key);
+    if (at(Tok::LParen)) list(args.program, &args.program_key);
+  }
+
   void skip_directive_modifiers() {
     // #import,dir "..." / #import,file "..."  (we only support module names)
     while (accept(Tok::Comma)) expect_ident("directive modifier");
@@ -580,6 +639,38 @@ class Parser {
       }
     }
     return s;
+  }
+
+  // `ifx c then x = 1 else x = 2;`: an ifx whose branches assign is an if statement.
+  // Without assignments it is an ifx expression used as a statement.
+  Stmt* parse_ifx_stmt() {
+    SourceLoc loc = expect(Tok::KwIfx).loc;
+    Expr* cond = parse_expr();
+    accept(Tok::KwThen);
+    // One branch: an expression, or an assignment (returned in *assign).
+    auto branch = [&](Assign** assign) -> Expr* {
+      SourceLoc bl = cur().loc;
+      std::vector<Expr*> lhs = parse_expr_list();
+      if (is_assign_op(cur().kind)) {
+        auto* a = ast_.make<Assign>(cur().loc, cur().kind);
+        advance();
+        a->lhs = std::move(lhs);
+        a->rhs = parse_expr_list();
+        *assign = a;
+        return nullptr;
+      }
+      if (lhs.size() != 1) fail(bl, "expected '=' after expression list");
+      return lhs[0];
+    };
+    Assign* then_a = nullptr;
+    Assign* else_a = nullptr;
+    Expr* then_e = branch(&then_a);
+    expect(Tok::KwElse, "in 'ifx' expression");
+    Expr* else_e = branch(&else_a);
+    expect(Tok::Semi, "after 'ifx' statement");
+    if (!then_a && !else_a) return ast_.make<ExprStmt>(loc, ast_.make<Ifx>(loc, cond, then_e, else_e));
+    auto as_stmt = [&](Assign* a, Expr* e) -> Stmt* { return a ? (Stmt*)a : ast_.make<ExprStmt>(e->loc, e); };
+    return ast_.make<If>(loc, cond, as_stmt(then_a, then_e), as_stmt(else_a, else_e));
   }
 
   Stmt* parse_if() {
@@ -666,7 +757,7 @@ class Parser {
     switch (k) {
       case Tok::Eq: case Tok::PlusEq: case Tok::MinusEq: case Tok::StarEq: case Tok::SlashEq:
       case Tok::PercentEq: case Tok::AmpEq: case Tok::PipeEq: case Tok::CaretEq: case Tok::ShlEq:
-      case Tok::ShrEq:
+      case Tok::ShrEq: case Tok::RotlEq: case Tok::RotrEq:
         return true;
       default:
         return false;
@@ -690,6 +781,8 @@ class Parser {
         case Tok::StarEq: return "*="; case Tok::SlashEq: return "/="; case Tok::PercentEq: return "%=";
         case Tok::AmpEq: return "&="; case Tok::PipeEq: return "|="; case Tok::CaretEq: return "^=";
         case Tok::ShlEq: return "<<="; case Tok::ShrEq: return ">>=";
+        case Tok::Rotl: return "<<<"; case Tok::Rotr: return ">>>";
+        case Tok::RotlEq: return "<<<="; case Tok::RotrEq: return ">>>=";
         default: return nullptr;
       }
     };
@@ -786,6 +879,13 @@ class Parser {
       if (d->align) fail(loc, "a member can only have one #align");
       d->align = parse_unary();
     };
+    // `#no_reset`: after the type or the value.
+    auto no_reset = [&] {
+      if (!at_directive("no_reset")) return;
+      SourceLoc nl = advance().loc;
+      if (!d->is_global || d->is_const || member) fail(nl, "#no_reset is only allowed on global variables");
+      d->no_reset = true;
+    };
     if (accept(Tok::ColonColon)) {
       d->is_const = true;
       d->values = parse_expr_list();
@@ -797,6 +897,7 @@ class Parser {
       expect(Tok::Colon);
       d->type_expr = parse_type();
       align();
+      no_reset();
       if (accept(Tok::Eq)) {
         if (accept(Tok::TripleDash)) d->uninit = true;
         else d->values = parse_expr_list();
@@ -806,6 +907,17 @@ class Parser {
       }
       if (!d->is_const && !d->uninit && !d->values.empty()) align();
     }
+    if (at_directive("elsewhere")) {  // `x: T #elsewhere lib "symbol";`
+      SourceLoc el = advance().loc;
+      if (!d->is_global || d->is_const || member || !d->type_expr || !d->values.empty() || d->uninit)
+        fail(el, "#elsewhere declares a global variable with a type and no value: name: T #elsewhere [library] [\"symbol\"];");
+      if (d->names.size() != 1) fail(el, "#elsewhere declares one variable at a time");
+      d->elsewhere = true;
+      if (at(Tok::Ident)) d->elsewhere_lib = ast_.make<Ident>(cur().loc, advance().text);
+      if (at(Tok::String)) d->elsewhere_name = advance().text;
+    }
+    no_reset();
+    if (d->no_reset && d->is_const) fail(d->loc, "#no_reset is only allowed on global variables");
     if (at_directive("align")) fail(cur().loc, "#align must follow the type or the value");
     if (d->is_const && d->align) fail(d->align->loc, "#align is not allowed on a constant");
     if (!d->values.empty() && ends_with_block(d->values.back())) {
@@ -815,6 +927,19 @@ class Parser {
     }
     for (Expr* v : d->values) {
       if (v->kind == NK::ProcLit && d->names.size() == 1) static_cast<ProcLit*>(v)->name = d->names[0].name;
+      // `add :: (a, b) => a + b;`: a constant lambda's untyped parameters are polymorphic,
+      // each with a type variable of its own (`a: $a_Type`).
+      if (v->kind == NK::ProcLit && d->is_const) {
+        auto* p = static_cast<ProcLit*>(v);
+        if (!p->lambda) continue;
+        for (Decl* pd : p->params) {
+          if (pd->type_expr || !pd->values.empty()) continue;
+          auto* id = ast_.make<Ident>(pd->loc, pd->names[0].name + "_Type");
+          id->poly = true;
+          pd->type_expr = id;
+          p->is_poly = true;
+        }
+      }
     }
   }
 
@@ -844,6 +969,8 @@ class Parser {
       case Tok::Amp: op = BinOp::BitAnd; return 6;
       case Tok::Shl: op = BinOp::Shl; return 7;
       case Tok::Shr: op = BinOp::Shr; return 7;
+      case Tok::Rotl: op = BinOp::Rotl; return 7;
+      case Tok::Rotr: op = BinOp::Rotr; return 7;
       case Tok::Plus: op = BinOp::Add; return 8;
       case Tok::Minus: op = BinOp::Sub; return 8;
       case Tok::Star: op = BinOp::Mul; return 9;
@@ -1028,8 +1155,11 @@ class Parser {
       }
       case Tok::Float: {
         double v = t.fval;
+        int bits = t.float_bits;
         advance();
-        return ast_.make<FloatLit>(loc, v);
+        auto* f = ast_.make<FloatLit>(loc, v);
+        f->bits = bits;
+        return f;
       }
       case Tok::String: {
         std::string s = t.text;
@@ -1041,6 +1171,15 @@ class Parser {
       case Tok::KwNull: advance(); return ast_.make<NullLit>(loc);
       case Tok::Ident: {
         std::string n = t.text;
+        if (peek().kind == Tok::FatArrow) {  // `x => x * 2`: a lambda with one untyped parameter
+          auto* p = ast_.make<ProcLit>(loc);
+          auto* d = ast_.make<Decl>(loc);
+          d->names.push_back({n, loc});
+          p->params.push_back(d);
+          advance();
+          parse_lambda_body(p);
+          return p;
+        }
         advance();
         return ast_.make<Ident>(loc, n);
       }
@@ -1126,7 +1265,9 @@ class Parser {
     if (d == "import") {
       skip_directive_modifiers();
       std::string n = expect(Tok::String, "module name").text;
-      return ast_.make<DirectiveExpr>(loc, "import:" + n, nullptr);
+      auto* x = ast_.make<DirectiveExpr>(loc, "import:" + n, nullptr);
+      parse_import_args(x->import_args);
+      return x;
     }
     if (d == "run") {
       RunModifiers mods = parse_run_modifiers(false, false);
@@ -1153,7 +1294,13 @@ class Parser {
       x->scope_target = scope_target;
       return x;
     }
-    if (d == "caller_location") return ast_.make<DirectiveExpr>(loc, d, nullptr);
+    if (d == "caller_location" || d == "caller_code" || d == "compile_time")
+      return ast_.make<DirectiveExpr>(loc, d, nullptr);
+    if (d == "filepath") {  // the directory of this file, with a trailing '/'
+      std::string p = sm_.get(loc.file).path;
+      size_t slash = p.find_last_of('/');
+      return ast_.make<StringLit>(loc, slash == std::string::npos ? std::string("./") : p.substr(0, slash + 1));
+    }
     if (d == "procedure_name") {  // `#procedure_name()`: the name of the enclosing procedure
       if (accept(Tok::LParen)) expect(Tok::RParen, "#procedure_name takes no arguments");
       return ast_.make<DirectiveExpr>(loc, d, nullptr);
@@ -1390,6 +1537,10 @@ class Parser {
         p->modify = parse_block();
       } else if (d == "compiler") {
         p->is_compiler = true;
+      } else if (d == "no_call") {
+        p->no_call = true;
+      } else if (d == "entry_point") {
+        p->entry_point = true;
       } else if (d == "elsewhere") {
         fail(loc, "#", d, " procedures are not supported yet");
       } else if (!is_ignored_proc_directive(d)) {
@@ -1399,16 +1550,35 @@ class Parser {
     if (p->is_macro && p->is_foreign) fail(p->loc, "an #expand macro cannot be #foreign");
     if (at(Tok::FatArrow)) {
       if (p->is_foreign) fail(cur().loc, "a #foreign procedure has no body ('=>')");
-      advance();
-      p->short_expr = parse_expr();
+      parse_lambda_body(p);
       return p;
     }
     p->notes = notes_since(header);  // `f :: () @note { ... }`
+    if (p->entry_point && at(Tok::Semi)) {  // `start :: () #entry_point;`: calls main
+      auto* call = ast_.make<Call>(p->loc, ast_.make<Ident>(p->loc, "main"));
+      p->body = ast_.make<Block>(p->loc);
+      if (p->returns.empty()) {
+        p->body->stmts.push_back(ast_.make<ExprStmt>(p->loc, call));
+      } else {
+        auto* r = ast_.make<Return>(p->loc);
+        r->values.push_back(call);
+        p->body->stmts.push_back(r);
+      }
+      return p;
+    }
     if (!p->is_foreign) {
       if (!at(Tok::LBrace)) fail(cur().loc, "expected procedure body, found ", describe(cur()));
       p->body = parse_block();
     }
     return p;
+  }
+
+  // After a lambda's parameters: `=> expression` or `=> { statements }`.
+  void parse_lambda_body(ProcLit* p) {
+    expect(Tok::FatArrow);
+    p->lambda = true;
+    if (at(Tok::LBrace)) p->body = parse_block();
+    else p->short_expr = parse_expr();
   }
 
   void parse_returns(ProcLit* p) {
@@ -1481,6 +1651,10 @@ class Parser {
         continue;
       }
       reject_align();
+      if (cur().text == "no_padding") {
+        if (s->is_union) fail(cur().loc, "#no_padding is for structs (a union's members do not follow each other)");
+        s->no_padding = true;
+      }
       // #type_info_none etc. are accepted and ignored
       advance();
     }

@@ -176,6 +176,7 @@ void TypeTable::copy_distinct(Type* t) {
   t->count = b->count;
   t->fields = b->fields;
   t->is_union = b->is_union;
+  t->no_padding = b->no_padding;
   t->has_place = b->has_place;
   t->has_align = b->has_align;
   t->constants = b->constants;
@@ -197,7 +198,8 @@ void TypeTable::copy_distinct(Type* t) {
 void TypeTable::layout_struct(Type* t) {
   int64_t off = 0, end = 0, al = 1;
   for (auto& f : t->fields) {
-    int64_t fa = std::max(f.type->align, f.align);
+    // #no_padding: no gaps, so alignment 1 (a member's own #align still counts)
+    int64_t fa = t->no_padding ? std::max<int64_t>(1, f.align) : std::max(f.type->align, f.align);
     if (t->is_union) {
       f.offset = 0;
       off = f.type->size;

@@ -30,7 +30,11 @@ class Cloner {
     if (!e) return nullptr;
     switch (e->kind) {
       case NK::IntLit: return ast_.make<IntLit>(e->loc, as<IntLit>(e)->value);
-      case NK::FloatLit: return ast_.make<FloatLit>(e->loc, as<FloatLit>(e)->value);
+      case NK::FloatLit: {
+        auto* n = ast_.make<FloatLit>(e->loc, as<FloatLit>(e)->value);
+        n->bits = as<FloatLit>(e)->bits;
+        return n;
+      }
       case NK::StringLit: {
         auto* s = as<StringLit>(e);
         auto* n = ast_.make<StringLit>(e->loc, s->value);
@@ -145,6 +149,8 @@ class Cloner {
         n->host = d->host;
         n->scope_target = expr(d->scope_target);
         n->module_id = d->module_id;
+        n->import_args = d->import_args;
+        n->arg_unit = d->arg_unit;
         n->message = expr(d->message);
         return n;
       }
@@ -242,6 +248,14 @@ class Cloner {
         auto* i = as<Import>(s);
         auto* n = ast_.make<Import>(s->loc, i->module);
         n->module_id = i->module_id;
+        n->args = i->args;
+        return n;
+      }
+      case NK::ModuleParams: {
+        auto* m = as<ModuleParams>(s);
+        auto* n = ast_.make<ModuleParams>(s->loc);
+        for (Decl* d : m->module) n->module.push_back(static_cast<Decl*>(stmt(d)));
+        for (Decl* d : m->program) n->program.push_back(static_cast<Decl*>(stmt(d)));
         return n;
       }
       case NK::Load: return ast_.make<Load>(s->loc, as<Load>(s)->path);
@@ -322,6 +336,9 @@ class Cloner {
     for (auto& r : p->returns) n->returns.push_back(ReturnSpec{r.name, expr(r.type_expr), r.loc});
     n->body = block(p->body);
     n->short_expr = expr(p->short_expr);
+    n->lambda = p->lambda;
+    n->no_call = p->no_call;
+    n->entry_point = p->entry_point;
     n->is_foreign = p->is_foreign;
     n->foreign_lib = expr(p->foreign_lib);
     n->foreign_name = p->foreign_name;

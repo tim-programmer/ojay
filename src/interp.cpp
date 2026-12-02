@@ -211,8 +211,27 @@ class Machine {
     } catch (const FlowEscape&) {
       err(e->loc, "internal error: break, continue or return out of a #run expression");
     }
+    keep_no_reset_globals(e->loc);
     frames_.pop_back();
     return out;
+  }
+
+  // `#no_reset` globals this evaluation used: what it left in them becomes their
+  // initial value, for the next #run and in the program.
+  void keep_no_reset_globals(SourceLoc loc) {
+    for (auto& [s, addr] : globals_) {
+      if (!s->decl || !s->decl->no_reset) continue;
+      result_name_ = "#no_reset global '" + s->name + "'";
+      baked_.clear();
+      ConstValue cv = read_const(at(addr, sz(s->type), loc), conc(s->type), "", loc);
+      baked_.clear();
+      result_name_ = "the result";
+      auto* init = in_.host.ast_context().make<DirectiveExpr>(s->decl->loc, "no_reset", nullptr);
+      init->type = s->type;
+      init->cv = cv;
+      s->init = init;
+      s->decl->uninit = false;  // (`= ---`: it has a value now)
+    }
   }
 
  private:
@@ -221,6 +240,7 @@ class Machine {
   const SourceManager& sm_;
   int ps_;
   SourceLoc run_loc_;
+  std::string result_name_ = "the result";  // read_const's messages: what is being made a constant
   Region static_, stack_, heap_;
   std::vector<uint8_t> typeinfo_;     // the Type_Info of Type values (at kTypeBase), as accessed
   std::vector<bool> typeinfo_done_;   // per kTypeStride block: filled in
@@ -625,7 +645,7 @@ class Machine {
         u64 name_str = name.empty() ? 0 : intern(name, loc);
         put("name", 8, name.size());
         store_u(typeinfo_.data() + off + ti_offset(st, "name") + 8, ps_, name_str);
-        put("textual_flags", 4, (t->is_union ? 0x2 : 0) | (t->has_align ? 0x10 : 0));
+        put("textual_flags", 4, (t->is_union ? 0x2 : 0) | (t->no_padding ? 0x4 : 0) | (t->has_align ? 0x10 : 0));
         Type* mt = ti.member;
         // The fields with the constants among them (as codegen lists them).
         struct M { const std::string* name; Type* type; int64_t offset; uint32_t flags; const StructField* f = nullptr; };
@@ -895,7 +915,7 @@ class Machine {
   // being converted, for diagnostics.
   ConstValue read_const(const uint8_t* p, Type* t, const std::string& path, SourceLoc loc) {
     t = conc(t);
-    auto where = [&] { return path.empty() ? std::string("the result") : "the result's " + path; };
+    auto where = [&] { return path.empty() ? result_name_ : result_name_ + "'s " + path; };
     switch (t->kind) {
       case TypeKind::Void: return ConstValue{};
       case TypeKind::Bool: return ConstValue::of_bool(p[0] != 0);
@@ -1094,7 +1114,8 @@ class Machine {
   static constexpr u64 DECL_CONSTANT = 1, DECL_UNINIT = 2, DECL_USING = 4, DECL_VARARGS = 8, DECL_BAKED = 0x10,
                        DECL_AUTO_BAKED = 0x20, DECL_AS = 0x40;
   static constexpr u64 PH_POLY = 1, PH_MACRO = 2, PH_FOREIGN = 4, PH_C_CALL = 8, PH_COMPILER = 0x10,
-                       PH_SHORT_LAMBDA = 0x20, PH_INSERT_GENERATOR = 0x40;
+                       PH_SHORT_LAMBDA = 0x20, PH_INSERT_GENERATOR = 0x40, PH_NO_CALL = 0x80,
+                       PH_ENTRY_POINT = 0x100;
   // Code_Ident.ident_flags, Code_Directive.directive_flags.
   static constexpr u64 IDENT_POLY = 1, IDENT_INTERFACE = 2, DIR_HOST = 1, DIR_STALLABLE = 2;
   // Code_Struct.struct_flags, Code_Enum.enum_flags.
@@ -1266,6 +1287,7 @@ class Machine {
       case BinOp::Gt: return '>'; case BinOp::Eq: return 0x100; case BinOp::Ne: return 0x101;
       case BinOp::Le: return 0x102; case BinOp::Ge: return 0x103; case BinOp::LogAnd: return 0x104;
       case BinOp::LogOr: return 0x105; case BinOp::Shl: return 0x106; case BinOp::Shr: return 0x107;
+      case BinOp::Rotl: return 0x108; case BinOp::Rotr: return 0x109;
     }
     return 0;
   }
@@ -1274,7 +1296,8 @@ class Machine {
         {'+', BinOp::Add}, {'-', BinOp::Sub}, {'*', BinOp::Mul}, {'/', BinOp::Div}, {'%', BinOp::Mod},
         {'&', BinOp::BitAnd}, {'|', BinOp::BitOr}, {'^', BinOp::BitXor}, {'<', BinOp::Lt}, {'>', BinOp::Gt},
         {0x100, BinOp::Eq}, {0x101, BinOp::Ne}, {0x102, BinOp::Le}, {0x103, BinOp::Ge}, {0x104, BinOp::LogAnd},
-        {0x105, BinOp::LogOr}, {0x106, BinOp::Shl}, {0x107, BinOp::Shr}};
+        {0x105, BinOp::LogOr}, {0x106, BinOp::Shl}, {0x107, BinOp::Shr},
+        {0x108, BinOp::Rotl}, {0x109, BinOp::Rotr}};
     for (auto& [k, v] : table)
       if (k == c) { *op = v; return true; }
     return false;
@@ -1283,7 +1306,7 @@ class Machine {
     static const std::pair<u64, Tok> table[] = {
         {'=', Tok::Eq}, {0x110, Tok::PlusEq}, {0x111, Tok::MinusEq}, {0x112, Tok::StarEq}, {0x113, Tok::SlashEq},
         {0x114, Tok::PercentEq}, {0x115, Tok::AmpEq}, {0x116, Tok::PipeEq}, {0x117, Tok::CaretEq},
-        {0x118, Tok::ShlEq}, {0x119, Tok::ShrEq}};
+        {0x118, Tok::ShlEq}, {0x119, Tok::ShrEq}, {0x11A, Tok::RotlEq}, {0x11B, Tok::RotrEq}};
     *n = sizeof table / sizeof table[0];
     return table;
   }
@@ -1473,7 +1496,8 @@ class Machine {
     put_str(h, ht, "name", name, loc);
     put_u(h, ht, "procedure_flags", 4, (p->is_poly || p->poly_returns ? PH_POLY : 0) | (p->is_macro ? PH_MACRO : 0) |
           (p->is_foreign ? PH_FOREIGN : 0) | (p->c_call ? PH_C_CALL : 0) | (p->is_compiler ? PH_COMPILER : 0) |
-          (p->short_expr ? PH_SHORT_LAMBDA : 0), loc);
+          (p->short_expr ? PH_SHORT_LAMBDA : 0) | (p->no_call ? PH_NO_CALL : 0) |
+          (p->entry_point ? PH_ENTRY_POINT : 0), loc);
     put_notes(h, ht, "notes", p->notes, loc);
     std::vector<u64> args, rets;
     const Node* twin = checked_twin(p);
@@ -2408,6 +2432,7 @@ class Machine {
       } else {
         p->short_expr = node_expr(st[0], loc);
       }
+      p->lambda = true;
       return p;
     }
     if (body) {
@@ -3028,6 +3053,8 @@ class Machine {
   u64 global_addr(Symbol* s, SourceLoc loc) {
     auto it = globals_.find(s);
     if (it != globals_.end()) return it->second;
+    if (!s->extern_name.empty())
+      err(loc, "'", s->name, "' is declared #elsewhere: it does not exist at compile time");
     // Each evaluation starts from the initial values; writes are not kept.
     u64 a = alloc(static_, sz(s->type), std::max(al(s->type), s->align), loc);
     globals_[s] = a;
@@ -3325,6 +3352,8 @@ class Machine {
       case Tok::PipeEq: op = BinOp::BitOr; break;
       case Tok::CaretEq: op = BinOp::BitXor; break;
       case Tok::ShlEq: op = BinOp::Shl; break;
+      case Tok::RotlEq: op = BinOp::Rotl; break;
+      case Tok::RotrEq: op = BinOp::Rotr; break;
       default: op = BinOp::Shr; break;
     }
     store(addr, arith(op, cur, rv, l->type, r->type, a->loc), a->loc);
@@ -3662,6 +3691,7 @@ class Machine {
         return truth(eval(x->cond), x->cond->type) ? eval(x->then_e) : eval(x->else_e);
       }
       case NK::Directive:
+        if (static_cast<DirectiveExpr*>(e)->name == "compile_time") return make_bool(true);
         err(e->loc, "this #run needs its own result (it is evaluated while it is being computed)");
       default:
         break;
@@ -3780,6 +3810,14 @@ class Machine {
       i64 off = (i64)get_int(b, bt);
       if (op == BinOp::Sub) off = -off;
       return make_ptr(trunc_bits(get_ptr(a) + (u64)(off * elem_size(t)), ps_ * 8));
+    }
+    if (op == BinOp::Rotl || op == BinOp::Rotr) {
+      int w = bits(t);
+      u64 mask = w == 64 ? ~0ull : ((1ull << w) - 1);
+      u64 x = get_int(a, t) & mask;
+      int n = (int)((((i64)get_int(b, bt) % w) + w) % w);
+      if (op == BinOp::Rotr) n = (w - n) % w;
+      return make_int(t, n == 0 ? x : (((x << n) | (x >> (w - n))) & mask));
     }
     if (op == BinOp::Shl || op == BinOp::Shr) {
       i64 amount = (i64)get_int(b, bt);

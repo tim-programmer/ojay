@@ -27,8 +27,8 @@ enum class Tok {
   Arrow, FatArrow, Dollar, Backtick, TripleDash,
   Eq, EqEq, NotEq, Lt, LtEq, Gt, GtEq,
   Plus, Minus, Star, Slash, Percent, Amp, Pipe, Caret, Tilde, Bang,
-  AndAnd, OrOr, Shl, Shr,
-  PlusEq, MinusEq, StarEq, SlashEq, PercentEq, AmpEq, PipeEq, CaretEq, ShlEq, ShrEq,
+  AndAnd, OrOr, Shl, Shr, Rotl, Rotr,
+  PlusEq, MinusEq, StarEq, SlashEq, PercentEq, AmpEq, PipeEq, CaretEq, ShlEq, ShrEq, RotlEq, RotrEq,
 };
 
 const char* tok_name(Tok t);
@@ -39,6 +39,7 @@ struct Token {
   std::string text;      // identifier / directive name / decoded string
   unsigned __int128 ival = 0;
   double fval = 0;
+  int float_bits = 0;     // a `0h` bit-pattern literal: 32 or 64 (its type), else 0
   std::vector<std::string> notes;  // notes (`@name`) written right after this token
 };
 

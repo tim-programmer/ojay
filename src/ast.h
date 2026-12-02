@@ -30,7 +30,7 @@ enum class NK {
   Ifx, ImplicitConv, TupleGet, Library, Directive, CodeLit, Expansion,
   // statements
   Block, ExprStmt, Decl, Assign, If, Switch, While, For, Return, Break, Continue, Defer, Import,
-  Load, StaticIf, Through, Using, Insert, PushContext, Remove, Asm,
+  Load, StaticIf, Through, Using, Insert, PushContext, Remove, Asm, ModuleParams,
 };
 
 struct Node {
@@ -109,6 +109,7 @@ struct IntLit : Expr {
 };
 struct FloatLit : Expr {
   double value;
+  int bits = 0;  // a `0h` literal's type: 32 (float32) or 64 (float64); 0: an untyped float
   FloatLit(SourceLoc l, double v) : Expr(NK::FloatLit, l), value(v) {}
 };
 struct StringLit : Expr {
@@ -144,10 +145,13 @@ struct Unary : Expr {
 };
 
 enum class BinOp {
-  Add, Sub, Mul, Div, Mod, BitAnd, BitOr, BitXor, Shl, Shr,
+  Add, Sub, Mul, Div, Mod, BitAnd, BitOr, BitXor, Shl, Shr, Rotl, Rotr,
   Eq, Ne, Lt, Le, Gt, Ge, LogAnd, LogOr,
 };
 const char* binop_str(BinOp op);
+inline bool is_shift(BinOp op) {
+  return op == BinOp::Shl || op == BinOp::Shr || op == BinOp::Rotl || op == BinOp::Rotr;
+}
 
 struct Binary : Expr {
   BinOp op;
@@ -264,6 +268,7 @@ struct ProcLit : Expr {
   std::vector<ReturnSpec> returns;
   Block* body = nullptr;  // null for #foreign (and for a short lambda until sema makes it from short_expr)
   Expr* short_expr = nullptr;  // `(x: int) => x * 2`: the value (sema: body is `return short_expr;`)
+  bool lambda = false;    // written with `=>` (an expression or a block after it): parameters may be untyped
   bool is_foreign = false;
   Expr* foreign_lib = nullptr;
   std::string foreign_name;
@@ -281,6 +286,8 @@ struct ProcLit : Expr {
   bool must = false;        // `-> T #must`: a call's result must be used
   bool deprecated = false;  // #deprecated "note": each call is warned about
   bool is_compiler = false; // #compiler: runs only at compile time (#run, #insert, #modify), never in the program
+  bool no_call = false;     // #no_call: only a flag (Code_Procedure_Header.Flags.NO_CALL)
+  bool entry_point = false; // #entry_point: without a body, a procedure that calls the program's main
   std::string deprecated_note;
   Block* modify = nullptr;  // #modify { ... }: runs when a polymorphic procedure is instantiated
   std::string name;       // bound name, for diagnostics and symbol names
@@ -300,6 +307,7 @@ struct StructDef : Expr {
   std::vector<Decl*> params;  // `struct ($T: Type, $N: int)`: a polymorphic struct
   std::vector<Decl*> members;
   bool is_union = false;
+  bool no_padding = false;  // `struct #no_padding { ... }`: members packed with no gaps
   Block* modify = nullptr;  // `struct ($T: Type) #modify { ... } { ... }`: runs for each instance
   std::vector<std::string> notes;  // `struct @note { ... }`
   Type* struct_type = nullptr;
@@ -369,10 +377,27 @@ struct LibraryExpr : Expr {
 };
 
 // Expression-level directives that need sema support (#run, #location, ...).
+// The arguments of `#import "M"(A = 1)(B = 2)`: the module parameters (one
+// instance of the module per distinct list, as written: `key`) and the program
+// parameters (shared by every instance; only the main program sets them).
+struct ImportArg {
+  std::string name;
+  SourceLoc loc;
+  Expr* value = nullptr;
+};
+struct ImportArgs {
+  std::vector<ImportArg> module, program;
+  std::string key;  // the module parameter list as written (whitespace aside); empty without one
+  std::string program_key;  // the program parameter list as written
+  bool given = false;  // written with arguments (also `()`)
+};
+
 struct DirectiveExpr : Expr {
   std::string name;
   Expr* operand = nullptr;
   int module_id = -1;  // `#import` (named import): driver's index into Program::modules
+  ImportArgs import_args;  // `Name :: #import "M"(...)`: its arguments
+  int arg_unit = -1;   // "module_argument": the module instance whose importer `operand` is checked in
   Expr* message = nullptr;  // `#assert cond, "message";`
   // `#insert,scope(target) x`: the code is checked where Code `target` was
   // written (`scope()`: right here) instead of where x was written.
@@ -441,6 +466,10 @@ struct Decl : Stmt {
   bool is_baked = false;    // compile-time parameter `$N: int` / `$T: Type`
   bool auto_bake = false;   // `$$x: int`: baked into the instance when the argument is a constant
   bool is_global = false;
+  bool no_reset = false;    // `g: T #no_reset;`: what #run code leaves in the global is its initial value
+  bool elsewhere = false;   // `g: T #elsewhere [lib] ["symbol"];`: a global defined outside the program
+  Expr* elsewhere_lib = nullptr;   // the library (an identifier), if given
+  std::string elsewhere_name;      // the symbol, if not the variable's name
   bool backtick = false;    // `` `x := v; `` in an #expand macro: declared in the caller's scope
   bool add_context = false; // `#add_context name: T = v;`: a member added to Context
   bool is_as = false;       // struct member `#as [using] name: T;`
@@ -548,7 +577,15 @@ struct Defer : Stmt {
 struct Import : Stmt {
   std::string module;
   int module_id = -1;  // driver: index into Program::modules
+  ImportArgs args;  // `#import "M"(A = 1)(B = 2);`
   Import(SourceLoc l, std::string m) : Stmt(NK::Import, l), module(std::move(m)) {}
+};
+
+// `#module_parameters (A := 1, B: int = 2) (C := false);` in a module: its
+// parameters (constants in the module), then its program parameters.
+struct ModuleParams : Stmt {
+  std::vector<Decl*> module, program;
+  explicit ModuleParams(SourceLoc l) : Stmt(NK::ModuleParams, l) {}
 };
 
 // `using expr;` - the members of a struct variable, or of an enum type, become

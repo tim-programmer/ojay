@@ -1,3 +1,5 @@
+#include <cmath>
+#include <cstring>
 #include "lexer.h"
 
 #include <cctype>
@@ -79,6 +81,8 @@ const char* tok_name(Tok t) {
     case Tok::OrOr: return "'||'";
     case Tok::Shl: return "'<<'";
     case Tok::Shr: return "'>>'";
+    case Tok::Rotl: return "'<<<'";
+    case Tok::Rotr: return "'>>>'";
     case Tok::PlusEq: return "'+='";
     case Tok::MinusEq: return "'-='";
     case Tok::StarEq: return "'*='";
@@ -89,6 +93,8 @@ const char* tok_name(Tok t) {
     case Tok::CaretEq: return "'^='";
     case Tok::ShlEq: return "'<<='";
     case Tok::ShrEq: return "'>>='";
+    case Tok::RotlEq: return "'<<<='";
+    case Tok::RotrEq: return "'>>>='";
   }
   return "?";
 }
@@ -290,6 +296,44 @@ class Lexer {
       t.ival = v;
       return;
     }
+    // `0h3F80_0000`: the bits of a float, 8 hex digits for a float32, 16 for a float64, and 4
+    // for a float16 (Jai has no such type: its value is a float32).
+    if (peek() == '0' && (peek(1) == 'h' || peek(1) == 'H') && std::isxdigit((unsigned char)peek(2))) {
+      get(); get();
+      int n = 0;
+      while (std::isxdigit((unsigned char)peek()) || peek() == '_') {
+        char ch = get();
+        if (ch == '_') continue;
+        int d = std::isdigit((unsigned char)ch) ? ch - '0' : (std::tolower(ch) - 'a' + 10);
+        v = v * 16 + d;
+        n++;
+      }
+      if (n != 4 && n != 8 && n != 16)
+        fail(t.loc, "a 0h float literal has 4 or 8 hex digits (float32) or 16 (float64), not " +
+                        std::to_string(n));
+      t.kind = Tok::Float;
+      if (n == 16) {
+        uint64_t bits = (uint64_t)v;
+        double d;
+        std::memcpy(&d, &bits, 8);
+        t.fval = d;
+        t.float_bits = 64;
+      } else if (n == 8) {
+        uint32_t bits = (uint32_t)v;
+        float f;
+        std::memcpy(&f, &bits, 4);
+        t.fval = f;
+        t.float_bits = 32;
+      } else {  // 4 digits: a float16's bits, widened to a float32
+        uint32_t h = (uint32_t)v, sign = h >> 15, e = (h >> 10) & 31, m = h & 1023;
+        double mag = e == 0    ? std::ldexp((double)m, -24)
+                     : e == 31 ? (m ? NAN : INFINITY)
+                               : std::ldexp((double)(m | 1024), (int)e - 25);
+        t.fval = sign ? -mag : mag;
+        t.float_bits = 32;
+      }
+      return;
+    }
     if (peek() == '0' && (peek(1) == 'b' || peek(1) == 'B')) {
       get(); get();
       bool any = false;
@@ -470,11 +514,17 @@ class Lexer {
       case '=': t.kind = match('=') ? Tok::EqEq : match('>') ? Tok::FatArrow : Tok::Eq; return;
       case '!': t.kind = match('=') ? Tok::NotEq : Tok::Bang; return;
       case '<':
-        if (match('<')) t.kind = match('=') ? Tok::ShlEq : Tok::Shl;
+        if (match('<')) {
+          if (match('<')) t.kind = match('=') ? Tok::RotlEq : Tok::Rotl;
+          else t.kind = match('=') ? Tok::ShlEq : Tok::Shl;
+        }
         else t.kind = match('=') ? Tok::LtEq : Tok::Lt;
         return;
       case '>':
-        if (match('>')) t.kind = match('=') ? Tok::ShrEq : Tok::Shr;
+        if (match('>')) {
+          if (match('>')) t.kind = match('=') ? Tok::RotrEq : Tok::Rotr;
+          else t.kind = match('=') ? Tok::ShrEq : Tok::Shr;
+        }
         else t.kind = match('=') ? Tok::GtEq : Tok::Gt;
         return;
       case '+': t.kind = match('=') ? Tok::PlusEq : Tok::Plus; return;

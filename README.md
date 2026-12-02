@@ -587,8 +587,15 @@ Implemented:
   results are the expression's type. For a polymorphic parameter like
   `f: (T) -> $R`, untyped parameters get the types the other arguments bind
   (`map(xs, (x) => x * 2)`), and the lambda's result binds `$R`. Like nested
-  procedures, lambdas do not capture locals. Only the parenthesized form is
-  supported (not `x => x * 2`).
+  procedures, lambdas do not capture locals. With one parameter the
+  parentheses may be left out: `apply(x => x * 2, 3)`, `twice :: x => x * 2;`.
+  The body may be a block, `(x) => { y := x + 1; return y * y; }`, which takes
+  its parameter types and results from the procedure type it is used as (an
+  argument, a typed variable); without one it has no results.
+  A lambda bound with `::` whose parameters have no types is a polymorphic
+  procedure, each untyped parameter with a type variable of its own
+  (`add :: (a, b) => a + b;` is `(a: $a_Type, b: $b_Type)`): `add(1, 2)`,
+  `add(1.5, 2.0)`.
 * Overloading: procedures with the same name in a scope form an overload set
   (also across imported modules; user procedures can overload built-ins such
   as `max`). The best fit wins: exact types, then constants that fit, then
@@ -661,18 +668,24 @@ Implemented:
   implicitly to an `Entity` (its `base`), and a `*Player` to a `*Entity`
   (`*p.base`), also through several levels; `#as value: float;` makes a
   struct usable as a `float`.
-* Statements: `if`/`else` (with or without `then`), `if x == { case ...; }`
+* Statements: `if`/`else` (with or without `then`), `ifx c then x = 1 else
+  x = 2;` (an `ifx` whose branches assign, or one branch, is an `if`
+  statement), `if x == { case ...; }`
   switches (on integers, enums, bools and strings) with `#through` and
   `#complete`, `while`, `for` over ranges, arrays and values with a
   `for_expansion` (`it`, `it_index`, named iterators, `for *`, `for <`,
   `remove it`), labeled
   `break`/`continue`, `defer`, `return`, compound assignment, parallel
   assignment
-* Expressions: arithmetic, bitwise and shift operators, pointer arithmetic,
+* Expressions: arithmetic, bitwise and shift operators, rotates `<<<` and
+  `>>>` (and `<<<=` / `>>>=`: by the amount modulo the operand's width; the
+  bits of signed integers rotate too), pointer arithmetic,
   `.*` / `<<` dereference, `cast(T)`, `cast,trunc(T)`, `xx`, `ifx`, struct
   literals `T.{...}` / `.{...}`, array literals `T.[...]` / `.[...]`, inferred
   enum members `.NAME`, `size_of`, `type_of`, `#char`, `#string`, `#file`,
-  `#line`, `#if`, `#assert` (`#assert cond, "message";`), `#load`, `#location(x)` and `#caller_location`
+  `#filepath` (the directory of the file, ending in `/`), `#line`, `#if`,
+  `#compile_time` (true in code that runs at compile time, false in the
+  program; not a constant, so `if #compile_time`, not `#if`), `#assert` (`#assert cond, "message";`), `#load`, `#location(x)` and `#caller_location`
   (see *Metaprogramming* below), `#procedure_of_call(f(x))` (the procedure a call would call; see *Metaprogramming*), `#procedure_name()` (the enclosing
   procedure's name; in a polymorphic instance the template's), `#exists(name)`
   / `#exists(Module.name)` (whether the name is visible there, a constant
@@ -680,9 +693,15 @@ Implemented:
   `x` is not evaluated; in an `#expand` macro also true for a parameter given
   a constant), `initializer_of(T)` (a procedure `(*T) -> ()` that sets a
   `T` to its default value, or null when that is all zeros)
+* Literals: integers (`1_000`, `0xFF_FF`, `0b1010`), floats (`1.5`, `2.0e3`),
+  and float bit patterns `0h3F80_0000`: 8 hex digits are a `float32`, 16 a
+  `float64`, 4 a float16's bits (as a `float32`: `0h3c00` is 1.0)
 * Procedure directives: `#deprecated` / `#deprecated "note"` (each call gets
   a compiler warning), `-> T #must` (dropping the result of a call is an
-  error), `#no_abc` (no array bounds checks in the procedure's body), and
+  error), `#no_abc` (no array bounds checks in the procedure's body),
+  `#entry_point` (without a body, `start :: () #entry_point;` is a procedure
+  that calls `main`; with one, only a flag), `#no_call` (only a flag:
+  `Code_Procedure_Header.Flags.NO_CALL`), and
   `inline`: `f :: inline (x: int) {...}` inlines every call of `f`,
   `inline f(x)` that one call (also at `-O0`)
 * Modules: `#import "Name"` finds `Name.jai` or `Name/module.jai` in a
@@ -699,6 +718,22 @@ Implemented:
   to what a top-level `#insert` declares. A `#load` inside a top-level `#if`
   (`#if CPU == .ARM32  #load "board.jai";`) declares the file's contents
   only when its branch is taken; each branch may load the same file.
+* Module parameters: a module that starts with
+  `#module_parameters (LOUD := false, COUNT: s64 = 1) (TRACE := false);` has
+  them as constants (`COUNT : s64 : 1`, `LOUD :: false`), which an import sets:
+  `G :: #import "Greeter"(LOUD = true, COUNT = 2);`. Each list of arguments
+  makes an instance of the module of its own: its own declarations, types
+  (`G.Shape` is not `H.Shape`; a type mismatch between them names where each
+  comes from) and globals. Imports with the same list share one; the lists are
+  compared as written, so `(N = 2)` and `(N = 1 + 1)` are two instances, and
+  an import without arguments is the instance with the defaults. The
+  arguments are constants checked in the importing module. The second list
+  holds program parameters: one setting for the whole program, which every
+  instance sees, given in a second argument list
+  (`#import "Greeter"()(TRACE = true)`) and only by the main program; setting
+  them differently twice is an error. Unknown names, a parameter without a
+  default that the import does not give, and arguments for a module without
+  `#module_parameters` (or a built-in one) are errors.
 * Compile-time execution: `#run` (see *Compile-time execution* below)
 * Metaprogramming: `#code`, `#insert`, `#expand` macros and `#modify` (see
   *Metaprogramming* below)
@@ -998,6 +1033,14 @@ Handle  :: #type,distinct u32;                          // a type of its own
   for it (as Jai allocators do for modes they do not know) is asked with
   `ALLOCATE`, and a block that is then not aligned stops the program with a
   message.
+* `S :: struct #no_padding { a: u8; b: u32; }`: the members follow each other
+  without gaps and the struct's alignment is 1 (here `size_of(S)` is 5), as
+  in a C packed struct; a member's own `#align` still counts. It sets
+  `Textual_Flags.NO_PADDING`. Loads, stores and copies of its members through
+  the struct are marked unaligned (LLVM splits them on targets that need
+  aligned accesses), and such a member passed as an `Any` (`print("%", s.b)`)
+  is copied first; a pointer taken to a member (`*s.b`) is an ordinary
+  pointer and may be misaligned, as in C. A `#no_padding` struct is not passed by value to C.
 * `#align N` also works on variables, local or global
   (`buffer: [64] u8 #align 32;`, `x := 0 #align 16;`), also in `#run` code;
   not on constants or parameters.
@@ -1118,6 +1161,11 @@ apply :: (f: (Vec3, float32) -> Vec3 #c_call, v: Vec3) -> Vec3 #foreign;  // C c
 on_event :: (e: Event) -> s32 #c_call #program_export "app_on_event" { ... }  // C calls it by name
 ```
 
+* `name: T #elsewhere [library] ["symbol"];` declares a global variable
+  defined outside the program (by C code or a library, as `extern T name;` in
+  C): `environment: **u8 #elsewhere libc "environ";`. The symbol is the
+  variable's name unless given. It has no value of its own and does not exist
+  at compile time (`#run` code that uses it is an error).
 * `#foreign` procedures are C functions; `#c_call` procedures are Jai
   procedures with the C calling convention, which C can call through a
   function pointer (a procedure value) or, with `#program_export` (optionally
@@ -1259,6 +1307,11 @@ buffer: [#run compute_size()]u8;        // anywhere a constant is needed
   compiler's standard output.
 * Global variables start with their initial values in each `#run`; writes to
   them stay local to that evaluation and do not change the compiled program.
+  Except `#no_reset` ones (`table: [256] u8 #no_reset;`, after the type or the
+  value): what a `#run` leaves in them becomes their initial value, for the
+  next `#run` and in the compiled program, made constant like a `#run` result
+  (memory they point to, such as a dynamic array's items, is copied into the
+  object file; such an array copies its items when it grows).
 * Values are laid out as on the target (sizes, alignment, struct offsets,
   4-byte pointers on ARM and RISC-V), so `size_of`, pointer arithmetic and
   casts agree with the compiled program when cross-compiling.
@@ -1638,6 +1691,12 @@ add :: (a: $T, b: T) -> T #modify { if T == s16  T = s64; return true; } { retur
   default arguments are not part of the value. It works in `#run` code too
   (`#run #procedure_of_call(square(2))(12)`). Macros, built-ins and
   procedure values are errors.
+* `code := #caller_code` as a parameter's default value (of type `Code`):
+  each call that leaves the argument out passes the call itself as Code,
+  meaning what it means where the call is. With an `#expand` macro, that
+  gives assertion-style macros their call's text:
+  `check :: (ok: bool, code := #caller_code) #expand { if !ok print("failed: %\n",
+  #run expression_to_string(compiler_get_nodes(code))); }`.
 * Source locations: `Source_Code_Location` (`fully_pathed_filename`,
   `line_number`, `character_number`) is visible everywhere.
   `#location(x)` is a constant for where `x` is declared: a procedure (the
@@ -1753,11 +1812,12 @@ add :: (a: $T, b: T) -> T #modify { if T == s16  T = s64; return true; } { retur
   (an argument's `flags` say `.USING`, `.VARARGS`, `.BAKED` for `$x`,
   `.AUTO_BAKED` for `$$x`; its default value is the `expression`) and
   `body_or_null`, a `Code_Procedure_Body` with its `header` and `block`;
-  a short lambda `(x) => x * 2` has the ojay flag `.SHORT_LAMBDA` and a body
+  a short lambda `(x) => x * 2` (also `x => x * 2`) has the ojay flag `.SHORT_LAMBDA` and a body
   whose block is one `Code_Return` of the expression, and its arguments may
   have neither `type_inst` nor `expression`; `#insert -> string { ... }` is
   an `#insert` whose expression is a header with the ojay flag
-  `.INSERT_GENERATOR`: no arguments, the result type, the body),
+  `.INSERT_GENERATOR`: no arguments, the result type, the body; `#no_call`
+  and `#entry_point` set `.NO_CALL` and `.ENTRY_POINT`),
   `Code_Struct` for `struct { ... }` / `union { ... }` (`block`: the
   members, as `Code_Declaration`s with `.IS_CONSTANT` for constants,
   `.USING` for `using` members and their `notes`; `arguments_block`: a

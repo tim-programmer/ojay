@@ -198,7 +198,8 @@ class Loader {
   Program& prog_;
   const std::vector<std::string>& import_dirs_;
   std::set<std::string> loaded_;
-  std::map<std::string, int> modules_;  // module name -> unit index
+  std::map<std::string, int> modules_;  // module name (and its arguments, for an instance) -> unit index
+  std::set<int> instance_units_;        // units that are instances with arguments: their files are loaded again
 
   // `into`: where the file's statements go; null: the unit's top level.
   void load_file(const std::string& path, SourceLoc from, int unit, std::vector<Stmt*>* into = nullptr) {
@@ -206,7 +207,9 @@ class Loader {
     llvm::sys::fs::make_absolute(abs);
     llvm::sys::path::remove_dots(abs, true);
     std::string key(abs);
-    if (!loaded_.insert(key).second) return;
+    // An instance of a module with arguments has its own copy of the module's files.
+    std::string seen = instance_units_.count(unit) ? std::to_string(unit) + ":" + key : key;
+    if (!loaded_.insert(seen).second) return;
     std::string text;
     if (!read_file(path, text)) fail(from, "cannot open file '", path, "'");
     uint32_t id = sm_.add(path, std::move(text));
@@ -229,13 +232,14 @@ class Loader {
         load_file(p, s->loc, unit, conditional ? &l->stmts : nullptr);
       } else if (s->kind == NK::Import) {
         auto* im = static_cast<Import*>(s);
-        im->module_id = import_module(im->module, s->loc, dir);
+        im->module_id = import_module(im->module, s->loc, dir, im->args, unit);
       } else if (s->kind == NK::Decl) {
         // `Name :: #import "Module";`
         auto* d = static_cast<Decl*>(s);
         if (d->is_const && d->values.size() == 1 && d->values[0]->kind == NK::Directive) {
           auto* de = static_cast<DirectiveExpr*>(d->values[0]);
-          if (de->name.rfind("import:", 0) == 0) de->module_id = import_module(de->name.substr(7), de->loc, dir);
+          if (de->name.rfind("import:", 0) == 0)
+            de->module_id = import_module(de->name.substr(7), de->loc, dir, de->import_args, unit);
         }
       } else if (s->kind == NK::StaticIf) {
         // Imports inside #if blocks are loaded unconditionally; sema only makes
@@ -253,10 +257,41 @@ class Loader {
     }
   }
 
-  int import_module(const std::string& name, SourceLoc loc, const std::string& dir) {
-    auto it = modules_.find(name);
+  // `args`: the import's arguments. Each list of module parameter arguments (as
+  // written) has an instance of the module of its own; the program parameters
+  // (the second list) are the program's, shared by all of them.
+  int import_module(const std::string& name, SourceLoc loc, const std::string& dir, const ImportArgs& args,
+                    int importer) {
+    if (!args.program.empty()) {
+      if (importer != 0)
+        fail(args.program[0].loc, "program parameters of module \"", name,
+             "\" can only be set by the main program, not by a module");
+      auto [pp, fresh] = prog_.program_params.emplace(name, &args);
+      if (!fresh && !same_program_args(*pp->second, args))
+        fail(args.program[0].loc, "the program parameters of module \"", name, "\" are already set differently");
+    }
+    std::string key = args.key.empty() ? name : name + "(" + args.key + ")";
+    auto it = modules_.find(key);
     if (it != modules_.end()) return it->second;
     int unit = (int)prog_.modules.size();
+    int id = import_module_unit(name, loc, dir, key, args.key.empty() ? nullptr : &args, importer);
+    (void)unit;
+    return id;
+  }
+
+  // (As written: `(A = 2)` and `(A = 1 + 1)` count as different.)
+  static bool same_program_args(const ImportArgs& a, const ImportArgs& b) { return a.program_key == b.program_key; }
+
+  int import_module_unit(const std::string& name, SourceLoc loc, const std::string& dir, const std::string& key,
+                         const ImportArgs* args, int importer) {
+    int unit = (int)prog_.modules.size();
+    auto add_unit = [&](ModuleUnit::Kind kind) {
+      prog_.modules.push_back({name, kind, {}});
+      prog_.modules.back().args = args;
+      prog_.modules.back().importer = importer;
+      modules_[key] = unit;
+      if (args) instance_units_.insert(unit);
+    };
     std::vector<std::string> dirs = import_dirs_;
     dirs.insert(dirs.begin(), dir.empty() ? "." : dir + "/modules");
     for (const std::string& d : dirs) {
@@ -264,8 +299,7 @@ class Loader {
       std::string b = d + "/" + name + "/module.jai";
       std::string found = file_exists(a) ? a : file_exists(b) ? b : "";
       if (found.empty()) continue;
-      prog_.modules.push_back({name, ModuleUnit::Kind::File, {}});
-      modules_[name] = unit;
+      add_unit(ModuleUnit::Kind::File);
       load_file(found, loc, unit);
       return unit;
     }
@@ -274,15 +308,14 @@ class Loader {
       if (name == "Basic") prog_.import_basic = true;
       if (name == "Math") prog_.import_math = true;
       if (name == "Hardware") prog_.import_hardware = true;
-      prog_.modules.push_back({name, ModuleUnit::Kind::Builtin, {}});
-      modules_[name] = unit;
+      if (args) fail(loc, "module \"", name, "\" has no #module_parameters");
+      add_unit(ModuleUnit::Kind::Builtin);
       return unit;
     }
     // Modules written in Jai that come with the compiler.
     if (const char* src = embedded_module_source(name)) {
       if (name == "Thread") prog_.uses_threads = true;
-      prog_.modules.push_back({name, ModuleUnit::Kind::File, {}});
-      modules_[name] = unit;
+      add_unit(ModuleUnit::Kind::File);
       uint32_t id = sm_.add("<" + name + ">", src);
       prog_.files.push_back({id, unit, "<" + name + ">"});
       std::vector<Stmt*> stmts = parse_file(ast_, sm_, id);

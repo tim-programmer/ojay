@@ -74,7 +74,10 @@ int64_t align_up(int64_t v, int64_t a) { return (v + a - 1) / a * a; }
 std::string c_abi_unsupported(const Type* t) {
   if (is_scalar(t)) return "";
   switch (t->kind) {
-    case TypeKind::Struct: return member_unsupported(t);
+    case TypeKind::Struct:
+      if (t->no_padding)  // C's packed structs are a compiler extension, passed differently by each ABI
+        return "a #no_padding struct is not passed by value to C (pass a pointer to it)";
+      return member_unsupported(t);
     case TypeKind::String:
       return "string is not a C type (pass s.data and s.count, or put the string in a struct)";
     case TypeKind::Array:
