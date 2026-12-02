@@ -1,5 +1,5 @@
 # Arch Linux package for ojay, built from git: the compilers (ojay-x86_64,
-# ojay-arm32, ojay-riscv), their runtime libraries, board linker scripts, RTOS
+# ojay-arm32, ojay-riscv), the language server (ojay-lsp), their runtime libraries, board linker scripts, RTOS
 # glue, the CMake package (find_package(ojay)) and the board tools, installed
 # under /usr by ojay's CMake install (see README.md, Installing).
 #

@@ -86,6 +86,10 @@ target_link_libraries(ojay-arm32 PRIVATE ojay_core)
 add_executable(ojay-riscv src/main_riscv.cpp)
 target_link_libraries(ojay-riscv PRIVATE ojay_core)
 
+# The language server (LSP over stdio): the front end, for editors.
+add_executable(ojay-lsp src/main_lsp.cpp)
+target_link_libraries(ojay-lsp PRIVATE ojay_core)
+
 # ---------------------------------------------------------------- runtime
 #
 # The runtime is plain C with no libc headers, cross-compiled with clang for
@@ -211,7 +215,7 @@ endif()
 #   share/ojay/tools/             board runners, regs2jai.py
 #   share/doc/ojay/               README.md, LICENSE.md
 
-install(TARGETS ojay-x86_64 ojay-arm32 ojay-riscv RUNTIME DESTINATION bin)
+install(TARGETS ojay-x86_64 ojay-arm32 ojay-riscv ojay-lsp RUNTIME DESTINATION bin)
 install(FILES ${OJAY_RUNTIME_LIBS} DESTINATION lib/ojay)
 install(FILES ${OJAY_BOARD_SCRIPTS} DESTINATION lib/ojay/boards)
 install(DIRECTORY runtime/rtos runtime/cmake DESTINATION lib/ojay)

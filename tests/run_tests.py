@@ -41,6 +41,9 @@ tests/errors/*.jai  must fail to compile; the first line `// ERROR: text`
                     `// ERROR:` lines right after it give more substrings).
                     They are compiled with ojay-x86_64; `// FLAGS: options`
                     lines among those give it more options (e.g. --target).
+tests/lsp/          tests/lsp/test_lsp.py: a client of ojay-lsp (the language server)
+                    checking its diagnostics, hover, definitions and symbols on
+                    tests/lsp/project (--filter lsp runs only it).
 tests/regs2jai/     tools/regs2jai.py: each X_svd_test.jai / X_h_test.jai is
                     run like a run test, with the conversion of X.svd / X.h
                     next to it.
@@ -611,6 +614,16 @@ def main():
             passed += 1
             if args.verbose:
                 print("ok   tests/install [install]")
+
+    if not args.filter or args.filter == "lsp":  # the language server, through tests/lsp/test_lsp.py
+        r = run([sys.executable, os.path.join(ROOT, "lsp", "test_lsp.py"),
+                 os.path.join(os.path.abspath(args.build_dir), "bin", "ojay-lsp")])
+        if r.returncode != 0:
+            failures.append(("tests/lsp", "lsp", (r.stdout + r.stderr).decode()))
+        else:
+            passed += 1
+            if args.verbose:
+                print("ok   tests/lsp [lsp]")
 
     rtos_notes = []
     if not args.filter or args.filter == "rtos":

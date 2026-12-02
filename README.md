@@ -553,6 +553,54 @@ like the C macro (`PORT_PCR_MUX(x)`).
 It prints a warning for anything it has to skip or rename, such as duplicate
 names in the source.
 
+## Language server
+
+`ojay-lsp` is a language server (the Language Server Protocol over standard
+input and output) on the compilers' front end, for editors: errors and warnings
+as you type, hover (the type of a variable, a procedure's signature, a
+constant's value, a struct member and the struct it belongs to), go to
+definition (also into modules, `#load`ed files and struct members and enum
+members) and the outline of a file (its top-level declarations, with struct and
+enum members).
+
+```sh
+ojay-lsp [--target x86_64|arm32|riscv32] [--main main.jai]... [-- <compiler options>]
+```
+
+* What is checked: the main programs given (`--main`), else each open file
+  that no other checked program `#load`s or imports, as a program. Unsaved
+  buffers are used instead of the files on disk. Each check is the
+  compiler's front end (no code is generated, nothing is written, the
+  workspaces a `#run` makes are not compiled) in a child process of its own,
+  so neither a crash nor what a `#run` prints can disturb the server; a change
+  while a check runs restarts it. Checks start 150 ms after the last change.
+* `--target` picks the compiler whose target the code is checked for (its
+  `CPU`, `OS` and pointer size, for `#if`), and the options after `--` are the
+  compiler's (`-I <dir>`, `--os freertos`, `--target <triple>`, ...). Editors
+  can pass the same as `initializationOptions`:
+  `{"target": "arm32", "mainFiles": ["main.jai"], "args": ["-I", "modules"]}`
+  (relative main files are relative to the workspace's root).
+* Positions are UTF-16 code units, or UTF-8 when the client offers it
+  (`positionEncoding`); published diagnostics carry the version of the text
+  they are about.
+* Limits for now (see `TODO.md`): the compiler stops at the first error, so
+  there is one error at a time, and hover and definitions are only there for
+  the code checked before it; templates of polymorphic procedures are known
+  through their instances (code no call instantiates has none); no completion,
+  references or rename yet.
+* `ojay-lsp --dump-analysis <file.jai> [<options>]` prints what one check
+  gives (files, diagnostics, names and their definitions, the outline) as JSON,
+  for debugging. `tests/lsp/test_lsp.py` is a client that tests the server.
+
+For VS Code, any generic LSP client extension can start `ojay-lsp` for `.jai`
+files; in Neovim, for example:
+
+```lua
+vim.lsp.config("ojay", { cmd = { "ojay-lsp", "--target", "arm32" }, filetypes = { "jai" },
+                         root_markers = { ".git" } })
+vim.lsp.enable("ojay")
+```
+
 ## Language support
 
 Implemented:
@@ -2075,14 +2123,15 @@ the MRT's clock and the core clock (SysTick) were found to differ by 0.1% to
 
 ```
 src/        compiler: lexer, parser, sema (types/checking), interp (#run), codegen (LLVM),
-            abi (C calling conventions), driver
+            abi (C calling conventions), driver; main_lsp.cpp: the language server (ojay-lsp)
 runtime/    C runtime (printing, allocation, startup) and board linker scripts; rtos/: the RTOS
             glue and the Zephyr module; cmake/ojay.cmake: ojay_target_jai for C projects
 tools/      development tools: running images on the MCX N947, the ESP32-C6 and QEMU mps2-an505,
             converting SVD files / CMSIS headers to Jai, checking the C ABI against clang
 packaging/  arch/PKGBUILD: the Arch Linux package
 tests/      run tests (programs + expected output, optionally a C file linked in), error tests,
-            install/ (a find_package(ojay) project built against an install)
+            install/ (a find_package(ojay) project built against an install), lsp/ (a client
+            testing ojay-lsp)
 cmake/      ojayConfig.cmake (the CMake package)
 examples/   programs for the boards, with their CMake build (see *Examples*)
 ```

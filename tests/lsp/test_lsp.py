@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+"""Tests of ojay-lsp, the language server: a client speaking the Language
+Server Protocol to it over stdio, on the program in tests/lsp/project.
+
+    tests/lsp/test_lsp.py <path to ojay-lsp>
+
+Prints one line per failed check and exits 1 if any failed.
+"""
+import json
+import os
+import subprocess
+import sys
+import threading
+import queue
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PROJECT = os.path.join(HERE, "project")
+MAIN = os.path.join(PROJECT, "main.jai")
+PART = os.path.join(PROJECT, "part.jai")
+SHAPES = os.path.join(PROJECT, "modules", "Shapes", "module.jai")
+
+
+def uri(path):
+    return "file://" + path
+
+
+class Client:
+    def __init__(self, server, args=(), utf8=False, init_options=None):
+        self.proc = subprocess.Popen([server, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL)
+        self.messages = queue.Queue()
+        self.pending = []
+        self.versions = {}
+        self.next_id = 1
+        threading.Thread(target=self._reader, daemon=True).start()
+        caps = {"general": {"positionEncodings": ["utf-8", "utf-16"]}} if utf8 else {}
+        params = {"processId": os.getpid(), "rootUri": uri(PROJECT), "capabilities": caps}
+        if init_options is not None:
+            params["initializationOptions"] = init_options
+        self.init_result = self.request("initialize", params)
+        self.notify("initialized", {})
+
+    def _reader(self):
+        out = self.proc.stdout
+        while True:
+            headers = {}
+            while True:
+                line = out.readline()
+                if not line:
+                    self.messages.put(None)
+                    return
+                line = line.decode().strip()
+                if not line:
+                    break
+                k, v = line.split(":", 1)
+                headers[k.lower()] = v.strip()
+            body = out.read(int(headers["content-length"]))
+            self.messages.put(json.loads(body))
+
+    def send(self, msg):
+        data = json.dumps(msg).encode()
+        self.proc.stdin.write(b"Content-Length: %d\r\n\r\n" % len(data) + data)
+        self.proc.stdin.flush()
+
+    def notify(self, method, params):
+        self.send({"jsonrpc": "2.0", "method": method, "params": params})
+
+    def request(self, method, params):
+        rid = self.next_id
+        self.next_id += 1
+        self.send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
+        while True:
+            msg = self.messages.get(timeout=30)
+            if msg is None:
+                raise RuntimeError("the server exited")
+            if msg.get("id") == rid:
+                return msg.get("result", msg.get("error"))
+            self.pending.append(msg)
+
+    def wait_diagnostics(self, path, timeout=30):
+        """The diagnostics published for path's latest text (the version last sent)."""
+        want = self.versions.get(path)
+
+        def wanted(msg):
+            return (msg.get("method") == "textDocument/publishDiagnostics" and msg["params"]["uri"] == uri(path)
+                    and (want is None or msg["params"].get("version") == want))
+        for i, msg in enumerate(self.pending):
+            if wanted(msg):
+                del self.pending[i]
+                return msg["params"]["diagnostics"]
+        while True:
+            msg = self.messages.get(timeout=timeout)
+            if msg is None:
+                raise RuntimeError("the server exited")
+            if wanted(msg):
+                return msg["params"]["diagnostics"]
+            self.pending.append(msg)
+
+    def open(self, path, text=None):
+        if text is None:
+            with open(path) as f:
+                text = f.read()
+        self.versions[path] = 1
+        self.notify("textDocument/didOpen",
+                    {"textDocument": {"uri": uri(path), "languageId": "jai", "version": 1, "text": text}})
+
+    def change(self, path, text, version=None):
+        version = version if version is not None else self.versions.get(path, 1) + 1
+        self.versions[path] = version
+        self.notify("textDocument/didChange", {"textDocument": {"uri": uri(path), "version": version},
+                                               "contentChanges": [{"text": text}]})
+
+    def at(self, method, path, line, character):
+        return self.request(method, {"textDocument": {"uri": uri(path)},
+                                     "position": {"line": line, "character": character}})
+
+    def close(self):
+        self.request("shutdown", None)
+        self.notify("exit", None)
+        return self.proc.wait(timeout=10)
+
+
+failures = []
+
+
+def check(cond, what):
+    if not cond:
+        failures.append(what)
+        print("FAIL lsp: " + what, flush=True)
+
+
+def position(path, needle, offset=0, occurrence=0):
+    """The (line, character) of the occurrence-th `needle` in the file, plus offset."""
+    with open(path) as f:
+        lines = f.read().split("\n")
+    seen = 0
+    for i, l in enumerate(lines):
+        start = 0
+        while (c := l.find(needle, start)) >= 0:
+            if seen == occurrence:
+                return i, c + offset
+            seen += 1
+            start = c + 1
+    raise KeyError(needle)
+
+
+def hover_text(result):
+    return result["contents"]["value"] if result else ""
+
+
+def main():
+    server = sys.argv[1]
+
+    # ---- diagnostics, hover, definition and symbols on a correct program
+    c = Client(server)
+    check(c.init_result["capabilities"].get("hoverProvider") is True, "initialize: hover capability")
+    check(c.init_result["serverInfo"]["name"] == "ojay-lsp", "initialize: server name")
+    c.open(MAIN)
+    check(c.wait_diagnostics(MAIN) == [], "a correct program has no diagnostics")
+
+    h = hover_text(c.at("textDocument/hover", MAIN, *position(MAIN, "add(p.x", 1)))
+    check("add :: (a: s64, b: s64) -> s64" in h, f"hover on a procedure call: {h!r}")
+    h = hover_text(c.at("textDocument/hover", MAIN, *position(MAIN, "total :=", 1)))
+    check("total: s64" in h, f"hover on a local's declaration: {h!r}")
+    h = hover_text(c.at("textDocument/hover", MAIN, *position(MAIN, "LIMIT);", 0)))
+    check("LIMIT :: 10" in h, f"hover on a constant: {h!r}")
+    h = hover_text(c.at("textDocument/hover", MAIN, *position(MAIN, "p.x = 3", 2)))
+    check("x: s64" in h and "Point" in h, f"hover on a struct member: {h!r}")
+    h = hover_text(c.at("textDocument/hover", MAIN, *position(MAIN, "Color.GREEN", 7)))
+    check("Color.GREEN :: 1" in h, f"hover on an enum member: {h!r}")
+    h = hover_text(c.at("textDocument/hover", MAIN, *position(MAIN, "print(", 1)))
+    check("print" in h, f"hover on a procedure from Basic: {h!r}")
+
+    d = c.at("textDocument/definition", MAIN, *position(MAIN, "add(p.x", 0))
+    check(d and d["uri"] == uri(MAIN) and d["range"]["start"]["line"] == position(MAIN, "add ::")[0],
+          f"definition of a procedure: {d!r}")
+    d = c.at("textDocument/definition", MAIN, *position(MAIN, "p: Point", 4))
+    check(d and d["uri"] == uri(SHAPES) and d["range"]["start"] == {"line": 0, "character": 0},
+          f"definition of a type in a module: {d!r}")
+    d = c.at("textDocument/definition", MAIN, *position(MAIN, "p.x = 3", 2))
+    check(d and d["uri"] == uri(SHAPES) and d["range"]["start"] == {"line": 1, "character": 4},
+          f"definition of a struct member: {d!r}")
+    d = c.at("textDocument/definition", MAIN, *position(MAIN, "helper();", 0))
+    check(d and d["uri"] == uri(PART), f"definition in a #loaded file: {d!r}")
+    d = c.at("textDocument/definition", MAIN, *position(MAIN, "Color.GREEN", 6))
+    check(d and d["range"]["start"]["line"] == position(MAIN, "Color ::")[0] and
+          d["range"]["start"]["character"] == position(MAIN, "GREEN;")[1], f"definition of an enum member: {d!r}")
+
+    syms = c.request("textDocument/documentSymbol", {"textDocument": {"uri": uri(MAIN)}})
+    names = [s["name"] for s in syms]
+    check(names == ["Color", "LIMIT", "counter", "add", "main"], f"document symbols: {names!r}")
+    color = next((s for s in syms if s["name"] == "Color"), None)
+    check(color and color["kind"] == 10 and [m["name"] for m in color["children"]] == ["RED", "GREEN", "BLUE"],
+          f"an enum's symbol and members: {color!r}")
+    c.open(SHAPES)
+    syms = c.request("textDocument/documentSymbol", {"textDocument": {"uri": uri(SHAPES)}})
+    point = next((s for s in syms if s["name"] == "Point"), None)
+    check(point and point["kind"] == 23 and [m["name"] for m in point["children"]] == ["x", "y"],
+          f"a struct's symbol and members (in a module): {syms!r}")
+
+    # ---- unsaved changes: an error appears, then goes away
+    with open(MAIN) as f:
+        text = f.read()
+    broken = text.replace("total := add(p.x, LIMIT);", "total := add(p.x, \"ten\");")
+    c.change(MAIN, broken)
+    diags = c.wait_diagnostics(MAIN)
+    check(len(diags) == 1 and diags[0]["severity"] == 1 and "string" in diags[0]["message"],
+          f"an error in an unsaved buffer: {diags!r}")
+    if diags:
+        line = next(i for i, l in enumerate(broken.split("\n")) if '"ten"' in l)
+        ch = broken.split("\n")[line].index('"ten"')
+        check(diags[0]["range"]["start"] == {"line": line, "character": ch}, f"the error's position: {diags[0]!r}")
+    c.change(MAIN, text, 3)
+    check(c.wait_diagnostics(MAIN) == [], "the error goes away once fixed")
+
+    # ---- an error in a #loaded file is shown on that file; a parse error
+    with open(PART) as f:
+        part = f.read()
+    c.open(PART)
+    c.change(PART, part.replace("counter += 1;", "counter += undefined_thing;"))
+    diags = c.wait_diagnostics(PART)
+    check(len(diags) == 1 and "undefined_thing" in diags[0]["message"], f"an error in a #loaded file: {diags!r}")
+    c.change(PART, part.replace("counter += 1;", "counter += ;"), 3)
+    diags = c.wait_diagnostics(PART)
+    check(len(diags) == 1 and diags[0]["severity"] == 1, f"a parse error: {diags!r}")
+    c.change(PART, part, 4)
+    check(c.wait_diagnostics(PART) == [], "the #loaded file's error goes away")
+
+    # ---- what #run prints does not reach the protocol stream; warnings
+    c.change(MAIN, text + '\n#run print("this must not reach the client\\n");\nold :: () #deprecated "use add" {}\n'
+             'use_old :: () { old(); }\n', 5)
+    diags = c.wait_diagnostics(MAIN)
+    check(len(diags) == 1 and diags[0]["severity"] == 2 and "use add" in diags[0]["message"],
+          f"a warning: {diags!r}")
+    c.change(MAIN, text, 6)
+    check(c.wait_diagnostics(MAIN) == [], "the warning goes away")
+    check(c.close() == 0, "shutdown and exit")
+
+    # ---- UTF-8 positions when the client offers them; non-ASCII text before a name
+    c = Client(server, utf8=True)
+    check(c.init_result["capabilities"].get("positionEncoding") == "utf-8", "UTF-8 positions negotiated")
+    src = 'main :: () { s := "äöü"; n := s.count; }\n'
+    c.open(MAIN, src)
+    check(c.wait_diagnostics(MAIN) == [], "a program with non-ASCII text")
+    h = hover_text(c.at("textDocument/hover", MAIN, 0, src.encode().index(b"n :=")))
+    check("n: s64" in h, f"hover after non-ASCII text, UTF-8 positions: {h!r}")
+    c.close()
+    c = Client(server)
+    c.open(MAIN, src)
+    c.wait_diagnostics(MAIN)
+    h = hover_text(c.at("textDocument/hover", MAIN, 0, src.index("n :=")))
+    check("n: s64" in h, f"hover after non-ASCII text, UTF-16 positions: {h!r}")
+    c.close()
+
+    # ---- options: a target and its #if, compiler options, main files from initializationOptions
+    src = '#if CPU == .ARM32 { x :: 1; }\nmain :: () { y := x; }\n'
+    c = Client(server, ["--target", "x86_64"])
+    c.open(MAIN, src)
+    diags = c.wait_diagnostics(MAIN)
+    check(len(diags) == 1 and "x" in diags[0]["message"], f"#if CPU on x86_64: {diags!r}")
+    c.close()
+    c = Client(server, init_options={"target": "arm32", "mainFiles": ["main.jai"]})
+    c.open(MAIN, src)
+    check(c.wait_diagnostics(MAIN) == [], "#if CPU with the arm32 target")
+    c.close()
+
+    print(f"lsp: {'all checks passed' if not failures else str(len(failures)) + ' failed'}", flush=True)
+    sys.exit(1 if failures else 0)
+
+
+if __name__ == "__main__":
+    main()

@@ -10,6 +10,8 @@
 #include <tuple>
 #include <vector>
 
+#include "support.h"
+
 namespace llvm {
 class Type;
 class GlobalVariable;
@@ -52,6 +54,7 @@ struct Type;
 struct StructField {
   std::string name;
   Type* type = nullptr;
+  SourceLoc loc = {};             // where it is declared (editor tools)
   int64_t offset = 0;
   Expr* default_value = nullptr;  // constant expression or null
   bool uninit = false;            // `= ---`
@@ -76,6 +79,7 @@ struct EnumMember {
   std::string name;
   __int128 value = 0;
   std::vector<std::string> notes = {};  // `RED @note;`
+  SourceLoc loc = {};                   // where it is declared (editor tools)
 };
 
 struct Type {

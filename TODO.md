@@ -2,6 +2,16 @@
 
 What is implemented is documented in `README.md`; this file lists only what is not done yet.
 
+## Language server (`ojay-lsp`)
+
+- [ ] Phase 3: every error at once (error recovery in the parser and the checker, poisoned
+      symbols)
+- [ ] Phase 4: completion, signature help, find references, rename
+- [ ] Hover and definitions inside templates of polymorphic procedures and macros that nothing
+      instantiates (they are only known through their instances)
+- [ ] Phase 5: semantic tokens, inlay hints, views of what macros / `#insert` / `#if` expand to,
+      a VS Code extension
+
 ## C ABI
 
 - [ ] Other targets' C ABIs (only scalars cross the C boundary there): Apple's AArch64 variant,

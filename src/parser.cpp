@@ -1065,8 +1065,10 @@ class Parser {
         }
         case Tok::Dot: {
           advance();
+          SourceLoc nl = cur().loc;
           std::string name = expect_ident("member name after '.'");
           e = ast_.make<Member>(loc, e, name);
+          static_cast<Member*>(e)->name_loc = nl;
           break;
         }
         case Tok::DotStar:
@@ -1213,8 +1215,11 @@ class Parser {
       }
       case Tok::Dot: {
         advance();
+        SourceLoc nl = cur().loc;
         std::string name = expect_ident("enum member name after '.'");
-        return ast_.make<Member>(loc, nullptr, name);
+        auto* m = ast_.make<Member>(loc, nullptr, name);
+        m->name_loc = nl;
+        return m;
       }
       case Tok::LBracket:
         return parse_type();
@@ -1396,7 +1401,9 @@ class Parser {
         // Module-qualified names (Module.Type)
         while (at(Tok::Dot) && peek().kind == Tok::Ident) {
           SourceLoc l2 = advance().loc;
+          SourceLoc nl = cur().loc;
           e = ast_.make<Member>(l2, e, advance().text);
+          static_cast<Member*>(e)->name_loc = nl;
         }
         // A polymorphic struct instance: Vector(float, 3)
         if (at(Tok::LParen)) {
@@ -1723,7 +1730,8 @@ class Parser {
       return d;
     }
     for (;;) {
-      d->names.push_back({expect_ident("member name"), cur().loc});
+      SourceLoc nl = cur().loc;
+      d->names.push_back({expect_ident("member name"), nl});
       if (!accept(Tok::Comma)) break;
     }
     parse_decl_rest(d, /*member=*/true);

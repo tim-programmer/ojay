@@ -2546,7 +2546,7 @@ class Checker : public InterpHost {
         val = m.value->cv.i;
       }
       if (!int_fits(val, base)) fail(m.loc, "enum value ", i128_str(val), " does not fit in ", type_name(base));
-      t->members.push_back({m.name, val, m.notes});
+      t->members.push_back({m.name, val, m.notes, m.loc});
       if (ed->is_flags) {
         next = 1;
         while (next <= val && next > 0) next <<= 1;
@@ -2836,6 +2836,7 @@ class Checker : public InterpHost {
       for (size_t i = 0; i < d->names.size(); ++i) {
         StructField f;
         f.name = d->names[i].name;
+        f.loc = d->names[i].loc;
         f.anonymous = f.name.empty();
         f.is_using = d->is_using;
         f.is_as = d->is_as;

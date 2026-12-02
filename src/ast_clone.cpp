@@ -73,7 +73,9 @@ class Cloner {
       }
       case NK::Member: {
         auto* m = as<Member>(e);
-        return ast_.make<Member>(e->loc, expr(m->base), m->name);
+        auto* n = ast_.make<Member>(e->loc, expr(m->base), m->name);
+        n->name_loc = m->name_loc;
+        return n;
       }
       case NK::Cast: {
         auto* c = as<Cast>(e);

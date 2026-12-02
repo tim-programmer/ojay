@@ -108,7 +108,34 @@ void usage(const TargetDesc& t, std::ostream& os) {
 
 bool file_exists(const std::string& p) { return llvm::sys::fs::exists(p) && !llvm::sys::fs::is_directory(p); }
 
+// A check for an editor (analyze_for_editor): unsaved buffers to read instead
+// of files, and the diagnostics, collected instead of printed.
+struct EditorState {
+  const std::map<std::string, std::string>* overlays = nullptr;
+  struct Raw {
+    SourceLoc loc;
+    bool error;
+    std::string message;
+  };
+  std::vector<Raw> diagnostics;
+};
+EditorState* g_editor = nullptr;
+
+std::string absolute_path(const std::string& path) {
+  llvm::SmallString<256> abs(path);
+  llvm::sys::fs::make_absolute(abs);
+  llvm::sys::path::remove_dots(abs, true);
+  return std::string(abs);
+}
+
 bool read_file(const std::string& path, std::string& out) {
+  if (g_editor && g_editor->overlays) {
+    auto it = g_editor->overlays->find(absolute_path(path));
+    if (it != g_editor->overlays->end()) {
+      out = it->second;
+      return true;
+    }
+  }
   std::ifstream in(path, std::ios::binary);
   if (!in) return false;
   std::ostringstream ss;
@@ -118,6 +145,10 @@ bool read_file(const std::string& path, std::string& out) {
 }
 
 void print_diagnostic(const SourceManager& sm, SourceLoc loc, const char* kind, const std::string& msg) {
+  if (g_editor) {
+    g_editor->diagnostics.push_back({loc, std::string(kind) == "error", msg});
+    return;
+  }
   if (loc.line == 0) {
     std::cerr << kind << ": " << msg << "\n";
     return;
@@ -364,6 +395,7 @@ class Compilation {
   }
 
   Program prog;
+  AstContext& ast() { return ast_; }
 
   // Loads the program and sets up its analysis (throws CompileError).
   void load(const std::function<void(Loader&)>& load);
@@ -453,6 +485,7 @@ class Compilation {
   // after typechecking.
   void build() {  // (throws CompileError)
     built_ = true;
+    if (g_editor) return;  // an editor's check: no code
     CodegenOptions copts;
     copts.bounds_checks = o_.bounds_checks;
     copts.module_name = module_name_;
@@ -482,6 +515,7 @@ class Compilation {
   }
   bool write() {  // whether the output file was written
     written_ = true;
+    if (g_editor) return true;  // an editor's check: nothing is written
     std::error_code ec;
     llvm::raw_fd_ostream os(o_.output, ec, o_.emit == Emit::Object ? llvm::sys::fs::OF_None : llvm::sys::fs::OF_Text);
     if (ec) {
@@ -699,7 +733,9 @@ void Compilation::load(const std::function<void(Loader&)>& load_program) {
 
 }  // namespace
 
-int driver_main(int argc, char** argv, const TargetDesc& target) {
+void fill_editor_analysis(EditorAnalysis& out, const SourceManager& sm, AstContext& ast, Program& prog);
+
+int run_driver(int argc, char** argv, const TargetDesc& target, EditorAnalysis* editor_out) {
   Options o;
   o.triple = target.triple;
   o.cpu = target.cpu;
@@ -827,9 +863,323 @@ int driver_main(int argc, char** argv, const TargetDesc& target) {
   workspaces.shared = &shared;
   Compilation main(shared, o, o.input, 1, workspaces);
   int rc = main.run([&](Loader& l) { l.load_main(o.input); });
+  if (editor_out) {  // an editor's check: the main program only
+    fill_editor_analysis(*editor_out, shared.sm, main.ast(), main.prog);
+    return rc;
+  }
   if (rc != 0) return rc;
   // The workspaces the program made (and those they made), each into its own file.
   return workspaces.compile_all();
+}
+
+
+int driver_main(int argc, char** argv, const TargetDesc& target) { return run_driver(argc, argv, target, nullptr); }
+
+const TargetDesc* target_by_arch(const std::string& arch) {
+  static const TargetDesc x86_64 = {"ojay-x86_64", "x86_64", "x86_64-pc-linux-gnu", "x86-64", "", 8,
+                                    Platform::Linux, true};
+  static const TargetDesc arm32 = {"ojay-arm32", "arm32", "thumbv8m.main-none-eabihf", "cortex-m33", "", 4,
+                                   Platform::BareMetal, false};
+  static const TargetDesc riscv = {"ojay-riscv", "riscv32", "riscv32-unknown-none-elf", "generic-rv32",
+                                   "+m,+a,+c,+zicsr,+zifencei", 4, Platform::BareMetal, false};
+  if (arch == "x86_64" || arch == "x86-64") return &x86_64;
+  if (arch == "arm32" || arch == "arm") return &arm32;
+  if (arch == "riscv32" || arch == "riscv") return &riscv;
+  return nullptr;
+}
+
+EditorAnalysis analyze_for_editor(const std::vector<std::string>& args, const TargetDesc& target,
+                                  const std::map<std::string, std::string>& overlays) {
+  EditorState state;
+  state.overlays = &overlays;
+  g_editor = &state;
+  std::vector<std::string> owned;
+  owned.push_back(target.tool_name);
+  owned.insert(owned.end(), args.begin(), args.end());
+  std::vector<char*> argv;
+  for (auto& a : owned) argv.push_back(a.data());
+  argv.push_back(nullptr);
+  EditorAnalysis out;
+  struct Reset {
+    ~Reset() { g_editor = nullptr; }
+  } reset;
+  run_driver((int)owned.size(), argv.data(), target, &out);
+  return out;
+}
+
+namespace {
+
+// Turns what the check left (the syntax trees, their symbols and types, the
+// diagnostics) into an EditorAnalysis.
+class EditorIndexer {
+ public:
+  EditorIndexer(EditorAnalysis& out, const SourceManager& sm, AstContext& ast, Program& prog)
+      : out_(out), sm_(sm), ast_(ast), prog_(prog) {}
+
+  void run() {
+    for (const auto& f : prog_.files)
+      if (!f.path.empty() && f.path[0] != '<' && sm_.get(f.id).origin.line == 0) {
+        paths_[f.id] = f.path;
+        out_.files.push_back(f.path);
+      }
+    if (g_editor)
+      for (auto& d : g_editor->diagnostics) {
+        EditorDiagnostic e;
+        e.at = place(d.loc, 0);
+        e.error = d.error;
+        e.message = d.message;
+        out_.diagnostics.push_back(e);
+      }
+    // Declarations (a hover on a declaration's own name), and the top level.
+    for (const auto& sc : prog_.scopes)
+      for (auto& [name, sym] : sc->syms) {
+        declaration(sym);
+        for (Symbol* o : sym->overloads) declaration(o);
+        if (sc->is_module) {
+          outline(sym);
+          for (Symbol* o : sym->overloads)
+            if (o != sym) outline(o);
+        }
+      }
+    // Uses: identifiers and members (also in the copies polymorphic instances and macros made).
+    for (const auto& n : ast_.nodes()) {
+      if (n->kind == NK::Ident) {
+        auto* id = static_cast<Ident*>(n.get());
+        if (id->sym && !id->sym->name.empty()) use(id->loc, id->sym->name, id->sym);
+      } else if (n->kind == NK::Member) {
+        member(static_cast<Member*>(n.get()));
+      }
+    }
+  }
+
+ private:
+  EditorAnalysis& out_;
+  const SourceManager& sm_;
+  AstContext& ast_;
+  Program& prog_;
+  std::map<uint32_t, std::string> paths_;  // the program's files by id
+  std::set<std::tuple<std::string, uint32_t, uint32_t>> seen_refs_, seen_outline_;
+
+  // Where `loc` is in a file of the program (text made by #insert: where it
+  // was inserted). With a name, the location is checked against the text
+  // (and moved past a '$', '`' or '.' before it); empty if it does not match.
+  EditorLocation place(SourceLoc loc, uint32_t len, const std::string& name = "") {
+    EditorLocation r;
+    while (loc.line != 0 && loc.file < sm_.count() && sm_.get(loc.file).origin.line != 0) {
+      loc = sm_.get(loc.file).origin;
+      if (!name.empty()) return r;  // (a name inside inserted text has no place of its own)
+    }
+    auto it = paths_.find(loc.file);
+    if (loc.line == 0 || it == paths_.end()) return r;
+    if (!name.empty()) {
+      std::string line = sm_.line_text(loc);
+      uint32_t col = loc.col;
+      auto at = [&](uint32_t c) { return c >= 1 && line.compare(c - 1, name.size(), name) == 0; };
+      if (!at(col)) {
+        if (at(col + 1)) col += 1;
+        else return r;
+      }
+      loc.col = col;
+      len = (uint32_t)name.size();
+    }
+    r.file = it->second;
+    r.line = loc.line;
+    r.col = loc.col;
+    r.len = len;
+    return r;
+  }
+
+  void add_ref(const EditorLocation& at, const EditorLocation& def, std::string hover) {
+    if (at.file.empty()) return;
+    if (!seen_refs_.insert({at.file, at.line, at.col}).second) return;
+    out_.refs.push_back({at, def, std::move(hover)});
+  }
+
+  void declaration(Symbol* s) {
+    if (!s || s->name.empty()) return;
+    EditorLocation at = place(s->loc, 0, s->name);
+    add_ref(at, at, describe(s));
+  }
+
+  void use(SourceLoc loc, const std::string& name, Symbol* s) {
+    EditorLocation at = place(loc, 0, name);
+    if (at.file.empty()) return;
+    add_ref(at, s->kind == SymKind::Builtin ? EditorLocation{} : place(s->loc, 0, s->name), describe(s));
+  }
+
+  void member(Member* m) {
+    if (m->mkind == MemberKind::Field && m->base && m->base->type) {
+      Type* t = m->base->type;
+      if (m->through_pointer && t->is_pointer()) t = t->elem;
+      const StructField* f = nullptr;
+      Type* owner = nullptr;
+      for (int i : m->field_path) {
+        t = const_cast<Type*>(t->underlying());
+        if (t->kind != TypeKind::Struct || i < 0 || (size_t)i >= t->fields.size()) return;
+        owner = t;
+        f = &t->fields[(size_t)i];
+        t = f->type;
+      }
+      if (!f || f->name != m->name) return;
+      add_ref(place(m->name_loc, 0, m->name), place(f->loc, 0, f->name),
+              f->name + ": " + type_name(f->type) + "    (a member of " + type_name(owner) + ")");
+    } else if (m->mkind == MemberKind::EnumValue && m->type) {
+      const Type* et = m->type->underlying();
+      for (const EnumMember& em : et->members)
+        if (em.name == m->name) {
+          add_ref(place(m->name_loc, 0, m->name), place(em.loc, 0, em.name),
+                  type_name(m->type) + "." + em.name + " :: " + int_str(em.value));
+          return;
+        }
+    }
+  }
+
+  static std::string int_str(__int128 v) {
+    bool neg = v < 0;
+    unsigned __int128 u = neg ? -(unsigned __int128)v : (unsigned __int128)v;
+    std::string s;
+    do {
+      s.insert(s.begin(), char('0' + (int)(u % 10)));
+      u /= 10;
+    } while (u);
+    return neg ? "-" + s : s;
+  }
+
+  static std::string value_str(const ConstValue& v) {
+    switch (v.kind) {
+      case ConstValue::Int: return int_str(v.i);
+      case ConstValue::Float: {
+        std::ostringstream os;
+        os << v.f;
+        return os.str();
+      }
+      case ConstValue::Bool: return v.b ? "true" : "false";
+      case ConstValue::String: {
+        std::string s = v.s.size() > 60 ? v.s.substr(0, 57) + "..." : v.s;
+        std::string q = "\"";
+        for (char c : s) q += c == '\n' ? std::string("\\n") : c == '"' ? std::string("\\\"") : std::string(1, c);
+        return q + "\"";
+      }
+      case ConstValue::Null: return "null";
+      case ConstValue::TypeV: return v.t ? type_name(v.t) : "?";
+      default: return "";
+    }
+  }
+
+  std::string proc_signature(const ProcLit* p, const Type* t) {
+    std::string s = "(";
+    for (size_t i = 0; i < p->params.size(); ++i) {
+      if (i) s += ", ";
+      const Decl* d = p->params[i];
+      if (d->is_using) s += "using ";
+      s += d->names.empty() ? std::string("_") : d->names[0].name;
+      s += ": ";
+      if (t && i < t->params.size()) s += (d->is_vararg ? ".." + type_name(t->params[i]->elem) : type_name(t->params[i]));
+      else s += "?";
+    }
+    s += ")";
+    if (t && !t->returns.empty()) {
+      s += " -> ";
+      for (size_t i = 0; i < t->returns.size(); ++i) {
+        if (i) s += ", ";
+        if (i < p->returns.size() && !p->returns[i].name.empty()) s += p->returns[i].name + ": ";
+        s += type_name(t->returns[i]);
+      }
+    }
+    if (p->c_call) s += " #c_call";
+    if (p->is_foreign) s += " #foreign";
+    if (p->is_macro) s += " #expand";
+    return s;
+  }
+
+  // The declaration's line of source, for symbols the checker did not describe.
+  std::string source_line(Symbol* s) {
+    std::string line = sm_.line_text(s->loc);
+    size_t b = line.find_first_not_of(" \t");
+    if (b == std::string::npos) return s->name;
+    line = line.substr(b);
+    if (line.size() > 120) line = line.substr(0, 117) + "...";
+    return line;
+  }
+
+  std::string describe(Symbol* s) {
+    if (s->state != Symbol::State::Resolved && s->kind != SymKind::Builtin && s->kind != SymKind::Module &&
+        !(s->kind == SymKind::Var && s->type))
+      return source_line(s);
+    switch (s->kind) {
+      case SymKind::Var:
+        return s->type ? s->name + ": " + type_name(s->type) : source_line(s);
+      case SymKind::Const: {
+        std::string v = value_str(s->cv);
+        std::string t = s->type ? type_name(s->type) : "";
+        if (s->type && s->type->is_untyped()) return s->name + " :: " + v;
+        return s->name + " : " + t + " : " + (v.empty() ? "..." : v);
+      }
+      case SymKind::Type: {
+        const Type* t = s->cv.t;
+        if (!t) return source_line(s);
+        if (t->name == s->name) {
+          if (t->kind == TypeKind::Struct) return s->name + " :: " + (t->is_union ? "union" : "struct") +
+                                                 "    (" + std::to_string(t->size) + " bytes)";
+          if (t->kind == TypeKind::Enum) return s->name + " :: enum " + type_name(t->elem);
+          if (t->distinct_of) return s->name + " :: #type,distinct " + type_name(t->distinct_of);
+        }
+        return s->name + " :: " + type_name(t);
+      }
+      case SymKind::Proc:
+        return s->proc ? s->name + " :: " + proc_signature(s->proc, s->type) : source_line(s);
+      case SymKind::Module: return s->name + " :: #import (a module)";
+      case SymKind::Library: return s->name + " :: " + (s->library && s->library->system ? "#system_library" : "#library") +
+                                    (s->library ? " \"" + s->library->lib_name + "\"" : "");
+      case SymKind::Builtin: return s->name + "    (built in)";
+      default: return source_line(s);
+    }
+  }
+
+  void outline(Symbol* s) {
+    if (!s || s->name.empty() || s->kind == SymKind::Builtin) return;
+    EditorLocation at = place(s->loc, 0, s->name);
+    if (at.file.empty()) return;
+    if (!seen_outline_.insert({at.file, at.line, at.col}).second) return;
+    EditorSymbol e;
+    e.name = s->name;
+    e.at = at;
+    std::string d = describe(s);
+    e.detail = d.rfind(s->name, 0) == 0 ? d.substr(s->name.size()) : d;
+    size_t b = e.detail.find_first_not_of(" :");
+    e.detail = b == std::string::npos ? "" : e.detail.substr(b);
+    switch (s->kind) {
+      case SymKind::Proc: case SymKind::PolyProc: e.kind = 12; break;      // Function
+      case SymKind::Var: e.kind = 13; break;                              // Variable
+      case SymKind::Const: e.kind = 14; break;                            // Constant
+      case SymKind::Module: case SymKind::Library: e.kind = 2; break;     // Module
+      case SymKind::PolyStruct: e.kind = 23; break;                       // Struct
+      case SymKind::Type: {
+        const Type* t = s->cv.t;
+        e.kind = t && t->kind == TypeKind::Enum ? 10 : t && t->kind == TypeKind::Struct ? 23 : 26;
+        if (t && t->name == s->name && t->kind == TypeKind::Struct)
+          for (const StructField& f : t->fields) {
+            EditorLocation fa = place(f.loc, 0, f.name);
+            if (f.name.empty() || fa.file.empty()) continue;
+            e.children.push_back({f.name, type_name(f.type), 8, fa, {}});  // Field
+          }
+        if (t && t->name == s->name && t->kind == TypeKind::Enum)
+          for (const EnumMember& m : t->members) {
+            EditorLocation ma = place(m.loc, 0, m.name);
+            if (!ma.file.empty()) e.children.push_back({m.name, int_str(m.value), 22, ma, {}});  // EnumMember
+          }
+        break;
+      }
+      default: e.kind = 13;
+    }
+    out_.symbols.push_back(std::move(e));
+  }
+};
+
+}  // namespace
+
+void fill_editor_analysis(EditorAnalysis& out, const SourceManager& sm, AstContext& ast, Program& prog) {
+  EditorIndexer(out, sm, ast, prog).run();
 }
 
 }  // namespace ojay

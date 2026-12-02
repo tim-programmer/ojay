@@ -1,0 +1,768 @@
+// ojay-lsp: a language server (LSP over stdio) for Jai, on ojay's front end.
+//
+// The editor's buffers are checked as programs: the configured main files,
+// else each open file that no other checked program loads. Each check runs in
+// a child process (fork), so a crash, a #run that prints, or a slow program
+// cannot disturb the server; a change while one runs restarts it. The child
+// sends its EditorAnalysis (driver.h) back as JSON.
+//
+// Phase 1 and 2 of the language server (TODO.md): diagnostics, hover, go to
+// definition and document symbols.
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <llvm/Support/FileSystem.h>
+#include <llvm/Support/JSON.h>
+#include <llvm/Support/Path.h>
+
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <optional>
+#include <set>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "driver.h"
+
+#ifndef OJAY_VERSION
+#define OJAY_VERSION "0.1.0"
+#endif
+
+namespace json = llvm::json;
+using Clock = std::chrono::steady_clock;
+
+namespace ojay {
+namespace {
+
+// ---------------------------------------------------------------- the analysis as JSON (child -> server)
+
+json::Value loc_json(const EditorLocation& l) { return json::Array{l.file, l.line, l.col, l.len}; }
+EditorLocation loc_from(const json::Value* v) {
+  EditorLocation l;
+  const json::Array* a = v ? v->getAsArray() : nullptr;
+  if (!a || a->size() != 4) return l;
+  l.file = (*a)[0].getAsString().value_or("").str();
+  l.line = (uint32_t)(*a)[1].getAsInteger().value_or(0);
+  l.col = (uint32_t)(*a)[2].getAsInteger().value_or(0);
+  l.len = (uint32_t)(*a)[3].getAsInteger().value_or(0);
+  return l;
+}
+
+json::Value symbol_json(const EditorSymbol& s) {
+  json::Array children;
+  for (auto& c : s.children) children.push_back(symbol_json(c));
+  return json::Object{{"n", s.name}, {"d", s.detail}, {"k", s.kind}, {"at", loc_json(s.at)}, {"c", std::move(children)}};
+}
+EditorSymbol symbol_from(const json::Object& o) {
+  EditorSymbol s;
+  s.name = o.getString("n").value_or("").str();
+  s.detail = o.getString("d").value_or("").str();
+  s.kind = (int)o.getInteger("k").value_or(0);
+  s.at = loc_from(o.get("at"));
+  if (auto* c = o.getArray("c"))
+    for (auto& x : *c)
+      if (auto* xo = x.getAsObject()) s.children.push_back(symbol_from(*xo));
+  return s;
+}
+
+std::string analysis_to_json(const EditorAnalysis& a) {
+  json::Array files, diags, refs, syms;
+  for (auto& f : a.files) files.push_back(f);
+  for (auto& d : a.diagnostics) diags.push_back(json::Object{{"at", loc_json(d.at)}, {"e", d.error}, {"m", d.message}});
+  for (auto& r : a.refs) refs.push_back(json::Array{loc_json(r.at), loc_json(r.def), r.hover});
+  for (auto& s : a.symbols) syms.push_back(symbol_json(s));
+  json::Value v = json::Object{{"files", std::move(files)}, {"diagnostics", std::move(diags)},
+                               {"refs", std::move(refs)}, {"symbols", std::move(syms)}};
+  std::string out;
+  llvm::raw_string_ostream os(out);
+  os << v;
+  return out;
+}
+
+std::optional<EditorAnalysis> analysis_from_json(const std::string& text) {
+  auto parsed = json::parse(text);
+  if (!parsed) {
+    llvm::consumeError(parsed.takeError());
+    return std::nullopt;
+  }
+  const json::Object* o = parsed->getAsObject();
+  if (!o) return std::nullopt;
+  EditorAnalysis a;
+  if (auto* f = o->getArray("files"))
+    for (auto& x : *f) a.files.push_back(x.getAsString().value_or("").str());
+  if (auto* d = o->getArray("diagnostics"))
+    for (auto& x : *d)
+      if (auto* xo = x.getAsObject())
+        a.diagnostics.push_back({loc_from(xo->get("at")), xo->getBoolean("e").value_or(true),
+                                 xo->getString("m").value_or("").str()});
+  if (auto* r = o->getArray("refs"))
+    for (auto& x : *r)
+      if (auto* xa = x.getAsArray(); xa && xa->size() == 3)
+        a.refs.push_back({loc_from(&(*xa)[0]), loc_from(&(*xa)[1]), (*xa)[2].getAsString().value_or("").str()});
+  if (auto* s = o->getArray("symbols"))
+    for (auto& x : *s)
+      if (auto* xo = x.getAsObject()) a.symbols.push_back(symbol_from(*xo));
+  return a;
+}
+
+// ---------------------------------------------------------------- paths and URIs
+
+std::string absolute(const std::string& p) {
+  llvm::SmallString<256> abs(p);
+  llvm::sys::fs::make_absolute(abs);
+  llvm::sys::path::remove_dots(abs, true);
+  return std::string(abs);
+}
+
+std::string uri_to_path(const std::string& uri) {
+  std::string s = uri.rfind("file://", 0) == 0 ? uri.substr(7) : uri;
+  std::string out;
+  for (size_t i = 0; i < s.size(); ++i) {
+    if (s[i] == '%' && i + 2 < s.size() && isxdigit((unsigned char)s[i + 1]) && isxdigit((unsigned char)s[i + 2])) {
+      out += (char)std::stoi(s.substr(i + 1, 2), nullptr, 16);
+      i += 2;
+    } else {
+      out += s[i];
+    }
+  }
+  return absolute(out);
+}
+
+std::string path_to_uri(const std::string& path) {
+  static const char* hex = "0123456789ABCDEF";
+  std::string out = "file://";
+  for (unsigned char c : path) {
+    if (isalnum(c) || strchr("/-._~", c)) out += (char)c;
+    else {
+      out += '%';
+      out += hex[c >> 4];
+      out += hex[c & 15];
+    }
+  }
+  return out;
+}
+
+bool read_whole_file(const std::string& path, std::string& out) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) return false;
+  std::ostringstream ss;
+  ss << in.rdbuf();
+  out = ss.str();
+  return true;
+}
+
+// ---------------------------------------------------------------- the server
+
+class Server {
+ public:
+  Server(const TargetDesc* target, std::vector<std::string> args, std::vector<std::string> mains)
+      : target_(target), args_(std::move(args)) {
+    for (auto& m : mains) mains_.push_back(absolute(m));
+  }
+
+  int run() {
+    signal(SIGPIPE, SIG_IGN);
+    for (;;) {
+      std::vector<pollfd> fds = {{0, POLLIN, 0}};
+      if (child_fd_ >= 0) fds.push_back({child_fd_, POLLIN, 0});
+      int timeout = -1;
+      if (check_due_) {
+        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(*check_due_ - Clock::now()).count();
+        timeout = (int)std::max<long long>(0, ms);
+      }
+      int n = poll(fds.data(), fds.size(), timeout);
+      if (n < 0) {
+        if (errno == EINTR) continue;
+        return 1;
+      }
+      if (fds[0].revents & (POLLIN | POLLHUP)) {
+        if (!read_input()) return exit_code();
+        while (auto msg = next_message()) {
+          handle(*msg);
+          if (exit_now_) return exit_code();
+        }
+      }
+      if (child_fd_ >= 0 && fds.size() > 1 && (fds[1].revents & (POLLIN | POLLHUP))) read_child();
+      if (check_due_ && Clock::now() >= *check_due_ && child_pid_ < 0) {
+        check_due_.reset();
+        plan_checks();
+        if (queue_.empty()) publish();
+        else start_next_check();
+      }
+    }
+  }
+
+ private:
+  const TargetDesc* target_;
+  std::vector<std::string> args_;   // compiler options (before the main file)
+  std::vector<std::string> mains_;  // configured main programs (absolute); empty: open files
+  bool utf8_ = false;               // positions in UTF-8 (negotiated), else UTF-16
+  bool shutdown_ = false, exit_now_ = false;
+
+  struct Doc {
+    std::string text;
+    std::string uri;
+    int64_t version = 0;
+  };
+  std::map<std::string, Doc> docs_;  // open documents by absolute path
+  struct Checked {
+    EditorAnalysis a;
+    std::map<std::string, int64_t> versions;  // the open documents' versions it saw
+  };
+  std::map<std::string, Checked> analyses_;  // by the main file checked
+  std::map<std::string, int64_t> child_versions_;
+  std::set<std::string> published_;  // files with diagnostics shown
+
+  std::string in_;  // bytes read from the client, not yet handled
+  std::optional<Clock::time_point> check_due_;
+  std::vector<std::string> queue_;  // main files still to check in this round
+  pid_t child_pid_ = -1;
+  int child_fd_ = -1;
+  std::string child_root_, child_out_;
+
+  int exit_code() const { return shutdown_ ? 0 : 1; }
+
+  // ---------------------------------------------------------------- JSON-RPC
+
+  bool read_input() {
+    char buf[65536];
+    ssize_t n = read(0, buf, sizeof buf);
+    if (n < 0 && errno == EINTR) return true;
+    if (n <= 0) return false;
+    in_.append(buf, (size_t)n);
+    return true;
+  }
+
+  std::optional<json::Value> next_message() {
+    for (;;) {
+      size_t end = in_.find("\r\n\r\n");
+      if (end == std::string::npos) return std::nullopt;
+      size_t length = 0;
+      bool have = false;
+      std::istringstream headers(in_.substr(0, end));
+      std::string line;
+      while (std::getline(headers, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (strncasecmp(line.c_str(), "Content-Length:", 15) == 0) {
+          length = (size_t)std::stoul(line.substr(15));
+          have = true;
+        }
+      }
+      if (!have) {  // a frame without a length: drop its headers
+        in_.erase(0, end + 4);
+        continue;
+      }
+      if (in_.size() < end + 4 + length) return std::nullopt;
+      std::string body = in_.substr(end + 4, length);
+      in_.erase(0, end + 4 + length);
+      auto parsed = json::parse(body);
+      if (!parsed) {
+        llvm::consumeError(parsed.takeError());
+        send(json::Object{{"jsonrpc", "2.0"}, {"id", nullptr},
+                          {"error", json::Object{{"code", -32700}, {"message", "parse error"}}}});
+        continue;
+      }
+      return std::move(*parsed);
+    }
+  }
+
+  void send(const json::Value& v) {
+    std::string body;
+    llvm::raw_string_ostream os(body);
+    os << v;
+    os.flush();
+    std::string frame = "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+    size_t off = 0;
+    while (off < frame.size()) {
+      ssize_t n = write(1, frame.data() + off, frame.size() - off);
+      if (n < 0) {
+        if (errno == EINTR) continue;
+        return;
+      }
+      off += (size_t)n;
+    }
+  }
+  void reply(const json::Value& id, json::Value result) {
+    send(json::Object{{"jsonrpc", "2.0"}, {"id", id}, {"result", std::move(result)}});
+  }
+  void reply_error(const json::Value& id, int code, const std::string& message) {
+    send(json::Object{{"jsonrpc", "2.0"}, {"id", id}, {"error", json::Object{{"code", code}, {"message", message}}}});
+  }
+  void notify(const std::string& method, json::Value params) {
+    send(json::Object{{"jsonrpc", "2.0"}, {"method", method}, {"params", std::move(params)}});
+  }
+
+  // ---------------------------------------------------------------- requests and notifications
+
+  void handle(const json::Value& msg) {
+    const json::Object* o = msg.getAsObject();
+    if (!o) return;
+    std::string method = o->getString("method").value_or("").str();
+    const json::Value* id = o->get("id");
+    const json::Object* params = o->getObject("params");
+    static const json::Object empty;
+    const json::Object& p = params ? *params : empty;
+    if (method.empty()) return;  // a response to a request of ours (none are made)
+
+    if (method == "initialize") return initialize(*id, p);
+    if (method == "initialized") return;
+    if (method == "shutdown") {
+      shutdown_ = true;
+      return reply(*id, nullptr);
+    }
+    if (method == "exit") {
+      if (child_pid_ > 0) kill(child_pid_, SIGKILL);
+      exit_now_ = true;
+      return;
+    }
+    if (method == "textDocument/didOpen") {
+      if (auto* td = p.getObject("textDocument")) {
+        std::string uri = td->getString("uri").value_or("").str();
+        docs_[uri_to_path(uri)] = {td->getString("text").value_or("").str(), uri, td->getInteger("version").value_or(0)};
+        schedule();
+      }
+      return;
+    }
+    if (method == "textDocument/didChange") {
+      auto* td = p.getObject("textDocument");
+      auto* changes = p.getArray("contentChanges");
+      if (td && changes && !changes->empty()) {
+        std::string path = uri_to_path(td->getString("uri").value_or("").str());
+        if (auto* last = changes->back().getAsObject()) docs_[path].text = last->getString("text").value_or("").str();
+        docs_[path].version = td->getInteger("version").value_or(docs_[path].version + 1);
+        schedule();
+      }
+      return;
+    }
+    if (method == "textDocument/didClose") {
+      if (auto* td = p.getObject("textDocument")) {
+        docs_.erase(uri_to_path(td->getString("uri").value_or("").str()));
+        schedule();
+      }
+      return;
+    }
+    if (method == "textDocument/didSave") return schedule();
+    if (method == "textDocument/hover") return hover(*id, p);
+    if (method == "textDocument/definition") return definition(*id, p);
+    if (method == "textDocument/documentSymbol") return document_symbols(*id, p);
+    if (id) reply_error(*id, -32601, "method not supported: " + method);  // (notifications are ignored)
+  }
+
+  void initialize(const json::Value& id, const json::Object& p) {
+    if (auto* caps = p.getObject("capabilities"))
+      if (auto* general = caps->getObject("general"))
+        if (auto* encodings = general->getArray("positionEncodings"))
+          for (auto& e : *encodings)
+            if (e.getAsString() == "utf-8") utf8_ = true;
+    std::string root;
+    if (auto r = p.getString("rootUri")) root = uri_to_path(r->str());
+    // initializationOptions: {"target": "arm32", "args": ["-I", "modules"], "mainFiles": ["main.jai"]}
+    if (auto* opts = p.getObject("initializationOptions")) {
+      if (auto t = opts->getString("target")) {
+        if (const TargetDesc* td = target_by_arch(t->str())) target_ = td;
+        else notify("window/showMessage", json::Object{{"type", 1}, {"message", "ojay-lsp: unknown target '" + t->str() +
+                                                                                     "' (x86_64, arm32, riscv32)"}});
+      }
+      if (auto* a = opts->getArray("args")) {
+        args_.clear();
+        for (auto& x : *a) args_.push_back(x.getAsString().value_or("").str());
+      }
+      if (auto* m = opts->getArray("mainFiles")) {
+        mains_.clear();
+        for (auto& x : *m) {
+          std::string f = x.getAsString().value_or("").str();
+          if (!llvm::sys::path::is_absolute(f) && !root.empty()) f = root + "/" + f;
+          mains_.push_back(absolute(f));
+        }
+      }
+    }
+    json::Object caps{
+        {"textDocumentSync", json::Object{{"openClose", true}, {"change", 1}, {"save", true}}},
+        {"hoverProvider", true},
+        {"definitionProvider", true},
+        {"documentSymbolProvider", true},
+    };
+    if (utf8_) caps["positionEncoding"] = "utf-8";
+    reply(id, json::Object{{"capabilities", std::move(caps)},
+                           {"serverInfo", json::Object{{"name", "ojay-lsp"}, {"version", OJAY_VERSION}}}});
+    if (!mains_.empty()) schedule();
+  }
+
+  // ---------------------------------------------------------------- positions
+
+  std::string text_of(const std::string& path) {
+    auto it = docs_.find(path);
+    if (it != docs_.end()) return it->second.text;
+    std::string t;
+    read_whole_file(path, t);
+    return t;
+  }
+
+  static std::string line_of(const std::string& text, uint32_t line) {  // 0-based line
+    size_t pos = 0;
+    for (uint32_t i = 0; i < line; ++i) {
+      pos = text.find('\n', pos);
+      if (pos == std::string::npos) return "";
+      ++pos;
+    }
+    size_t end = text.find('\n', pos);
+    std::string l = text.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
+    if (!l.empty() && l.back() == '\r') l.pop_back();
+    return l;
+  }
+
+  // A byte offset in a line as the client counts (UTF-16 code units unless UTF-8 was agreed).
+  uint32_t to_client(const std::string& line, uint32_t bytes) const {
+    if (utf8_) return bytes;
+    uint32_t units = 0;
+    for (size_t i = 0; i < line.size() && i < bytes;) {
+      unsigned char c = (unsigned char)line[i];
+      size_t n = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : 4;
+      units += n == 4 ? 2 : 1;
+      i += n;
+    }
+    return units;
+  }
+  uint32_t from_client(const std::string& line, uint32_t units) const {
+    if (utf8_) return units;
+    uint32_t u = 0;
+    size_t i = 0;
+    while (i < line.size() && u < units) {
+      unsigned char c = (unsigned char)line[i];
+      size_t n = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : 4;
+      u += n == 4 ? 2 : 1;
+      i += n;
+    }
+    return (uint32_t)i;
+  }
+
+  // The LSP range of `l` (its length, or the word / character at it).
+  json::Value range(const EditorLocation& l, std::map<std::string, std::string>* texts = nullptr) {
+    if (l.line == 0) return json::Object{{"start", json::Object{{"line", 0}, {"character", 0}}},
+                                         {"end", json::Object{{"line", 0}, {"character", 0}}}};
+    std::string text;
+    if (texts) {
+      auto it = texts->find(l.file);
+      if (it == texts->end()) it = texts->emplace(l.file, text_of(l.file)).first;
+      text = it->second;
+    } else {
+      text = text_of(l.file);
+    }
+    std::string line = line_of(text, l.line - 1);
+    uint32_t start = l.col ? l.col - 1 : 0;
+    uint32_t end = start + l.len;
+    if (l.len == 0) {  // a diagnostic: the word there, else one character
+      end = start;
+      auto word = [&](size_t i) { return i < line.size() && (isalnum((unsigned char)line[i]) || line[i] == '_'); };
+      while (word(end)) ++end;
+      if (end == start && start < line.size()) ++end;
+    }
+    return json::Object{{"start", json::Object{{"line", l.line - 1}, {"character", to_client(line, start)}}},
+                        {"end", json::Object{{"line", l.line - 1}, {"character", to_client(line, end)}}}};
+  }
+
+  std::string uri_for(const std::string& path) {
+    auto it = docs_.find(path);
+    return it != docs_.end() && !it->second.uri.empty() ? it->second.uri : path_to_uri(path);
+  }
+
+  // ---------------------------------------------------------------- what is checked
+
+  // The analysis that covers `path`: a program that loads it, else its own.
+  const Checked* checked_for(const std::string& path) {
+    const Checked* own = nullptr;
+    for (auto& [root, c] : analyses_) {
+      bool has = false;
+      for (auto& f : c.a.files) has |= f == path;
+      if (!has) continue;
+      if (root != path) return &c;
+      own = &c;
+    }
+    return own;
+  }
+  const EditorAnalysis* analysis_for(const std::string& path) {
+    const Checked* c = checked_for(path);
+    return c ? &c->a : nullptr;
+  }
+
+  void schedule() {
+    check_due_ = Clock::now() + std::chrono::milliseconds(150);
+    if (child_pid_ > 0) {  // out of date: start over
+      kill(child_pid_, SIGKILL);
+      waitpid(child_pid_, nullptr, 0);
+      close(child_fd_);
+      child_pid_ = -1;
+      child_fd_ = -1;
+      queue_.clear();
+    }
+  }
+
+  // The programs to check: the configured main files, else each open file
+  // that no other checked program loads.
+  void plan_checks() {
+    std::set<std::string> roots(mains_.begin(), mains_.end());
+    if (mains_.empty()) {
+      for (auto& [path, doc] : docs_) {
+        bool covered = false;
+        for (auto& [root, c] : analyses_) {
+          if (root == path || !docs_.count(root)) continue;
+          for (auto& f : c.a.files) covered |= f == path;
+        }
+        if (!covered) roots.insert(path);
+      }
+    }
+    for (auto it = analyses_.begin(); it != analyses_.end();)
+      it = roots.count(it->first) ? std::next(it) : analyses_.erase(it);
+    queue_.assign(roots.begin(), roots.end());
+  }
+
+  void start_next_check() {
+    if (queue_.empty() || child_pid_ > 0) return;
+    std::string root = queue_.front();
+    queue_.erase(queue_.begin());
+    std::map<std::string, std::string> overlays;
+    child_versions_.clear();
+    for (auto& [path, doc] : docs_) {
+      overlays[path] = doc.text;
+      child_versions_[path] = doc.version;
+    }
+    std::vector<std::string> args = args_;
+    args.push_back(root);
+    int fds[2];
+    if (pipe(fds) != 0) return;
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid < 0) {
+      close(fds[0]);
+      close(fds[1]);
+      return;
+    }
+    if (pid == 0) {  // the child: check, send the analysis, exit
+      close(fds[0]);
+      close(0);
+      int null_fd = open("/dev/null", O_RDWR);
+      dup2(null_fd, 1);  // what #run code prints must not reach the protocol stream
+      EditorAnalysis a = analyze_for_editor(args, *target_, overlays);
+      std::string s = analysis_to_json(a);
+      size_t off = 0;
+      while (off < s.size()) {
+        ssize_t n = write(fds[1], s.data() + off, s.size() - off);
+        if (n <= 0) break;
+        off += (size_t)n;
+      }
+      _exit(0);
+    }
+    close(fds[1]);
+    fcntl(fds[0], F_SETFL, O_NONBLOCK);
+    child_pid_ = pid;
+    child_fd_ = fds[0];
+    child_root_ = root;
+    child_out_.clear();
+  }
+
+  void read_child() {
+    char buf[65536];
+    for (;;) {
+      ssize_t n = read(child_fd_, buf, sizeof buf);
+      if (n > 0) {
+        child_out_.append(buf, (size_t)n);
+        continue;
+      }
+      if (n < 0 && (errno == EAGAIN || errno == EINTR)) return;
+      break;  // the end: the child is done
+    }
+    close(child_fd_);
+    child_fd_ = -1;
+    int status = 0;
+    waitpid(child_pid_, &status, 0);
+    child_pid_ = -1;
+    std::optional<EditorAnalysis> a;
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) a = analysis_from_json(child_out_);
+    if (!a) {  // the checker crashed (a compiler bug) or exited on bad options
+      EditorAnalysis failed;
+      failed.files.push_back(child_root_);
+      std::string why = WIFSIGNALED(status) ? "signal " + std::to_string(WTERMSIG(status))
+                                            : "exit status " + std::to_string(WEXITSTATUS(status));
+      failed.diagnostics.push_back({{child_root_, 1, 1, 0}, true,
+                                    "ojay-lsp: the check of this program stopped unexpectedly (" + why +
+                                        "); compile it with the compiler to see why"});
+      a = std::move(failed);
+    }
+    analyses_[child_root_] = {std::move(*a), child_versions_};
+    if (!queue_.empty()) return start_next_check();
+    // The round is done. A file that another program loads is no longer
+    // checked on its own; a program that is newly its own is checked now.
+    std::set<std::string> before;
+    for (auto& [root, c] : analyses_) before.insert(root);
+    plan_checks();
+    std::vector<std::string> fresh;
+    for (auto& r : queue_)
+      if (!before.count(r)) fresh.push_back(r);
+    queue_ = std::move(fresh);
+    if (!queue_.empty()) return start_next_check();
+    publish();
+  }
+
+  // Diagnostics for every file of the checked programs (and empty ones where
+  // there were some before).
+  void publish() {
+    std::map<std::string, json::Array> by_file;
+    std::map<std::string, std::string> texts;
+    std::set<std::string> files;
+    std::map<std::string, int64_t> versions;
+    for (auto& [root, c] : analyses_)
+      for (auto& f : c.a.files) files.insert(f);
+    for (auto& f : files) {
+      const Checked* c = checked_for(f);
+      if (!c) continue;
+      const EditorAnalysis* a = &c->a;
+      if (auto v = c->versions.find(f); v != c->versions.end()) versions[f] = v->second;
+      auto& list = by_file[f];
+      for (auto& d : a->diagnostics) {
+        std::string file = d.at.file.empty() ? (a->files.empty() ? f : a->files[0]) : d.at.file;
+        if (file != f) continue;
+        EditorLocation at = d.at;
+        at.file = file;
+        list.push_back(json::Object{{"range", range(at, &texts)}, {"severity", d.error ? 1 : 2},
+                                    {"source", "ojay"}, {"message", d.message}});
+      }
+    }
+    std::set<std::string> now;
+    for (auto& [f, list] : by_file) {
+      if (list.empty() && !published_.count(f) && !docs_.count(f)) continue;  // (open files: always)
+      if (!list.empty()) now.insert(f);
+      json::Object params{{"uri", uri_for(f)}, {"diagnostics", std::move(list)}};
+      if (auto v = versions.find(f); v != versions.end()) params["version"] = v->second;  // the text checked
+      notify("textDocument/publishDiagnostics", std::move(params));
+    }
+    for (auto& f : published_)
+      if (!now.count(f) && !by_file.count(f))
+        notify("textDocument/publishDiagnostics", json::Object{{"uri", uri_for(f)}, {"diagnostics", json::Array{}}});
+    published_ = std::move(now);
+  }
+
+  // ---------------------------------------------------------------- hover, definition, symbols
+
+  // The resolved name at the request's position, if any.
+  const EditorRef* ref_at(const json::Object& p, std::string* path_out) {
+    auto* td = p.getObject("textDocument");
+    auto* pos = p.getObject("position");
+    if (!td || !pos) return nullptr;
+    std::string path = uri_to_path(td->getString("uri").value_or("").str());
+    if (path_out) *path_out = path;
+    const EditorAnalysis* a = analysis_for(path);
+    if (!a) return nullptr;
+    uint32_t line = (uint32_t)pos->getInteger("line").value_or(0) + 1;
+    std::string text = line_of(text_of(path), line - 1);
+    uint32_t col = from_client(text, (uint32_t)pos->getInteger("character").value_or(0)) + 1;
+    const EditorRef* best = nullptr;
+    for (auto& r : a->refs)
+      if (r.at.file == path && r.at.line == line && r.at.col <= col && col <= r.at.col + r.at.len)
+        if (!best || r.at.len < best->at.len) best = &r;
+    return best;
+  }
+
+  void hover(const json::Value& id, const json::Object& p) {
+    const EditorRef* r = ref_at(p, nullptr);
+    if (!r || r->hover.empty()) return reply(id, nullptr);
+    reply(id, json::Object{{"contents", json::Object{{"kind", "markdown"}, {"value", "```jai\n" + r->hover + "\n```"}}},
+                           {"range", range(r->at)}});
+  }
+
+  void definition(const json::Value& id, const json::Object& p) {
+    const EditorRef* r = ref_at(p, nullptr);
+    if (!r || r->def.file.empty()) return reply(id, nullptr);
+    reply(id, json::Object{{"uri", uri_for(r->def.file)}, {"range", range(r->def)}});
+  }
+
+  json::Value symbol_value(const EditorSymbol& s) {
+    json::Array children;
+    for (auto& c : s.children) children.push_back(symbol_value(c));
+    json::Value rg = range(s.at);
+    return json::Object{{"name", s.name}, {"detail", s.detail}, {"kind", s.kind},
+                        {"range", rg}, {"selectionRange", rg}, {"children", std::move(children)}};
+  }
+
+  void document_symbols(const json::Value& id, const json::Object& p) {
+    auto* td = p.getObject("textDocument");
+    if (!td) return reply(id, json::Array{});
+    std::string path = uri_to_path(td->getString("uri").value_or("").str());
+    const EditorAnalysis* a = analysis_for(path);
+    json::Array out;
+    if (a) {
+      std::vector<const EditorSymbol*> mine;
+      for (auto& s : a->symbols)
+        if (s.at.file == path) mine.push_back(&s);
+      std::sort(mine.begin(), mine.end(), [](auto* x, auto* y) {
+        return x->at.line != y->at.line ? x->at.line < y->at.line : x->at.col < y->at.col;
+      });
+      for (auto* s : mine) out.push_back(symbol_value(*s));
+    }
+    reply(id, std::move(out));
+  }
+};
+
+void usage(std::ostream& os) {
+  os << "usage: ojay-lsp [--target x86_64|arm32|riscv32] [--main <file.jai>]... [-- <compiler options>]\n"
+     << "\n"
+     << "A language server for Jai (the Language Server Protocol over standard input and output),\n"
+     << "on the ojay compilers' front end: diagnostics, hover, go to definition, document symbols.\n"
+     << "\n"
+     << "  --target <arch>   the compiler whose target to check for (default x86_64); its #if CPU / OS\n"
+     << "  --main <file>     a main program to check (repeatable); without one, each open file that\n"
+     << "                    no other checked program loads is checked as a program\n"
+     << "  -- <options>      compiler options for the checks (-I <dir>, --os, --target, --cpu, ...)\n"
+     << "  --dump-analysis <file.jai> [<compiler options>]   check one program and print what the\n"
+     << "                    server knows about it as JSON (for debugging)\n"
+     << "\n"
+     << "Editors may give the same as initializationOptions:\n"
+     << "  {\"target\": \"arm32\", \"mainFiles\": [\"main.jai\"], \"args\": [\"-I\", \"modules\"]}\n";
+}
+
+}  // namespace
+}  // namespace ojay
+
+int main(int argc, char** argv) {
+  const ojay::TargetDesc* target = ojay::target_by_arch("x86_64");
+  std::vector<std::string> args, mains;
+  for (int i = 1; i < argc; ++i) {
+    std::string a = argv[i];
+    if (a == "-h" || a == "--help") {
+      ojay::usage(std::cout);
+      return 0;
+    } else if (a == "--version") {
+      std::cout << "ojay-lsp " << OJAY_VERSION << "\n";
+      return 0;
+    } else if (a == "--dump-analysis" && i + 1 < argc) {  // (debugging: one check, its analysis as JSON)
+      std::vector<std::string> cargs(argv + i + 2, argv + argc);
+      cargs.push_back(argv[i + 1]);
+      std::cout << ojay::analysis_to_json(ojay::analyze_for_editor(cargs, *target, {})) << "\n";
+      return 0;
+    } else if (a == "--stdio") {
+      // (the transport; the only one)
+    } else if ((a == "--target" || a == "--main") && i + 1 < argc) {
+      std::string v = argv[++i];
+      if (a == "--main") {
+        mains.push_back(v);
+      } else if (!(target = ojay::target_by_arch(v))) {
+        std::cerr << "ojay-lsp: unknown target '" << v << "' (x86_64, arm32, riscv32)\n";
+        return 2;
+      }
+    } else if (a == "--") {
+      args.assign(argv + i + 1, argv + argc);
+      break;
+    } else {
+      std::cerr << "ojay-lsp: unknown option '" << a << "' (see --help)\n";
+      return 2;
+    }
+  }
+  return ojay::Server(target, std::move(args), std::move(mains)).run();
+}

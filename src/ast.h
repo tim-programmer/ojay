@@ -225,7 +225,8 @@ struct Member : Expr {
   MemberKind mkind = MemberKind::Unresolved;
   std::vector<int> field_path;  // Field: indices from the base struct, through anonymous struct/union members
   bool through_pointer = false;  // base is a pointer that is implicitly dereferenced
-  Member(SourceLoc l, Expr* b, std::string n) : Expr(NK::Member, l), base(b), name(std::move(n)) {}
+  SourceLoc name_loc;            // where the member's name is (`loc` is the '.')
+  Member(SourceLoc l, Expr* b, std::string n) : Expr(NK::Member, l), base(b), name(std::move(n)), name_loc(l) {}
 };
 
 struct Cast : Expr {
@@ -682,6 +683,8 @@ class AstContext {
     nodes_.push_back(std::move(p));
     return raw;
   }
+  // Every node made so far (editor tools read what the checker resolved).
+  const std::vector<std::unique_ptr<Node>>& nodes() const { return nodes_; }
 
  private:
   std::vector<std::unique_ptr<Node>> nodes_;

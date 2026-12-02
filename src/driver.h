@@ -1,5 +1,10 @@
 #pragma once
 
+#include <cstdint>
+#include <map>
+#include <string>
+#include <vector>
+
 namespace ojay {
 
 enum class Platform {
@@ -20,5 +25,45 @@ struct TargetDesc {
 };
 
 int driver_main(int argc, char** argv, const TargetDesc& target);
+
+// The compilers' targets by architecture name ("x86_64", "arm32", "riscv32";
+// also "riscv"), or null.
+const TargetDesc* target_by_arch(const std::string& arch);
+
+// ---------------------------------------------------------------- editors
+// A check of a program for an editor (the language server): the front end
+// only (no code is generated and nothing is written; the workspaces a #run
+// makes are not compiled). Positions are 1-based lines and byte columns.
+struct EditorLocation {
+  std::string file;  // absolute path; empty: none
+  uint32_t line = 0, col = 0, len = 0;
+};
+struct EditorDiagnostic {
+  EditorLocation at;
+  bool error = true;  // else a warning
+  std::string message;
+};
+struct EditorRef {      // a name the checker resolved
+  EditorLocation at;    // where it is written
+  EditorLocation def;   // what it names: where that is declared (file empty: built in)
+  std::string hover;    // a description: `x: s64`, `f :: (a: s64) -> s64`, ...
+};
+struct EditorSymbol {   // a declaration, for an outline
+  std::string name, detail;
+  int kind = 0;         // LSP SymbolKind
+  EditorLocation at;
+  std::vector<EditorSymbol> children;
+};
+struct EditorAnalysis {
+  std::vector<std::string> files;  // the program's source files (absolute)
+  std::vector<EditorDiagnostic> diagnostics;
+  std::vector<EditorRef> refs;
+  std::vector<EditorSymbol> symbols;
+};
+// `args`: the compiler's options and the main file, as on its command line.
+// `overlays`: absolute path -> the text to use instead of the file's (unsaved
+// editor buffers).
+EditorAnalysis analyze_for_editor(const std::vector<std::string>& args, const TargetDesc& target,
+                                  const std::map<std::string, std::string>& overlays);
 
 }  // namespace ojay
