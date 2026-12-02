@@ -10,7 +10,7 @@
 # so the package is rebuilt when llvm-libs changes major version.
 
 pkgname=ojay-git
-pkgver=0.1.0.r0.g0000000
+pkgver=0.1.0.r39.gd4930ea
 pkgrel=1
 pkgdesc="A compiler for the Jai programming language (LLVM backend): x86-64 Linux, Cortex-M33 and RISC-V bare metal, FreeRTOS and Zephyr"
 arch=('x86_64')
