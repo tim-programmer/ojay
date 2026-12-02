@@ -354,7 +354,16 @@ class Parser {
       };
       list(mp->module);
       if (at(Tok::LParen)) list(mp->program);
-      if (at(Tok::LBrace)) fail(cur().loc, "a block after #module_parameters is not supported");
+      if (accept(Tok::LBrace)) {  // declarations of the module that the defaults may use
+        while (!at(Tok::RBrace)) {
+          if (at(Tok::Eof)) fail(loc, "unterminated #module_parameters block (missing '}')");
+          if (accept(Tok::Semi)) continue;
+          mp->block.push_back(parse_stmt(true));
+        }
+        advance();
+        accept(Tok::Semi);
+        return mp;
+      }
       expect(Tok::Semi, "after #module_parameters");
       return mp;
     }
@@ -1541,8 +1550,10 @@ class Parser {
         p->no_call = true;
       } else if (d == "entry_point") {
         p->entry_point = true;
-      } else if (d == "elsewhere") {
-        fail(loc, "#", d, " procedures are not supported yet");
+      } else if (d == "elsewhere") {  // defined by another object, with ojay's calling convention
+        p->elsewhere = true;
+        if (at(Tok::Ident)) p->foreign_lib = ast_.make<Ident>(cur().loc, advance().text);
+        if (at(Tok::String)) p->foreign_name = advance().text;
       } else if (!is_ignored_proc_directive(d)) {
         fail(loc, "unknown procedure directive '#", d, "'");
       }
@@ -1566,7 +1577,7 @@ class Parser {
       }
       return p;
     }
-    if (!p->is_foreign) {
+    if (!p->is_foreign && !p->elsewhere) {
       if (!at(Tok::LBrace)) fail(cur().loc, "expected procedure body, found ", describe(cur()));
       p->body = parse_block();
     }

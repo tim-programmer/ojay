@@ -244,6 +244,42 @@ class Checker : public InterpHost {
       im.push_back(core_);
     }
     scope_ = global_;
+    merge_equal_instances(1);
+  }
+
+  // Instances of a module (imports with arguments) whose parameters have the
+  // same values are one: the later one's scope gives way to the first one's,
+  // and its declarations and top-level directives are dropped. (The driver
+  // makes an instance per argument list as written; the values are known
+  // once every unit is declared.)
+  void merge_equal_instances(size_t from) {
+    std::map<Scope*, Scope*> redirect;
+    for (size_t u = 1; u < prog_.modules.size(); ++u) {
+      if (!units_with_params_.count((int)u) || merged_units_.count((int)u)) continue;
+      ModuleUnit& m = prog_.modules[u];
+      std::string key = m.name + "|";
+      for (Symbol* s : unit_params_[(int)u]) {
+        resolve(s);
+        key += s->name + "=" + std::to_string((uintptr_t)s->type) + ":" + const_key(s->cv) + ";";
+      }
+      auto [it, fresh] = instance_by_values_.emplace(key, (int)u);
+      if (fresh || u < from || it->second == (int)u) continue;
+      redirect[m.scope] = prog_.modules[(size_t)it->second].scope;
+      merged_units_.insert((int)u);
+    }
+    if (redirect.empty()) return;
+    for (auto& m : prog_.modules)
+      if (auto r = redirect.find(m.scope); r != redirect.end()) m.scope = r->second;
+    for (auto& sc : prog_.scopes)
+      for (Scope*& i : sc->imports)
+        if (auto r = redirect.find(i); r != redirect.end()) i = r->second;
+    std::set<uint32_t> dead_files;
+    for (const auto& f : prog_.files)
+      if (merged_units_.count(f.unit)) dead_files.insert(f.id);
+    auto dead = [&](SourceLoc loc) { return dead_files.count(loc.file) != 0; };
+    std::erase_if(global_order_, [&](Symbol* s) { return dead(s->loc); });
+    std::erase_if(top_directives_, [&](const auto& d) { return dead(d.first->loc); });
+    std::erase_if(context_additions_, [&](const auto& d) { return dead(d.first->loc); });
   }
 
   // The top-level directives from index `from` on that have not run yet
@@ -373,6 +409,9 @@ class Checker : public InterpHost {
   bool lazy_collect_ = false;       // collecting the Preload: declarations are not resolved eagerly
   int collect_unit_ = -1;           // the unit (prog_.modules) whose top level is being collected
   std::set<int> units_with_params_; // units whose #module_parameters were declared
+  std::map<int, std::vector<Symbol*>> unit_params_;  // a unit's module parameters (constants)
+  std::map<std::string, int> instance_by_values_;    // a module's name and parameter values -> its instance
+  std::set<int> merged_units_;                       // instances that are another one with the same values
   bool context_ready_ = false;
   bool context_resolving_ = false;
   Type* context_type_ = nullptr;
@@ -1298,7 +1337,11 @@ class Checker : public InterpHost {
         decls.push_back(c);
       }
       collect(decls, false);
+      if (&params == &mp->module)
+        for (Stmt* s : decls)
+          for (Symbol* sym : static_cast<Decl*>(s)->syms) unit_params_[collect_unit_].push_back(sym);
     };
+    if (!mp->block.empty()) collect(mp->block, false);
     declare_list(mp->module, u.args ? &u.args->module : nullptr, u.importer, "module parameters");
     auto pp = prog_.program_params.find(u.name);
     declare_list(mp->program, pp != prog_.program_params.end() ? &pp->second->program : nullptr, 0,
@@ -2200,6 +2243,7 @@ class Checker : public InterpHost {
       im.push_back(core_);
     }
     scope_ = saved;
+    merge_equal_instances(from);
   }
 
   // ------------------------------------------------------------------ symbol resolution
@@ -2624,9 +2668,16 @@ class Checker : public InterpHost {
       if (va != (int)p->params.size() - 1)
         fail(p->params[va]->loc, "the C variadic parameter must be the last parameter of a #foreign procedure");
     }
-    if (p->program_export) {
-      if (!p->c_call) fail(p->loc, "#program_export procedures must be #c_call (C calls them with the C calling convention)");
+    if (p->program_export) {  // without #c_call: ojay's own convention (other objects' #elsewhere)
       if (p->is_foreign) fail(p->loc, "a #foreign procedure cannot be #program_export");
+      if (p->elsewhere) fail(p->loc, "an #elsewhere procedure cannot be #program_export (it is defined elsewhere)");
+      if (p->is_macro) fail(p->loc, "an #expand macro cannot be #program_export");
+    }
+    if (p->elsewhere) {
+      if (p->is_foreign) fail(p->loc, "a procedure cannot be both #foreign and #elsewhere");
+      if (p->c_call)
+        fail(p->loc, "an #elsewhere procedure has ojay's calling convention; a C function is declared #foreign");
+      if (p->is_macro) fail(p->loc, "an #expand macro cannot be #elsewhere");
     }
     if (p->c_call) {
       for (size_t i = 0; i < params.size(); ++i)
@@ -2634,7 +2685,7 @@ class Checker : public InterpHost {
       if (rets.size() > 1) fail(p->loc, "#c_call/#foreign procedures cannot return multiple values");
       if (rets.size() == 1) check_c_type(rets[0], p->returns.empty() ? p->loc : p->returns[0].loc, true);
     }
-    if (p->is_foreign) {
+    if (p->is_foreign || p->elsewhere) {
       if (p->foreign_lib) {
         Expr* lib = p->foreign_lib;
         check(lib, nullptr);
@@ -2643,7 +2694,8 @@ class Checker : public InterpHost {
           fail(lib->loc, "'", id->name, "' is not a library (declare it with #system_library or #library)");
       }
       if (p->foreign_name.empty()) p->foreign_name = p->name;
-      if (p->foreign_name.empty()) fail(p->loc, "anonymous #foreign procedures need an explicit symbol name");
+      if (p->foreign_name.empty())
+        fail(p->loc, "anonymous #", p->elsewhere ? "elsewhere" : "foreign", " procedures need an explicit symbol name");
     }
     p->signature_done = true;
     if (for_codegen && !p->is_compiler) want_proc(p);  // (#compiler: never code in the program)
@@ -5886,6 +5938,7 @@ class Checker : public InterpHost {
         fail(id->loc, "'$", id->name, "' can only be introduced in the first return type (its type comes from where "
              "the call's result is used)");
     if (p->is_foreign) fail(p->loc, "a #foreign procedure cannot be polymorphic");
+    if (p->elsewhere) fail(p->loc, "an #elsewhere procedure cannot be polymorphic");
     for (Decl* d : p->params) {
       if (!d->is_baked && !d->auto_bake) continue;
       const std::string& n = d->names[0].name;

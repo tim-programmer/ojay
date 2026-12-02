@@ -1,5 +1,5 @@
 // #module_parameters: an import's first argument list makes an instance of
-// the module (one per list, as written; constants inside it); the second list
+// the module (one per distinct set of values; constants inside it); the second list
 // sets the program parameters, which every instance shares.
 #import "Basic";
 

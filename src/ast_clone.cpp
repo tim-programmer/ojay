@@ -256,6 +256,7 @@ class Cloner {
         auto* n = ast_.make<ModuleParams>(s->loc);
         for (Decl* d : m->module) n->module.push_back(static_cast<Decl*>(stmt(d)));
         for (Decl* d : m->program) n->program.push_back(static_cast<Decl*>(stmt(d)));
+        for (Stmt* b : m->block) n->block.push_back(stmt(b));
         return n;
       }
       case NK::Load: return ast_.make<Load>(s->loc, as<Load>(s)->path);
@@ -339,6 +340,7 @@ class Cloner {
     n->lambda = p->lambda;
     n->no_call = p->no_call;
     n->entry_point = p->entry_point;
+    n->elsewhere = p->elsewhere;
     n->is_foreign = p->is_foreign;
     n->foreign_lib = expr(p->foreign_lib);
     n->foreign_name = p->foreign_name;

@@ -288,6 +288,7 @@ struct ProcLit : Expr {
   bool is_compiler = false; // #compiler: runs only at compile time (#run, #insert, #modify), never in the program
   bool no_call = false;     // #no_call: only a flag (Code_Procedure_Header.Flags.NO_CALL)
   bool entry_point = false; // #entry_point: without a body, a procedure that calls the program's main
+  bool elsewhere = false;   // #elsewhere [lib] ["symbol"]: defined in another ojay object (foreign_lib / foreign_name)
   std::string deprecated_note;
   Block* modify = nullptr;  // #modify { ... }: runs when a polymorphic procedure is instantiated
   std::string name;       // bound name, for diagnostics and symbol names
@@ -585,6 +586,7 @@ struct Import : Stmt {
 // parameters (constants in the module), then its program parameters.
 struct ModuleParams : Stmt {
   std::vector<Decl*> module, program;
+  std::vector<Stmt*> block;  // `#module_parameters (...) { ... }`: declarations of the module the defaults may use
   explicit ModuleParams(SourceLoc l) : Stmt(NK::ModuleParams, l) {}
 };
 

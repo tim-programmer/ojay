@@ -29,6 +29,10 @@ tests/run/*.jai     compiled, linked and executed; stdout must equal the .out
                     `// LINK_OBJECT: name` lines name more object files the
                     compiler writes next to the test's (a workspace made by
                     compiler_create_workspace): name.o is linked in too.
+                    `// LINK_JAI: path` lines name more Jai files (relative
+                    to the test) compiled with the same options, each into an
+                    object of its own, and linked in (#elsewhere procedures
+                    and #program_export ones across objects).
                     `// WARNING: text` lines give substrings the compiler's
                     stderr must contain (its warnings); without them it must
                     print no warnings.
@@ -490,7 +494,7 @@ def main():
     tmp = tempfile.mkdtemp(prefix="ojay-tests-")
 
     def check_program(name, src, want_out, want_code, want_compile_out="", c_src=None, skip=(), prog_args=(),
-                      want_warnings=(), stdin=b"", link_objects=()):
+                      want_warnings=(), stdin=b"", link_objects=(), link_jai=()):
         nonlocal passed, not_run
         for cfg in configs:
             if any(s in cfg.label for s in skip):
@@ -511,6 +515,17 @@ def main():
                                                   f"--- want\n{want_compile_out}"))
                 continue
             link = cfg.link(obj, exe)
+            failed = False
+            for i, part in enumerate(link_jai):
+                part_obj = f"{base}.part{i}.o"
+                r = run(cfg.compile_cmd + [os.path.join(os.path.dirname(src), part), "-o", part_obj])
+                if r.returncode != 0:
+                    failures.append((name, cfg.label, f"compile of {part} failed:\n" + r.stderr.decode()))
+                    failed = True
+                    break
+                link.insert(link.index(obj) + 1, part_obj)
+            if failed:
+                continue
             for extra in reversed(link_objects):
                 link.insert(link.index(obj) + 1, os.path.join(os.path.dirname(obj), extra + ".o"))
             if c_src:
@@ -559,8 +574,10 @@ def main():
         warnings = [w.strip() for w in re.findall(r"^// WARNING:(.*)$", text, re.M)]
         stdin = "".join(line + "\n" for line in re.findall(r"^// STDIN: ?(.*)$", text, re.M)).encode()
         link_objects = [o.strip() for o in re.findall(r"^// LINK_OBJECT:(.*)$", text, re.M)]
+        link_jai = [o.strip() for o in re.findall(r"^// LINK_JAI:(.*)$", text, re.M)]
         check_program(name, src, want_out, int(m.group(1)) if m else 0, compile_out,
-                      c_src if os.path.exists(c_src) else None, skip, prog_args, warnings, stdin, link_objects)
+                      c_src if os.path.exists(c_src) else None, skip, prog_args, warnings, stdin, link_objects,
+                      link_jai)
 
     # tools/regs2jai.py: X_svd_test.jai #loads the conversion of X.svd (X_h_test.jai: of X.h)
     # as X_svd.jai. An optional `// REGS2JAI: args` line gives extra converter arguments.

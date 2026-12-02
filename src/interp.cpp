@@ -1115,7 +1115,7 @@ class Machine {
                        DECL_AUTO_BAKED = 0x20, DECL_AS = 0x40;
   static constexpr u64 PH_POLY = 1, PH_MACRO = 2, PH_FOREIGN = 4, PH_C_CALL = 8, PH_COMPILER = 0x10,
                        PH_SHORT_LAMBDA = 0x20, PH_INSERT_GENERATOR = 0x40, PH_NO_CALL = 0x80,
-                       PH_ENTRY_POINT = 0x100;
+                       PH_ENTRY_POINT = 0x100, PH_ELSEWHERE = 0x200;
   // Code_Ident.ident_flags, Code_Directive.directive_flags.
   static constexpr u64 IDENT_POLY = 1, IDENT_INTERFACE = 2, DIR_HOST = 1, DIR_STALLABLE = 2;
   // Code_Struct.struct_flags, Code_Enum.enum_flags.
@@ -1497,7 +1497,7 @@ class Machine {
     put_u(h, ht, "procedure_flags", 4, (p->is_poly || p->poly_returns ? PH_POLY : 0) | (p->is_macro ? PH_MACRO : 0) |
           (p->is_foreign ? PH_FOREIGN : 0) | (p->c_call ? PH_C_CALL : 0) | (p->is_compiler ? PH_COMPILER : 0) |
           (p->short_expr ? PH_SHORT_LAMBDA : 0) | (p->no_call ? PH_NO_CALL : 0) |
-          (p->entry_point ? PH_ENTRY_POINT : 0), loc);
+          (p->entry_point ? PH_ENTRY_POINT : 0) | (p->elsewhere ? PH_ELSEWHERE : 0), loc);
     put_notes(h, ht, "notes", p->notes, loc);
     std::vector<u64> args, rets;
     const Node* twin = checked_twin(p);
@@ -3975,6 +3975,8 @@ class Machine {
     if (p->is_foreign)
       err(loc, "cannot call #foreign procedure ", proc_name(p), " at compile time (foreign code is only "
           "available in the compiled program)");
+    if (p->elsewhere)
+      err(loc, "cannot call #elsewhere procedure ", proc_name(p), " at compile time (it is defined in another object)");
     if (!p->body) err(loc, "internal error: procedure ", proc_name(p), " has no body");
     step(loc);
     if ((int)frames_.size() > Interpreter::kMaxCallDepth)

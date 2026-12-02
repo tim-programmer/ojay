@@ -721,13 +721,16 @@ Implemented:
 * Module parameters: a module that starts with
   `#module_parameters (LOUD := false, COUNT: s64 = 1) (TRACE := false);` has
   them as constants (`COUNT : s64 : 1`, `LOUD :: false`), which an import sets:
-  `G :: #import "Greeter"(LOUD = true, COUNT = 2);`. Each list of arguments
-  makes an instance of the module of its own: its own declarations, types
-  (`G.Shape` is not `H.Shape`; a type mismatch between them names where each
-  comes from) and globals. Imports with the same list share one; the lists are
-  compared as written, so `(N = 2)` and `(N = 1 + 1)` are two instances, and
-  an import without arguments is the instance with the defaults. The
-  arguments are constants checked in the importing module. The second list
+  `G :: #import "Greeter"(LOUD = true, COUNT = 2);`. Each set of parameter
+  values makes an instance of the module of its own: its own declarations,
+  types (`G.Shape` is not `H.Shape`; a type mismatch between them names where
+  each comes from), globals and top-level `#run`s. Imports whose parameters
+  have the same values share one, however they are written: `(N = 2)`,
+  `(N = 1 + 1)` and `(N = TWO)`, or no arguments and the defaults written out.
+  The arguments are constants checked in the importing module. A block after
+  the lists declares names of the module that the defaults may use:
+  `#module_parameters (N := DEFAULT_N) { DEFAULT_N :: 3; }` (they are the
+  module's declarations, visible in it and to importers). The second list
   holds program parameters: one setting for the whole program, which every
   instance sees, given in a second argument list
   (`#import "Greeter"()(TRACE = true)`) and only by the main program; setting
@@ -1161,6 +1164,16 @@ apply :: (f: (Vec3, float32) -> Vec3 #c_call, v: Vec3) -> Vec3 #foreign;  // C c
 on_event :: (e: Event) -> s32 #c_call #program_export "app_on_event" { ... }  // C calls it by name
 ```
 
+* `f :: (x: int) -> int #elsewhere [library] ["symbol"];` declares a procedure
+  defined in another object compiled by ojay, with ojay's calling convention
+  (any parameter and result types, several results, default arguments,
+  procedure values). That object exports it with `#program_export` (optionally
+  `#program_export "symbol"`) without `#c_call`: an external symbol with
+  ojay's convention rather than C's. The symbol is the procedure's name unless
+  given; both sides must declare the same signature (and the same types).
+  `#elsewhere` procedures cannot be `#c_call` (C functions are `#foreign`),
+  polymorphic or macros, and cannot be called at compile time. Each object
+  has its own context, temporary storage and globals.
 * `name: T #elsewhere [library] ["symbol"];` declares a global variable
   defined outside the program (by C code or a library, as `extern T name;` in
   C): `environment: **u8 #elsewhere libc "environ";`. The symbol is the

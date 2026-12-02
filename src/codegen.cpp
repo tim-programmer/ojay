@@ -79,9 +79,9 @@ class CodeGen {
     declare_runtime();
     // Foreign procedures first so they keep their exact symbol names.
     for (ProcLit* p : prog_.procs)
-      if (p->is_foreign) declare_proc(p);
+      if (p->is_foreign || p->elsewhere) declare_proc(p);
     for (ProcLit* p : prog_.procs)
-      if (!p->is_foreign) declare_proc(p);
+      if (!p->is_foreign && !p->elsewhere) declare_proc(p);
     // Globals are created first: an initializer can take the address of another.
     for (Symbol* g : prog_.global_vars) declare_global(g);
     for (Symbol* g : prog_.global_vars) init_global(g);
@@ -1112,6 +1112,18 @@ class CodeGen {
       }
       p->llvm_fn = llvm::Function::Create(ft, llvm::GlobalValue::ExternalLinkage, p->foreign_name, mod_.get());
       p->llvm_fn->setAttributes(c_attrs(p->type));
+      p->llvm_fn->addFnAttr(llvm::Attribute::NoUnwind);
+      return;
+    }
+    if (p->elsewhere) {  // defined by another object (its #program_export), with ojay's convention
+      if (llvm::Function* existing = mod_->getFunction(p->foreign_name)) {
+        if (existing->getFunctionType() != ft)
+          throw CompileError(p->loc, cat("#elsewhere procedure '", p->foreign_name,
+                                         "' is declared twice with different signatures"));
+        p->llvm_fn = existing;
+        return;
+      }
+      p->llvm_fn = llvm::Function::Create(ft, llvm::GlobalValue::ExternalLinkage, p->foreign_name, mod_.get());
       p->llvm_fn->addFnAttr(llvm::Attribute::NoUnwind);
       return;
     }

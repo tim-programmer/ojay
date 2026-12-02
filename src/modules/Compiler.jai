@@ -318,6 +318,7 @@ Code_Procedure_Header :: struct {
         INSERT_GENERATOR :: 0x40;  // ojay: `#insert -> T { ... }` (no arguments; the one result's type)
         NO_CALL     :: 0x80;   // ojay's value: #no_call (no other effect)
         ENTRY_POINT :: 0x100;  // ojay's value: #entry_point
+        ELSEWHERE   :: 0x200;  // ojay's value: #elsewhere (defined in another object)
     }
     name: string;
     procedure_flags: Flags;
