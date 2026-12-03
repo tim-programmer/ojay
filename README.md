@@ -570,8 +570,26 @@ input and output) on the compilers' front end, for editors: errors and warnings
 as you type, hover (the type of a variable, a procedure's signature, a
 constant's value, a struct member and the struct it belongs to), go to
 definition (also into modules, `#load`ed files and struct members and enum
-members) and the outline of a file (its top-level declarations, with struct and
-enum members).
+members), the outline of a file (its top-level declarations, with struct and
+enum members), completion, signature help, find references and rename.
+
+* Completion offers the names visible at the cursor (the procedure's locals
+  declared before it, the file's and its imports' declarations, built-in
+  names, keywords), the members after `x.` (also `a.b[i].`, through pointers;
+  an enum's after `Enum.`, a module's after `Module.`) and directives after
+  `#`. It works on what the last check knew, by name, so it also works in a
+  line still being typed.
+* Signature help shows the parameters of the procedure (each overload) whose
+  call the cursor is in, and which argument it is at.
+* References and rename cover every use the checker resolved, in every file
+  of the checked programs: declarations, uses, struct members (`p.x`, `.{x =
+  1}`), enum members and named arguments (`f(a = 1)`). Rename refuses names
+  built into the compiler (and those of its embedded modules, such as
+  `print`), names that are not identifiers, and a rename while a check is
+  running (the positions would be the old text's). It cannot see names in
+  code that is not checked: strings made into code (`#insert "..."`, `#code`
+  that is never inserted), and templates of polymorphic procedures and macros
+  that nothing instantiates.
 
 ```sh
 ojay-lsp [--target x86_64|arm32|riscv32] [--main main.jai]... [-- <compiler options>]
@@ -596,8 +614,8 @@ ojay-lsp [--target x86_64|arm32|riscv32] [--main main.jai]... [-- <compiler opti
 * Every error is shown (see the errors paragraph under *Usage*); while there are syntax
   errors, only they are shown (the rest is still checked, for hover and
   definitions). Limits for now (see `TODO.md`): templates of polymorphic
-  procedures are known through their instances (code no call instantiates has
-  none); no completion, references or rename yet.
+  procedures and macros are known through their instances (code no call
+  instantiates has none).
 * `ojay-lsp --dump-analysis <file.jai> [<options>]` prints what one check
   gives (files, diagnostics, names and their definitions, the outline) as JSON,
   for debugging. `tests/lsp/test_lsp.py` is a client that tests the server.

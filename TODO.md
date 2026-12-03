@@ -4,9 +4,9 @@ What is implemented is documented in `README.md`; this file lists only what is n
 
 ## Language server (`ojay-lsp`)
 
-- [ ] Phase 4: completion, signature help, find references, rename
-- [ ] Hover and definitions inside templates of polymorphic procedures and macros that nothing
-      instantiates (they are only known through their instances)
+- [ ] Hover, definitions, completion and references inside templates of polymorphic procedures
+      and macros that nothing instantiates (they are only known through their instances)
+- [ ] Signatures of the compiler's built-in procedures (`print`, `size_of`, ...) for signature help
 - [ ] Phase 5: semantic tokens, inlay hints, views of what macros / `#insert` / `#if` expand to,
       a VS Code extension
 

@@ -16,6 +16,6 @@ main :: () {
     p.x = 3;
     total := add(p.x, LIMIT);
     c := Color.GREEN;
-    print("% % %\n", total, c, area(Square.{4}));
+    print("% % %\n", total, c, area(Square.{side = 4}));
     helper();
 }

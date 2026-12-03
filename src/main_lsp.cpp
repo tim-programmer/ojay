@@ -73,14 +73,56 @@ EditorSymbol symbol_from(const json::Object& o) {
   return s;
 }
 
+json::Value name_json(const EditorName& n) {
+  json::Array params;
+  for (auto& p : n.params) params.push_back(p);
+  json::Object o{{"n", n.name}, {"d", n.detail}, {"k", n.kind}, {"t", n.type}, {"at", loc_json(n.at)}};
+  if (n.is_proc) o["p"] = std::move(params);
+  return o;
+}
+EditorName name_from(const json::Object& o) {
+  EditorName n;
+  n.name = o.getString("n").value_or("").str();
+  n.detail = o.getString("d").value_or("").str();
+  n.kind = (int)o.getInteger("k").value_or(0);
+  n.type = (int)o.getInteger("t").value_or(-1);
+  n.at = loc_from(o.get("at"));
+  if (auto* p = o.getArray("p")) {
+    n.is_proc = true;
+    for (auto& x : *p) n.params.push_back(x.getAsString().value_or("").str());
+  }
+  return n;
+}
+json::Array names_json(const std::vector<EditorName>& v) {
+  json::Array a;
+  for (auto& n : v) a.push_back(name_json(n));
+  return a;
+}
+std::vector<EditorName> names_from(const json::Array* a) {
+  std::vector<EditorName> v;
+  if (a)
+    for (auto& x : *a)
+      if (auto* o = x.getAsObject()) v.push_back(name_from(*o));
+  return v;
+}
+
 std::string analysis_to_json(const EditorAnalysis& a) {
   json::Array files, diags, refs, syms;
   for (auto& f : a.files) files.push_back(f);
   for (auto& d : a.diagnostics) diags.push_back(json::Object{{"at", loc_json(d.at)}, {"e", d.error}, {"m", d.message}});
   for (auto& r : a.refs) refs.push_back(json::Array{loc_json(r.at), loc_json(r.def), r.hover});
   for (auto& s : a.symbols) syms.push_back(symbol_json(s));
+  json::Array procs, units, types;
+  for (auto& p : a.procs)
+    procs.push_back(json::Object{{"s", loc_json(p.start)}, {"e", loc_json(p.end)}, {"n", names_json(p.names)}});
+  for (auto& u : a.units) units.push_back(names_json(u));
+  for (auto& t : a.types) types.push_back(json::Object{{"m", names_json(t.members)}, {"el", t.elem}});
+  json::Object file_unit;
+  for (auto& [f, u] : a.file_unit) file_unit[f] = u;
   json::Value v = json::Object{{"files", std::move(files)}, {"diagnostics", std::move(diags)},
-                               {"refs", std::move(refs)}, {"symbols", std::move(syms)}};
+                               {"refs", std::move(refs)}, {"symbols", std::move(syms)},
+                               {"procs", std::move(procs)}, {"units", std::move(units)},
+                               {"types", std::move(types)}, {"file_unit", std::move(file_unit)}};
   std::string out;
   llvm::raw_string_ostream os(out);
   os << v;
@@ -110,6 +152,16 @@ std::optional<EditorAnalysis> analysis_from_json(const std::string& text) {
   if (auto* s = o->getArray("symbols"))
     for (auto& x : *s)
       if (auto* xo = x.getAsObject()) a.symbols.push_back(symbol_from(*xo));
+  if (auto* ps = o->getArray("procs"))
+    for (auto& x : *ps)
+      if (auto* xo = x.getAsObject()) a.procs.push_back({loc_from(xo->get("s")), loc_from(xo->get("e")), names_from(xo->getArray("n"))});
+  if (auto* us = o->getArray("units"))
+    for (auto& x : *us) a.units.push_back(names_from(x.getAsArray()));
+  if (auto* ts = o->getArray("types"))
+    for (auto& x : *ts)
+      if (auto* xo = x.getAsObject()) a.types.push_back({names_from(xo->getArray("m")), (int)xo->getInteger("el").value_or(-1)});
+  if (auto* fu = o->getObject("file_unit"))
+    for (auto& [k, v] : *fu) a.file_unit[k.str()] = (int)v.getAsInteger().value_or(0);
   return a;
 }
 
@@ -160,6 +212,8 @@ bool read_whole_file(const std::string& path, std::string& out) {
 }
 
 // ---------------------------------------------------------------- the server
+
+bool ident_char(char c) { return isalnum((unsigned char)c) || c == '_' || (unsigned char)c >= 0x80; }
 
 class Server {
  public:
@@ -353,6 +407,11 @@ class Server {
     if (method == "textDocument/hover") return hover(*id, p);
     if (method == "textDocument/definition") return definition(*id, p);
     if (method == "textDocument/documentSymbol") return document_symbols(*id, p);
+    if (method == "textDocument/completion") return completion(*id, p);
+    if (method == "textDocument/signatureHelp") return signature_help(*id, p);
+    if (method == "textDocument/references") return references(*id, p);
+    if (method == "textDocument/prepareRename") return prepare_rename(*id, p);
+    if (method == "textDocument/rename") return rename(*id, p);
     if (id) reply_error(*id, -32601, "method not supported: " + method);  // (notifications are ignored)
   }
 
@@ -389,6 +448,11 @@ class Server {
         {"hoverProvider", true},
         {"definitionProvider", true},
         {"documentSymbolProvider", true},
+        {"completionProvider", json::Object{{"triggerCharacters", json::Array{".", "#"}}}},
+        {"signatureHelpProvider", json::Object{{"triggerCharacters", json::Array{"(", ","}},
+                                               {"retriggerCharacters", json::Array{")"}}}},
+        {"referencesProvider", true},
+        {"renameProvider", json::Object{{"prepareProvider", true}}},
     };
     if (utf8_) caps["positionEncoding"] = "utf-8";
     reply(id, json::Object{{"capabilities", std::move(caps)},
@@ -689,6 +753,298 @@ class Server {
     json::Value rg = range(s.at);
     return json::Object{{"name", s.name}, {"detail", s.detail}, {"kind", s.kind},
                         {"range", rg}, {"selectionRange", rg}, {"children", std::move(children)}};
+  }
+
+  // ---------------------------------------------------------------- completion, signature help
+
+  struct Cursor {
+    std::string path, text, line;  // the document, its text, the cursor's line
+    uint32_t line_no = 0;          // 1-based
+    uint32_t col = 0;              // 0-based byte column
+    size_t offset = 0;             // in text
+  };
+  std::optional<Cursor> cursor(const json::Object& p) {
+    auto* td = p.getObject("textDocument");
+    auto* pos = p.getObject("position");
+    if (!td || !pos) return std::nullopt;
+    Cursor c;
+    c.path = uri_to_path(td->getString("uri").value_or("").str());
+    c.text = text_of(c.path);
+    c.line_no = (uint32_t)pos->getInteger("line").value_or(0) + 1;
+    c.line = line_of(c.text, c.line_no - 1);
+    c.col = std::min<uint32_t>(from_client(c.line, (uint32_t)pos->getInteger("character").value_or(0)),
+                               (uint32_t)c.line.size());
+    size_t off = 0;
+    for (uint32_t i = 1; i < c.line_no; ++i) {
+      size_t nl = c.text.find('\n', off);
+      if (nl == std::string::npos) break;
+      off = nl + 1;
+    }
+    c.offset = off + c.col;
+    return c;
+  }
+
+  static bool before(const EditorLocation& at, uint32_t line, uint32_t col) {  // (col: 1-based)
+    return at.line < line || (at.line == line && at.col <= col);
+  }
+
+  // The names visible at the cursor: the innermost procedure's, declared
+  // before it (most recent first), then those of the file's unit.
+  std::vector<const EditorName*> visible(const EditorAnalysis& a, const Cursor& c) {
+    std::vector<const EditorName*> out;
+    const EditorScope* inner = nullptr;
+    for (auto& pr : a.procs) {
+      if (pr.start.file != c.path) continue;
+      if (!before(pr.start, c.line_no, c.col + 1) || before(pr.end, c.line_no, c.col)) continue;
+      if (!inner || before(inner->start, pr.start.line, pr.start.col)) inner = &pr;
+    }
+    if (inner) {
+      std::vector<const EditorName*> locals;
+      for (auto& n : inner->names)
+        if (n.at.file == c.path && before(n.at, c.line_no, c.col)) locals.push_back(&n);
+      std::sort(locals.begin(), locals.end(),  // the latest declaration first (it hides earlier ones)
+                [](auto* x, auto* y) { return std::tie(y->at.line, y->at.col) < std::tie(x->at.line, x->at.col); });
+      out = locals;
+    }
+    auto u = a.file_unit.find(c.path);
+    if (u != a.file_unit.end() && (size_t)u->second < a.units.size())
+      for (auto& n : a.units[(size_t)u->second]) out.push_back(&n);
+    return out;
+  }
+
+  // The chain of names before position `end` in `line` (`a.b[i].c`), as parts
+  // ("[]" for an index); false if it is not such a chain.
+  static bool chain_before(const std::string& line, size_t end, std::vector<std::string>& parts) {
+    size_t i = end;
+    for (;;) {
+      while (i > 0 && line[i - 1] == ']') {  // an index: skip it
+        int depth = 0;
+        size_t j = i;
+        while (j > 0) {
+          char ch = line[--j];
+          if (ch == ']') ++depth;
+          else if (ch == '[' && --depth == 0) break;
+        }
+        if (depth != 0) return false;
+        parts.insert(parts.begin(), "[]");
+        i = j;
+      }
+      size_t s = i;
+      while (s > 0 && ident_char(line[s - 1])) --s;
+      if (s == i || isdigit((unsigned char)line[s])) return false;
+      parts.insert(parts.begin(), line.substr(s, i - s));
+      if (s > 0 && line[s - 1] == '.' && !(s > 1 && line[s - 2] == '.')) {
+        i = s - 1;
+        continue;
+      }
+      return true;
+    }
+  }
+
+  // What a chain of names is: the entries for its last part (overloads: several).
+  std::vector<const EditorName*> resolve_chain(const EditorAnalysis& a, const Cursor& c,
+                                               const std::vector<std::string>& parts) {
+    std::vector<const EditorName*> cur;
+    if (parts.empty() || parts[0] == "[]") return cur;
+    for (auto* n : visible(a, c))
+      if (n->name == parts[0]) cur.push_back(n);
+    for (size_t i = 1; i < parts.size() && !cur.empty(); ++i) {
+      int t = cur[0]->type;
+      std::vector<const EditorName*> next;
+      if (t < 0 || (size_t)t >= a.types.size()) return {};
+      if (parts[i] == "[]") {
+        int el = a.types[(size_t)t].elem;
+        if (el < 0) return {};
+        static thread_local EditorName element;
+        element = EditorName{};
+        element.type = el;
+        next.push_back(&element);
+      } else {
+        for (auto& m : a.types[(size_t)t].members)
+          if (m.name == parts[i]) next.push_back(&m);
+      }
+      cur = std::move(next);
+    }
+    return cur;
+  }
+
+  static const std::vector<std::string>& keywords() {
+    static const std::vector<std::string> k = {
+        "if", "else", "then", "ifx", "case", "for", "while", "break", "continue", "return", "defer", "remove",
+        "struct", "union", "enum", "enum_flags", "using", "cast", "xx", "inline", "push_context", "true", "false",
+        "null", "it", "it_index", "context", "operator"};
+    return k;
+  }
+  static const std::vector<std::string>& directives() {
+    static const std::vector<std::string> d = {
+        "import", "load", "run", "if", "ifx", "assert", "insert", "code", "expand", "modify", "complete", "through",
+        "char", "string", "file", "filepath", "line", "location", "caller_location", "caller_code", "compile_time",
+        "procedure_name", "procedure_of_call", "exists", "this", "type", "bake_arguments", "bake_constants",
+        "foreign", "c_call", "system_library", "library", "program_export", "elsewhere", "no_context", "compiler",
+        "scope_file", "scope_export", "scope_module", "align", "place", "as", "add_context", "no_padding", "no_reset",
+        "entry_point", "no_call", "must", "deprecated", "no_abc", "symmetric", "asm", "module_parameters"};
+    return d;
+  }
+
+  json::Value item(const EditorName& n) {
+    json::Object o{{"label", n.name}, {"kind", n.kind ? n.kind : 6}};
+    if (!n.detail.empty()) o["detail"] = n.detail;
+    return o;
+  }
+
+  void completion(const json::Value& id, const json::Object& p) {
+    auto c = cursor(p);
+    const EditorAnalysis* a = c ? analysis_for(c->path) : nullptr;
+    json::Array items;
+    if (!c) return reply(id, std::move(items));
+    size_t start = c->col;
+    while (start > 0 && ident_char(c->line[start - 1])) --start;
+    std::set<std::string> seen;
+    auto add = [&](const EditorName& n) {
+      if (seen.insert(n.name).second) items.push_back(item(n));
+    };
+    if (start > 0 && c->line[start - 1] == '#') {  // a directive
+      for (auto& d : directives()) items.push_back(json::Object{{"label", d}, {"kind", 14}});
+    } else if (start > 0 && c->line[start - 1] == '.') {  // a member: what the chain before the '.' is
+      std::vector<std::string> parts;
+      if (a && start >= 2 && c->line[start - 2] != '.' && chain_before(c->line, start - 1, parts)) {
+        auto found = resolve_chain(*a, *c, parts);
+        if (!found.empty() && found[0]->type >= 0 && (size_t)found[0]->type < a->types.size())
+          for (auto& m : a->types[(size_t)found[0]->type].members) add(m);
+      }
+    } else {
+      if (a)
+        for (auto* n : visible(*a, *c)) add(*n);
+      for (auto& k : keywords())
+        if (seen.insert(k).second) items.push_back(json::Object{{"label", k}, {"kind", 14}});
+    }
+    reply(id, json::Object{{"isIncomplete", false}, {"items", std::move(items)}});
+  }
+
+  void signature_help(const json::Value& id, const json::Object& p) {
+    auto c = cursor(p);
+    const EditorAnalysis* a = c ? analysis_for(c->path) : nullptr;
+    if (!c || !a) return reply(id, nullptr);
+    // The call the cursor is in: the '(' before it that is not closed yet.
+    int depth = 0, commas = 0;
+    size_t i = c->offset, open = std::string::npos;
+    size_t limit = i > 4000 ? i - 4000 : 0;
+    char quote = 0;
+    while (i > limit) {
+      char ch = c->text[--i];
+      if (quote) {
+        if (ch == quote) quote = 0;
+        continue;
+      }
+      if (ch == '"') quote = ch;
+      else if (ch == ')' || ch == ']' || ch == '}') ++depth;
+      else if (ch == '(' || ch == '[' || ch == '{') {
+        if (depth == 0) {
+          if (ch == '(') open = i;
+          break;
+        }
+        --depth;
+      } else if (ch == ',' && depth == 0) {
+        ++commas;
+      } else if (ch == ';' && depth == 0) {
+        break;
+      }
+    }
+    if (open == std::string::npos) return reply(id, nullptr);
+    size_t line_start = c->text.rfind('\n', open);
+    line_start = line_start == std::string::npos ? 0 : line_start + 1;
+    std::string line = c->text.substr(line_start, open - line_start);
+    std::vector<std::string> parts;
+    if (!chain_before(line, line.size(), parts)) return reply(id, nullptr);
+    json::Array sigs;
+    for (auto* n : resolve_chain(*a, *c, parts)) {
+      if (!n->is_proc) continue;
+      json::Array params;
+      size_t from = 0;
+      for (auto& prm : n->params) {
+        std::string want = prm.substr(0, prm.find(" = ..."));
+        size_t at = n->detail.find(want, from);
+        if (at == std::string::npos) {
+          params.push_back(json::Object{{"label", prm}});
+        } else {
+          params.push_back(json::Object{{"label", json::Array{to_client(n->detail, (uint32_t)at),
+                                                              to_client(n->detail, (uint32_t)(at + want.size()))}}});
+          from = at + want.size();
+        }
+      }
+      sigs.push_back(json::Object{{"label", n->detail}, {"parameters", std::move(params)}});
+    }
+    if (sigs.empty()) return reply(id, nullptr);
+    reply(id, json::Object{{"signatures", std::move(sigs)}, {"activeSignature", 0}, {"activeParameter", commas}});
+  }
+
+  // ---------------------------------------------------------------- references, rename
+
+  // Every place that names what the ref at the position names (its declaration too), in every checked program.
+  std::vector<EditorLocation> occurrences(const EditorRef& r, bool with_declaration) {
+    std::vector<EditorLocation> out;
+    std::set<std::tuple<std::string, uint32_t, uint32_t>> seen;
+    for (auto& [root, ch] : analyses_)
+      for (auto& x : ch.a.refs) {
+        if (x.def.file != r.def.file || x.def.line != r.def.line || x.def.col != r.def.col) continue;
+        bool is_decl = x.at.file == x.def.file && x.at.line == x.def.line && x.at.col == x.def.col;
+        if (is_decl && !with_declaration) continue;
+        if (seen.insert({x.at.file, x.at.line, x.at.col}).second) out.push_back(x.at);
+      }
+    std::sort(out.begin(), out.end(), [](auto& x, auto& y) {
+      return std::tie(x.file, x.line, x.col) < std::tie(y.file, y.line, y.col);
+    });
+    return out;
+  }
+
+  void references(const json::Value& id, const json::Object& p) {
+    const EditorRef* r = ref_at(p, nullptr);
+    if (!r || r->def.file.empty()) return reply(id, json::Array{});
+    bool decl = true;
+    if (auto* ctx = p.getObject("context")) decl = ctx->getBoolean("includeDeclaration").value_or(true);
+    json::Array out;
+    std::map<std::string, std::string> texts;
+    for (auto& l : occurrences(*r, decl)) out.push_back(json::Object{{"uri", uri_for(l.file)}, {"range", range(l, &texts)}});
+    reply(id, std::move(out));
+  }
+
+  // Why a rename cannot be done now ("" if it can).
+  std::string rename_problem(const EditorRef* r) {
+    if (!r) return "there is no name here that ojay-lsp knows";
+    if (r->def.file.empty()) return "this name is built into the compiler";
+    if (check_due_ || child_pid_ > 0) return "the program is being checked again; try once it is done";
+    for (auto& [root, ch] : analyses_)  // (positions of an older text would be wrong)
+      for (auto& [path, version] : ch.versions) {
+        auto d = docs_.find(path);
+        if (d != docs_.end() && d->second.version != version) return "the program is being checked again; try once it is done";
+      }
+    return "";
+  }
+
+  void prepare_rename(const json::Value& id, const json::Object& p) {
+    const EditorRef* r = ref_at(p, nullptr);
+    std::string why = rename_problem(r);
+    if (!why.empty()) return reply_error(id, -32803, "cannot rename: " + why);
+    std::string name = line_of(text_of(r->at.file), r->at.line - 1).substr(r->at.col - 1, r->at.len);
+    reply(id, json::Object{{"range", range(r->at)}, {"placeholder", name}});
+  }
+
+  void rename(const json::Value& id, const json::Object& p) {
+    const EditorRef* r = ref_at(p, nullptr);
+    std::string why = rename_problem(r);
+    if (!why.empty()) return reply_error(id, -32803, "cannot rename: " + why);
+    std::string to = p.getString("newName").value_or("").str();
+    bool ok = !to.empty() && !isdigit((unsigned char)to[0]);
+    for (char ch : to) ok &= ident_char(ch);
+    for (auto& k : keywords()) ok &= k != to || k == "it" || k == "it_index" || k == "context";
+    if (!ok) return reply_error(id, -32602, "cannot rename: '" + to + "' is not a name");
+    std::map<std::string, json::Array> edits;
+    std::map<std::string, std::string> texts;
+    for (auto& l : occurrences(*r, true))
+      edits[uri_for(l.file)].push_back(json::Object{{"range", range(l, &texts)}, {"newText", to}});
+    json::Object changes;
+    for (auto& [uri, list] : edits) changes[uri] = std::move(list);
+    reply(id, json::Object{{"changes", std::move(changes)}});
   }
 
   void document_symbols(const json::Value& id, const json::Object& p) {

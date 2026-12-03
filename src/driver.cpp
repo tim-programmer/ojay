@@ -772,7 +772,8 @@ void Compilation::load(const std::function<void(Loader&)>& load_program) {
 
 }  // namespace
 
-void fill_editor_analysis(EditorAnalysis& out, const SourceManager& sm, AstContext& ast, Program& prog);
+void fill_editor_analysis(EditorAnalysis& out, const SourceManager& sm, AstContext& ast, Program& prog,
+                          TypeTable& types);
 
 int run_driver(int argc, char** argv, const TargetDesc& target, EditorAnalysis* editor_out) {
   Options o;
@@ -903,7 +904,7 @@ int run_driver(int argc, char** argv, const TargetDesc& target, EditorAnalysis* 
   Compilation main(shared, o, o.input, 1, workspaces);
   int rc = main.run([&](Loader& l) { l.load_main(o.input); });
   if (editor_out) {  // an editor's check: the main program only
-    fill_editor_analysis(*editor_out, shared.sm, main.ast(), main.prog);
+    fill_editor_analysis(*editor_out, shared.sm, main.ast(), main.prog, *shared.types);
     return rc;
   }
   if (rc != 0) return rc;
@@ -987,8 +988,29 @@ class EditorIndexer {
         if (id->sym && !id->sym->name.empty()) use(id->loc, id->sym->name, id->sym);
       } else if (n->kind == NK::Member) {
         member(static_cast<Member*>(n.get()));
+      } else if (n->kind == NK::StructDef) {  // its members' declarations
+        auto* sd = static_cast<StructDef*>(n.get());
+        if (Type* t = sd->struct_type)
+          for (const StructField& f : t->fields) {
+            if (f.name.empty()) continue;
+            EditorLocation at = place(f.loc, 0, f.name);
+            add_ref(at, at, f.name + ": " + type_name(f.type) + "    (a member of " + type_name(t) + ")");
+          }
+      } else if (n->kind == NK::EnumDef) {
+        auto* ed = static_cast<EnumDef*>(n.get());
+        if (ed->type)
+          if (const Type* t = ed->type->kind == TypeKind::TypeT && ed->is_const() ? ed->cv.t : nullptr)
+            for (const EnumMember& m : t->members) {
+              EditorLocation at = place(m.loc, 0, m.name);
+              add_ref(at, at, type_name(t) + "." + m.name + " :: " + int_str(m.value));
+            }
+      } else if (n->kind == NK::StructLit) {
+        struct_literal_names(static_cast<StructLit*>(n.get()));
+      } else if (n->kind == NK::Call) {
+        named_arguments(static_cast<Call*>(n.get()));
       }
     }
+    completion_data();
   }
 
  private:
@@ -1073,6 +1095,260 @@ class EditorIndexer {
     }
   }
 
+  // `S.{x = 1}`: the member each name sets.
+  void struct_literal_names(StructLit* sl) {
+    if (!sl->type) return;
+    const Type* t = sl->type->underlying();
+    if (t->kind != TypeKind::Struct) return;
+    for (const Arg& a : sl->args) {
+      if (a.name.empty()) continue;
+      for (const StructField& f : t->fields)
+        if (f.name == a.name) {
+          add_ref(place(a.name_loc, 0, a.name), place(f.loc, 0, f.name),
+                  f.name + ": " + type_name(f.type) + "    (a member of " + type_name(sl->type) + ")");
+          break;
+        }
+    }
+  }
+
+  // `f(a = 1)`: the parameter each name gives.
+  void named_arguments(Call* c) {
+    if (!c->callee || c->callee->kind != NK::Ident) return;
+    Symbol* s = static_cast<Ident*>(c->callee)->sym;
+    if (!s || !s->proc) return;
+    for (const Arg& a : c->args) {
+      if (a.name.empty()) continue;
+      for (size_t i = 0; i < s->proc->params.size(); ++i) {
+        const Decl* d = s->proc->params[i];
+        if (d->names.empty() || d->names[0].name != a.name) continue;
+        std::string t = s->type && i < s->type->params.size() ? type_name(s->type->params[i]) : "?";
+        add_ref(place(a.name_loc, 0, a.name), place(d->names[0].loc, 0, a.name),
+                a.name + ": " + t + "    (a parameter of " + s->name + ")");
+        break;
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------- completion data
+
+  std::map<const Type*, int> type_ids_;
+  std::map<const Scope*, int> module_ids_;
+
+  static int completion_kind(const Symbol* s) {
+    switch (s->kind) {
+      case SymKind::Proc: case SymKind::PolyProc: case SymKind::Builtin: return 3;  // Function
+      case SymKind::Var: return 6;                                                   // Variable
+      case SymKind::Const: return 21;                                                // Constant
+      case SymKind::Module: case SymKind::Library: return 9;                         // Module
+      case SymKind::PolyStruct: return 22;                                           // Struct
+      case SymKind::Type: {
+        const Type* t = s->cv.t;
+        return t && t->kind == TypeKind::Enum ? 13 : t && t->kind == TypeKind::Struct ? 22 : 25;
+      }
+    }
+    return 6;
+  }
+
+  // The types table entry for values of type t (a pointer: what it points to).
+  int type_id(const Type* t) {
+    if (!t) return -1;
+    t = t->underlying();
+    if (t->kind == TypeKind::Pointer && t->elem) t = t->elem->underlying();
+    switch (t->kind) {
+      case TypeKind::Struct: case TypeKind::Enum: case TypeKind::Array: case TypeKind::String: case TypeKind::Any:
+        break;
+      default: return -1;
+    }
+    auto it = type_ids_.find(t);
+    if (it != type_ids_.end()) return it->second;
+    int id = (int)out_.types.size();
+    type_ids_[t] = id;
+    out_.types.emplace_back();
+    EditorType et;
+    auto field = [&](const std::string& n, const Type* ft, EditorLocation at = {}) {
+      EditorName m;
+      m.name = n;
+      m.detail = n + ": " + type_name(ft);
+      m.kind = 5;  // Field
+      m.type = type_id(ft);
+      m.at = at;
+      et.members.push_back(std::move(m));
+    };
+    std::function<void(const Type*)> struct_members = [&](const Type* st) {
+      for (const StructField& f : st->fields) {
+        if (f.anonymous) {  // its members are the struct's
+          if (f.type) struct_members(f.type->underlying());
+          continue;
+        }
+        field(f.name, f.type, place(f.loc, 0, f.name));
+        if (f.is_using && f.type) {
+          const Type* u = f.type->underlying();
+          if (u->kind == TypeKind::Pointer && u->elem) u = u->elem->underlying();
+          if (u->kind == TypeKind::Struct) struct_members(u);
+        }
+      }
+      for (const StructConstant& c : st->constants) {
+        EditorName m;
+        m.name = c.name;
+        m.detail = c.name + " :: " + (c.type ? type_name(c.type) : std::string("?"));
+        m.kind = 21;  // Constant
+        et.members.push_back(std::move(m));
+      }
+    };
+    switch (t->kind) {
+      case TypeKind::Struct:
+        struct_members(t);
+        break;
+      case TypeKind::Enum:
+        for (const EnumMember& m : t->members) {
+          EditorName n;
+          n.name = m.name;
+          n.detail = type_name(t) + "." + m.name + " :: " + int_str(m.value);
+          n.kind = 20;  // EnumMember
+          n.type = id;
+          n.at = place(m.loc, 0, m.name);
+          et.members.push_back(std::move(n));
+        }
+        break;
+      case TypeKind::Array:
+        if (t->array_kind == ArrayKind::Fixed) {
+          EditorName n;
+          n.name = "count";
+          n.detail = "count :: " + std::to_string(t->count);
+          n.kind = 21;
+          et.members.push_back(std::move(n));
+        } else {
+          field("count", T().s64);
+          field("data", T().pointer_to(t->elem));
+          if (t->array_kind == ArrayKind::Dynamic) field("allocated", T().s64);
+        }
+        et.elem = type_id(t->elem);
+        break;
+      case TypeKind::String:
+        field("count", T().s64);
+        field("data", T().pointer_to(T().u8));
+        break;
+      case TypeKind::Any:
+        field("type", T().type_t);
+        field("value_pointer", T().void_ptr);
+        break;
+      default: break;
+    }
+    out_.types[(size_t)id] = std::move(et);
+    return id;
+  }
+
+  // The table entry of a module (`M.`): its declarations.
+  int module_id(const Scope* sc) {
+    if (!sc) return -1;
+    auto it = module_ids_.find(sc);
+    if (it != module_ids_.end()) return it->second;
+    int id = (int)out_.types.size();
+    module_ids_[sc] = id;
+    out_.types.emplace_back();
+    EditorType et;
+    for (auto& [name, sym] : sc->syms) add_names(et.members, sym);
+    out_.types[(size_t)id] = std::move(et);
+    return id;
+  }
+
+  EditorName name_of(Symbol* s) {
+    EditorName n;
+    n.name = s->name;
+    n.detail = describe(s);
+    n.kind = completion_kind(s);
+    n.at = place(s->loc, 0, s->name);
+    if (s->kind == SymKind::Var || s->kind == SymKind::Const) n.type = type_id(s->type);
+    else if (s->kind == SymKind::Type && s->cv.t && s->cv.t->kind == TypeKind::Enum) n.type = type_id(s->cv.t);
+    else if (s->kind == SymKind::Module) n.type = module_id(s->module_scope);
+    if (s->kind == SymKind::Proc && s->proc) {
+      n.is_proc = true;
+      const Type* t = s->type;
+      for (size_t i = 0; i < s->proc->params.size(); ++i) {
+        const Decl* d = s->proc->params[i];
+        std::string p = d->names.empty() ? std::string("_") : d->names[0].name;
+        p += ": ";
+        if (t && i < t->params.size()) p += d->is_vararg ? ".." + type_name(t->params[i]->elem) : type_name(t->params[i]);
+        if (!d->values.empty()) p += " = ...";
+        n.params.push_back(p);
+      }
+    } else if (s->kind == SymKind::PolyProc && s->proc) {  // (its parameters' types are patterns: their names)
+      n.is_proc = true;
+      for (const Decl* d : s->proc->params) n.params.push_back(d->names.empty() ? "_" : d->names[0].name);
+    }
+    return n;
+  }
+
+  void add_names(std::vector<EditorName>& out, Symbol* s) {
+    if (!s || s->name.empty() || s->poisoned) return;
+    if (s->overloads.size() > 1) {
+      for (Symbol* o : s->overloads) out.push_back(name_of(o));
+    } else {
+      out.push_back(name_of(s));
+    }
+  }
+
+  void completion_data() {
+    // The names each unit sees: its own (also its files' #scope_file ones), its imports', the built-in ones.
+    std::map<const Scope*, std::vector<const Scope*>> file_scopes;
+    for (const auto& sc : prog_.scopes)
+      if (sc->is_module && sc->parent && sc->parent->is_module) file_scopes[sc->parent].push_back(sc.get());
+    std::map<const Scope*, int> unit_of_scope;
+    for (size_t u = 0; u < prog_.modules.size(); ++u) {
+      const Scope* us = prog_.modules[u].scope;
+      if (!us) continue;
+      auto known = unit_of_scope.find(us);  // (merged instances of a module share it)
+      if (known != unit_of_scope.end()) continue;
+      unit_of_scope[us] = (int)out_.units.size();
+      std::vector<EditorName> names;
+      std::set<const Scope*> done;
+      auto add_scope = [&](const Scope* sc) {
+        if (!sc || !done.insert(sc).second) return;
+        for (auto& [name, sym] : sc->syms) add_names(names, sym);
+      };
+      add_scope(us);
+      for (const Scope* fs : file_scopes[us]) add_scope(fs);
+      for (const Scope* im : us->imports) add_scope(im);
+      for (const Scope* p = us->parent; p; p = p->parent) add_scope(p);
+      out_.units.push_back(std::move(names));
+    }
+    for (const auto& f : prog_.files) {
+      auto path = paths_.find(f.id);
+      if (path == paths_.end() || f.unit < 0 || (size_t)f.unit >= prog_.modules.size()) continue;
+      auto u = unit_of_scope.find(prog_.modules[(size_t)f.unit].scope);
+      if (u != unit_of_scope.end()) out_.file_unit[path->second] = u->second;
+    }
+    // Each procedure body with its names (one per body: polymorphic instances share the template's).
+    std::map<std::tuple<std::string, uint32_t, uint32_t>, size_t> by_body;
+    std::set<std::tuple<std::string, uint32_t, uint32_t, std::string>> seen;
+    for (const auto& sc : prog_.scopes) {
+      ProcLit* p = sc->proc;
+      if (!p || !p->body || sc->is_module) continue;
+      EditorLocation start = place(p->body->loc, 1), end = place(p->body->end, 1);
+      if (start.file.empty() || end.file.empty() || end.file != start.file) continue;
+      auto key = std::make_tuple(start.file, start.line, start.col);
+      auto it = by_body.find(key);
+      if (it == by_body.end()) {
+        it = by_body.emplace(key, out_.procs.size()).first;
+        out_.procs.push_back({start, end, {}});
+      }
+      for (auto& [name, sym] : sc->syms) {
+        if (!sym || sym->name.empty() || sym->poisoned) continue;
+        EditorName n = name_of(sym);
+        if (n.at.file.empty()) continue;
+        if (!seen.insert({n.at.file, n.at.line, n.at.col, n.name}).second) continue;
+        out_.procs[it->second].names.push_back(std::move(n));
+      }
+    }
+  }
+
+  TypeTable& T() { return *types_; }
+  TypeTable* types_ = nullptr;
+
+ public:
+  void set_types(TypeTable* t) { types_ = t; }
+
+ private:
   static std::string int_str(__int128 v) {
     bool neg = v < 0;
     unsigned __int128 u = neg ? -(unsigned __int128)v : (unsigned __int128)v;
@@ -1217,8 +1493,11 @@ class EditorIndexer {
 
 }  // namespace
 
-void fill_editor_analysis(EditorAnalysis& out, const SourceManager& sm, AstContext& ast, Program& prog) {
-  EditorIndexer(out, sm, ast, prog).run();
+void fill_editor_analysis(EditorAnalysis& out, const SourceManager& sm, AstContext& ast, Program& prog,
+                          TypeTable& types) {
+  EditorIndexer indexer(out, sm, ast, prog);
+  indexer.set_types(&types);
+  indexer.run();
 }
 
 }  // namespace ojay

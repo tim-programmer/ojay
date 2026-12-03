@@ -54,11 +54,32 @@ struct EditorSymbol {   // a declaration, for an outline
   EditorLocation at;
   std::vector<EditorSymbol> children;
 };
+struct EditorName {     // a name that code can use, for completion and signature help
+  std::string name;
+  std::string detail;   // as in a hover
+  int kind = 0;         // LSP CompletionItemKind
+  int type = -1;        // its value's type (EditorAnalysis::types), for `x.` (-1: none known)
+  EditorLocation at;    // where it is declared
+  std::vector<std::string> params;  // a procedure: its parameters (`a: s64`), for signature help
+  bool is_proc = false;
+};
+struct EditorType {     // what `x.` offers for a value of a type (pointers: what they point to)
+  std::vector<EditorName> members;
+  int elem = -1;        // the type of `x[i]`
+};
+struct EditorScope {    // a procedure body, and the names declared in it (parameters too)
+  EditorLocation start, end;  // its '{' and '}'
+  std::vector<EditorName> names;
+};
 struct EditorAnalysis {
   std::vector<std::string> files;  // the program's source files (absolute)
   std::vector<EditorDiagnostic> diagnostics;
   std::vector<EditorRef> refs;
   std::vector<EditorSymbol> symbols;
+  std::vector<EditorScope> procs;
+  std::vector<std::vector<EditorName>> units;  // the names each unit's files see (its own, its imports', built in)
+  std::map<std::string, int> file_unit;        // file -> index into units
+  std::vector<EditorType> types;
 };
 // `args`: the compiler's options and the main file, as on its command line.
 // `overlays`: absolute path -> the text to use instead of the file's (unsaved

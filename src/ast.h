@@ -445,6 +445,7 @@ struct Stmt : Node {
 struct Block : Stmt {
   std::vector<Stmt*> stmts;
   Scope* scope = nullptr;
+  SourceLoc end;  // its closing '}' (editor tools)
   explicit Block(SourceLoc l) : Stmt(NK::Block, l) {}
 };
 

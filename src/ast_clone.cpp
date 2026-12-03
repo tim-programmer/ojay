@@ -308,6 +308,7 @@ class Cloner {
     if (!b) return nullptr;
     auto* n = ast_.make<Block>(b->loc);
     n->stmts = stmts(b->stmts);
+    n->end = b->end;
     return n;
   }
 

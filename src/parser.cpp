@@ -267,7 +267,7 @@ class Parser {
       if (accept(Tok::Semi)) continue;
       if (Stmt* s = recovering_stmt(false)) b->stmts.push_back(s);
     }
-    advance();
+    b->end = advance().loc;
     return b;
   }
 

@@ -244,6 +244,101 @@ def main():
     c.change(PART, part, 4)
     check(c.wait_diagnostics(PART) == [], "the #loaded file's error goes away")
 
+    # ---- completion
+    def labels(result):
+        items = result["items"] if isinstance(result, dict) else (result or [])
+        return {i["label"]: i for i in items}
+
+    def with_line(before_line, new_line):
+        """The main program with new_line inserted before the line containing before_line; its (line, end)."""
+        lines = text.split("\n")
+        at = next(i for i, l in enumerate(lines) if before_line in l)
+        lines.insert(at, new_line)
+        return "\n".join(lines), at, len(new_line)
+
+    edited, line, end = with_line("helper();", "    p.")
+    c.change(MAIN, edited)
+    c.wait_diagnostics(MAIN)
+    got = labels(c.at("textDocument/completion", MAIN, line, end))
+    check(set(got) == {"x", "y"} and got["x"]["detail"] == "x: s64", f"completion of a struct's members: {sorted(got)}")
+    edited, line, end = with_line("helper();", "    k := Color.")
+    c.change(MAIN, edited)
+    c.wait_diagnostics(MAIN)
+    got = labels(c.at("textDocument/completion", MAIN, line, end))
+    check(set(got) == {"RED", "GREEN", "BLUE"}, f"completion of an enum's members: {sorted(got)}")
+    edited, line, end = with_line("helper();", "    n := \"abc\".count + Square.{1}.side + p.x; arr: [3] Point; q := arr[0].")
+    c.change(MAIN, edited)
+    c.wait_diagnostics(MAIN)
+    got = labels(c.at("textDocument/completion", MAIN, line, end))
+    check(set(got) == {"x", "y"}, f"completion after an index: {sorted(got)}")
+    edited, line, end = with_line("total := add", "    to")
+    c.change(MAIN, edited)
+    c.wait_diagnostics(MAIN)
+    got = labels(c.at("textDocument/completion", MAIN, line, end))
+    check({"p", "add", "LIMIT", "counter", "Color", "Point", "area", "print", "helper", "while", "int"} <= set(got),
+          f"completion of names: {sorted(got)[:40]}")
+    check("total" not in got and "c" not in got, "completion leaves out locals declared after the cursor")
+    check(got.get("add", {}).get("kind") == 3 and got.get("LIMIT", {}).get("kind") == 21, "completion item kinds")
+    edited, line, end = with_line("helper();", "    #lo")
+    c.change(MAIN, edited)
+    c.wait_diagnostics(MAIN)
+    got = labels(c.at("textDocument/completion", MAIN, line, end))
+    check("load" in got and "run" in got, f"completion of directives: {sorted(got)[:10]}")
+
+    # ---- signature help
+    edited, line, end = with_line("helper();", "    w := add(1, ")
+    c.change(MAIN, edited)
+    c.wait_diagnostics(MAIN)
+    sig = c.at("textDocument/signatureHelp", MAIN, line, end)
+    check(sig and sig["signatures"][0]["label"] == "add :: (a: s64, b: s64) -> s64" and sig["activeParameter"] == 1
+          and sig["signatures"][0]["parameters"][1]["label"] == [16, 22],
+          f"signature help: {sig!r}")
+    edited, line, end = with_line("helper();", "    w := area(Square.{side = 2}")
+    c.change(MAIN, edited)
+    c.wait_diagnostics(MAIN)
+    sig = c.at("textDocument/signatureHelp", MAIN, line, end)
+    check(sig and sig["signatures"][0]["label"].startswith("area ::") and sig["activeParameter"] == 0,
+          f"signature help after a nested literal: {sig!r}")
+    c.change(MAIN, text)
+    check(c.wait_diagnostics(MAIN) == [], "back to the program")
+
+    # ---- references
+    refs = c.request("textDocument/references", {"textDocument": {"uri": uri(MAIN)}, "position": dict(zip(
+        ("line", "character"), position(MAIN, "add(p.x"))), "context": {"includeDeclaration": True}})
+    check(sorted(r["range"]["start"]["line"] for r in refs) == sorted([position(MAIN, "add ::")[0],
+                                                                      position(MAIN, "add(p.x")[0]]),
+          f"references of a procedure: {refs!r}")
+    refs = c.request("textDocument/references", {"textDocument": {"uri": uri(MAIN)}, "position": dict(zip(
+        ("line", "character"), position(MAIN, "add(p.x"))), "context": {"includeDeclaration": False}})
+    check(len(refs) == 1, f"references without the declaration: {refs!r}")
+    refs = c.request("textDocument/references", {"textDocument": {"uri": uri(MAIN)}, "position": dict(zip(
+        ("line", "character"), position(MAIN, "p.x = 3", 2))), "context": {"includeDeclaration": True}})
+    where = sorted((r["uri"].rsplit("/", 1)[1], r["range"]["start"]["line"]) for r in refs)
+    check(where == [("main.jai", position(MAIN, "p.x = 3")[0]), ("main.jai", position(MAIN, "add(p.x")[0]),
+                    ("module.jai", 1)], f"references of a struct member, across files: {where!r}")
+
+    # ---- rename
+    prep = c.request("textDocument/prepareRename", {"textDocument": {"uri": uri(MAIN)}, "position": dict(zip(
+        ("line", "character"), position(MAIN, "LIMIT);")))})
+    check(prep and prep.get("placeholder") == "LIMIT", f"prepareRename: {prep!r}")
+    edit = c.request("textDocument/rename", {"textDocument": {"uri": uri(MAIN)}, "position": dict(zip(
+        ("line", "character"), position(MAIN, "LIMIT);"))), "newName": "MAXIMUM"})
+    changes = edit.get("changes", {}) if isinstance(edit, dict) else {}
+    check(list(changes) == [uri(MAIN)] and len(changes[uri(MAIN)]) == 2 and
+          all(e["newText"] == "MAXIMUM" and e["range"]["end"]["character"] - e["range"]["start"]["character"] == 5
+              for e in changes[uri(MAIN)]), f"rename of a constant: {edit!r}")
+    edit = c.request("textDocument/rename", {"textDocument": {"uri": uri(MAIN)}, "position": dict(zip(
+        ("line", "character"), position(MAIN, "side = 4"))), "newName": "edge"})
+    changes = edit.get("changes", {}) if isinstance(edit, dict) else {}
+    count = {u.rsplit("/", 1)[1]: len(v) for u, v in changes.items()}
+    check(count == {"main.jai": 1, "module.jai": 3}, f"rename of a member (a struct literal's name, uses, its declaration): {count!r}")
+    bad = c.request("textDocument/rename", {"textDocument": {"uri": uri(MAIN)}, "position": dict(zip(
+        ("line", "character"), position(MAIN, "LIMIT);"))), "newName": "not a name"})
+    check(isinstance(bad, dict) and "not a name" in bad.get("message", ""), f"rename to something that is not a name: {bad!r}")
+    bad = c.request("textDocument/prepareRename", {"textDocument": {"uri": uri(MAIN)}, "position": dict(zip(
+        ("line", "character"), position(MAIN, "print(", 1)))})
+    check(isinstance(bad, dict) and "built into" in bad.get("message", ""), f"rename of a built-in: {bad!r}")
+
     # ---- what #run prints does not reach the protocol stream; warnings
     c.change(MAIN, text + '\n#run print("this must not reach the client\\n");\nold :: () #deprecated "use add" {}\n'
              'use_old :: () { old(); }\n', 5)
