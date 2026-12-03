@@ -18,6 +18,7 @@ PROJECT = os.path.join(HERE, "project")
 MAIN = os.path.join(PROJECT, "main.jai")
 PART = os.path.join(PROJECT, "part.jai")
 SHAPES = os.path.join(PROJECT, "modules", "Shapes", "module.jai")
+EXTRAS = os.path.join(PROJECT, "extras.jai")
 
 
 def uri(path):
@@ -27,7 +28,7 @@ def uri(path):
 class Client:
     def __init__(self, server, args=(), utf8=False, init_options=None):
         self.proc = subprocess.Popen([server, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.DEVNULL)
+                                     stderr=None if os.environ.get("OJAY_LSP_STDERR") else subprocess.DEVNULL)
         self.messages = queue.Queue()
         self.pending = []
         self.versions = {}
@@ -348,6 +349,56 @@ def main():
     c.change(MAIN, text, 6)
     check(c.wait_diagnostics(MAIN) == [], "the warning goes away")
     check(c.close() == 0, "shutdown and exit")
+
+    # ---- semantic tokens, inlay hints, expansions (tests/lsp/project/extras.jai, a program of its own)
+    c = Client(server)
+    c.open(EXTRAS)
+    check(c.wait_diagnostics(EXTRAS) == [], "the extras program checks")
+    legend = c.init_result["capabilities"]["semanticTokensProvider"]["legend"]
+    data = c.request("textDocument/semanticTokens/full", {"textDocument": {"uri": uri(EXTRAS)}})["data"]
+    with open(EXTRAS) as f:
+        elines = f.read().split("\n")
+    tokens = {}
+    line = ch = 0
+    for i in range(0, len(data), 5):
+        dl, dc, length, typ, mods = data[i:i + 5]
+        line += dl
+        ch = ch + dc if dl == 0 else dc
+        mod_names = {m for b, m in enumerate(legend["tokenModifiers"]) if mods & (1 << b)}
+        tokens[(line, elines[line][ch:ch + length])] = (legend["tokenTypes"][typ], mod_names)
+
+    def token(needle, word=None, occurrence=0):
+        l, _ = position(EXTRAS, needle, 0, occurrence)
+        return tokens.get((l, word or needle))
+    check(token("twice(n)", "twice") == ("macro", set()), f"a macro's call: {token('twice(n)', 'twice')}")
+    check(token("scale(1.5", "scale") == ("function", set()), f"a procedure's call: {token('scale(1.5', 'scale')}")
+    check(token("scale ::", "scale") == ("function", {"declaration"}), "a procedure's declaration")
+    check(token("value * factor", "value") == ("parameter", set()), f"a parameter: {token('value * factor', 'value')}")
+    check(token("n := 3", "n") == ("variable", {"declaration"}), "a variable's declaration")
+    check(token("ARCH);", "ARCH") == ("variable", {"readonly"}), f"a constant: {token('ARCH);', 'ARCH')}")
+    check(token("print(", "print") == ("function", {"defaultLibrary"}), f"a built-in: {token('print(', 'print')}")
+    check(token("CPU ==", "CPU") == ("variable", {"readonly", "defaultLibrary"}), "a built-in constant")
+    check(token("X64", "X64") == ("enumMember", {"readonly", "defaultLibrary"}), "an enum member")
+
+    hints = c.request("textDocument/inlayHint", {"textDocument": {"uri": uri(EXTRAS)},
+                                                 "range": {"start": {"line": 0, "character": 0},
+                                                           "end": {"line": 100, "character": 0}}})
+    got = {(h["position"]["line"], h["position"]["character"]): h["label"] for h in hints}
+    want = {position(EXTRAS, "n := 3", 1): ": s64", position(EXTRAS, "s := ", 1): ": string",
+            position(EXTRAS, "f := ", 1): ": float32", position(EXTRAS, "1.5, 2"): "value:",
+            position(EXTRAS, "2);"): "factor:", position(EXTRAS, "y := x", 1): ": s64 | float32",
+            position(EXTRAS, "CPU == .X64"): "true:"}
+    check(all(got.get(k) == v for k, v in want.items()), f"inlay hints: {got!r}")
+    check(position(EXTRAS, "x: int", 1) not in got, "no type hint where the type is written")
+
+    h = hover_text(c.at("textDocument/hover", EXTRAS, *position(EXTRAS, "#insert", 1)))
+    check("inserted_value := 42;" in h, f"hover on an #insert shows what it inserts: {h!r}")
+    h = hover_text(c.at("textDocument/hover", EXTRAS, *position(EXTRAS, "twice(n)", 1)))
+    check("twice :: (x: s64) -> s64 #expand" in h and "return x * 2;" in h, f"hover on a macro's call: {h!r}")
+    x = c.at("ojay/expansion", EXTRAS, *position(EXTRAS, "#insert", 1))
+    check(x and x["text"] == "inserted_value := 42;" and "#insert" in x["title"], f"ojay/expansion: {x!r}")
+    check(c.at("ojay/expansion", EXTRAS, *position(EXTRAS, "n := 3")) is None, "ojay/expansion elsewhere: null")
+    c.close()
 
     # ---- UTF-8 positions when the client offers them; non-ASCII text before a name
     c = Client(server, utf8=True)

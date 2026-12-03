@@ -1,0 +1,79 @@
+{
+  "name": "ojay-jai",
+  "displayName": "Jai (ojay)",
+  "description": "Jai for Visual Studio Code: syntax highlighting and the ojay language server (errors as you type, hover, go to definition, completion, references, rename, semantic highlighting, inlay hints)",
+  "version": "0.1.0",
+  "publisher": "ojay",
+  "license": "SEE LICENSE IN ../../LICENSE.md",
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": ["Programming Languages"],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "jai",
+        "aliases": ["Jai", "jai"],
+        "extensions": [".jai"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "jai",
+        "scopeName": "source.jai",
+        "path": "./syntaxes/jai.tmLanguage.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "ojay.showExpansion",
+        "title": "Show Expansion (what the #insert or macro call at the cursor expands to)",
+        "category": "Jai"
+      },
+      {
+        "command": "ojay.restartServer",
+        "title": "Restart Language Server",
+        "category": "Jai"
+      }
+    ],
+    "configuration": {
+      "title": "Jai (ojay)",
+      "properties": {
+        "ojay.serverPath": {
+          "type": "string",
+          "default": "ojay-lsp",
+          "description": "The language server: ojay-lsp (on PATH, or its full path)."
+        },
+        "ojay.target": {
+          "type": "string",
+          "enum": ["x86_64", "arm32", "riscv32"],
+          "default": "x86_64",
+          "description": "The compiler whose target the code is checked for (its CPU, OS and pointer size, for #if)."
+        },
+        "ojay.mainFiles": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "description": "The main programs to check (relative to the workspace folder). Empty: each open file that no other checked program loads is checked as a program."
+        },
+        "ojay.compilerArgs": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "description": "Compiler options for the checks, e.g. [\"-I\", \"modules\", \"--os\", \"freertos\"]."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "package": "vsce package"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  },
+  "devDependencies": {
+    "@vscode/vsce": "^3.2.1"
+  }
+}

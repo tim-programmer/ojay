@@ -957,6 +957,10 @@ class EditorIndexer {
       : out_(out), sm_(sm), ast_(ast), prog_(prog) {}
 
   void run() {
+    for (const auto& n : ast_.nodes())  // (parameters, by where they are declared: for highlighting)
+      if (n->kind == NK::ProcLit)
+        for (const Decl* d : static_cast<ProcLit*>(n.get())->params)
+          if (!d->names.empty()) param_locs_.insert({d->names[0].loc.file, d->names[0].loc.line, d->names[0].loc.col});
     for (const auto& f : prog_.files)
       if (!f.path.empty() && f.path[0] != '<' && sm_.get(f.id).origin.line == 0) {
         paths_[f.id] = f.path;
@@ -994,7 +998,7 @@ class EditorIndexer {
           for (const StructField& f : t->fields) {
             if (f.name.empty()) continue;
             EditorLocation at = place(f.loc, 0, f.name);
-            add_ref(at, at, f.name + ": " + type_name(f.type) + "    (a member of " + type_name(t) + ")");
+            add_ref(at, at, f.name + ": " + type_name(f.type) + "    (a member of " + type_name(t) + ")", kTokProperty);
           }
       } else if (n->kind == NK::EnumDef) {
         auto* ed = static_cast<EnumDef*>(n.get());
@@ -1002,15 +1006,157 @@ class EditorIndexer {
           if (const Type* t = ed->type->kind == TypeKind::TypeT && ed->is_const() ? ed->cv.t : nullptr)
             for (const EnumMember& m : t->members) {
               EditorLocation at = place(m.loc, 0, m.name);
-              add_ref(at, at, type_name(t) + "." + m.name + " :: " + int_str(m.value));
+              add_ref(at, at, type_name(t) + "." + m.name + " :: " + int_str(m.value), kTokEnumMember, kModReadonly);
             }
       } else if (n->kind == NK::StructLit) {
         struct_literal_names(static_cast<StructLit*>(n.get()));
       } else if (n->kind == NK::Call) {
         named_arguments(static_cast<Call*>(n.get()));
+        argument_hints(static_cast<Call*>(n.get()));
+      } else if (n->kind == NK::Decl) {
+        type_hints(static_cast<Decl*>(n.get()));
+      } else if (n->kind == NK::StaticIf) {
+        auto* si = static_cast<StaticIf*>(n.get());
+        if (si->taken >= 0 && si->cond) {
+          EditorLocation at = place(leftmost(si->cond)->loc, 0);
+          if (!at.file.empty()) add_hint(at, si->taken ? "true:" : "false:", 0, false, true);
+        }
+      } else if (n->kind == NK::Expansion) {
+        macro_expansion(static_cast<MacroExpansion*>(n.get()));
       }
     }
+    inserted_text();
+    finish_hints();
     completion_data();
+  }
+
+  // ---------------------------------------------------------------- inlay hints, expansions
+
+  // Hints by place; a type hint lists each type its instances gave (`: s64 | float32`).
+  std::map<std::tuple<std::string, uint32_t, uint32_t>, std::pair<EditorHint, std::vector<std::string>>> hints_;
+  void add_hint(const EditorLocation& at, const std::string& label, int kind, bool left, bool right) {
+    auto key = std::make_tuple(at.file, at.line, at.col);
+    auto it = hints_.find(key);
+    if (it == hints_.end()) it = hints_.emplace(key, std::make_pair(EditorHint{at, label, kind, left, right},
+                                                                     std::vector<std::string>{})).first;
+    auto& parts = it->second.second;
+    if (std::find(parts.begin(), parts.end(), label) == parts.end()) parts.push_back(label);
+  }
+  void finish_hints() {
+    for (auto& [k, h] : hints_) {
+      EditorHint hint = h.first;
+      if (hint.kind == 1) {  // (": T" each)
+        hint.label = ":";
+        for (size_t i = 0; i < h.second.size(); ++i) hint.label += (i ? " |" : "") + h.second[i].substr(1);
+      }
+      out_.hints.push_back(hint);
+    }
+  }
+
+  // `x := value`: the type it gets.
+  void type_hints(Decl* d) {
+    if (d->type_expr || d->values.empty() || d->is_const || d->broken) return;
+    for (size_t i = 0; i < d->syms.size() && i < d->names.size(); ++i) {
+      Symbol* s = d->syms[i];
+      if (!s || !s->type || s->poisoned || s->kind != SymKind::Var) continue;
+      EditorLocation at = place(d->names[i].loc, 0, d->names[i].name);
+      if (at.file.empty()) continue;
+      // (Only where the source infers it: `x := v`, not `x: T` (whose copies, as a macro's parameters, have none).)
+      std::string line = sm_.line_text(d->names[i].loc);
+      size_t after = line.find_first_not_of(" \t", at.col - 1 + at.len);
+      bool inferred = after != std::string::npos && (line.compare(after, 2, ":=") == 0 || line[after] == ',');
+      if (!inferred) continue;
+      at.col += at.len;
+      at.len = 0;
+      add_hint(at, ": " + type_name(s->type), 1, false, false);
+    }
+  }
+
+  // `f(1, "x")`: the names of the parameters literal arguments are for.
+  void argument_hints(Call* c) {
+    if (!c->callee || c->callee->kind != NK::Ident) return;
+    Symbol* s = static_cast<Ident*>(c->callee)->sym;
+    if (!s || !s->proc || s->proc->params.size() < 2) return;
+    size_t pos = 0;
+    for (const Arg& a : c->args) {
+      if (!a.name.empty() || a.spread) break;  // (named ones say it themselves; after them, positions differ)
+      if (pos >= s->proc->params.size() || s->proc->params[pos]->is_vararg) break;
+      const Decl* d = s->proc->params[pos++];
+      if (!a.value || d->names.empty()) continue;
+      NK k = a.value->kind;
+      bool literal = k == NK::IntLit || k == NK::FloatLit || k == NK::StringLit || k == NK::BoolLit || k == NK::NullLit ||
+                     (k == NK::Unary && static_cast<Unary*>(a.value)->operand &&
+                      static_cast<Unary*>(a.value)->operand->kind != NK::Ident);
+      if (!literal) continue;
+      EditorLocation at = place(a.value->loc, 0);
+      if (!at.file.empty()) add_hint(at, d->names[0].name + ":", 2, false, true);
+    }
+  }
+
+  // Where an expression starts (a binary one's location is its operator's).
+  static const Expr* leftmost(const Expr* e) {
+    for (;;) {
+      if (e->kind == NK::Binary && static_cast<const Binary*>(e)->lhs) e = static_cast<const Binary*>(e)->lhs;
+      else if (e->kind == NK::Member && static_cast<const Member*>(e)->base) e = static_cast<const Member*>(e)->base;
+      else if (e->kind == NK::Call && static_cast<const Call*>(e)->callee) e = static_cast<const Call*>(e)->callee;
+      else if (e->kind == NK::Index && static_cast<const Index*>(e)->base) e = static_cast<const Index*>(e)->base;
+      else return e;
+    }
+  }
+
+  std::set<std::tuple<std::string, uint32_t, uint32_t>> expanded_;
+  // A macro's call: its body, as the code it expands to.
+  void macro_expansion(MacroExpansion* x) {
+    ProcLit* m = x->macro;
+    if (!m || !m->body) return;
+    EditorLocation at = place(x->loc, 0, m->name);
+    if (at.file.empty()) at = place(x->loc, 0);
+    EditorLocation from = place(m->body->loc, 1), to = place(m->body->end, 1);
+    if (at.file.empty() || from.file.empty() || to.file != from.file) return;
+    if (!expanded_.insert({at.file, at.line, at.col}).second) return;
+    std::string text = source_between(m->body->loc, m->body->end);
+    out_.expansions.push_back({at, "macro " + m->name + " (its body, as each call expands it)", text});
+  }
+
+  // The text of a file from `a` to `b` (both included, `b` one character).
+  std::string source_between(SourceLoc a, SourceLoc b) {
+    if (a.file != b.file || a.file >= sm_.count()) return "";
+    const std::string& t = sm_.get(a.file).text;
+    auto offset = [&](SourceLoc l) {
+      size_t pos = 0;
+      for (uint32_t i = 1; i < l.line; ++i) {
+        size_t nl = t.find('\n', pos);
+        if (nl == std::string::npos) return t.size();
+        pos = nl + 1;
+      }
+      return std::min(t.size(), pos + (l.col ? l.col - 1 : 0));
+    };
+    size_t s = offset(a), e = offset(b);
+    return e >= s ? t.substr(s, e - s + 1) : "";
+  }
+
+  // `#insert` of a string, and the build strings of add_build_string: the text, where it went.
+  void inserted_text() {
+    std::map<std::tuple<std::string, uint32_t, uint32_t>, size_t> at_index;
+    for (uint32_t id = 0; id < sm_.count(); ++id) {
+      const auto& f = sm_.get(id);
+      if (f.origin.line == 0) continue;
+      EditorLocation at = place(f.origin, 0);
+      if (at.file.empty()) continue;
+      std::string line = sm_.line_text(f.origin);
+      if (line.compare(at.col - 1, 7, "#insert") == 0) at.len = 7;
+      auto key = std::make_tuple(at.file, at.line, at.col);
+      auto it = at_index.find(key);
+      if (it != at_index.end()) {  // (inserted again, by another expansion of the code it is in)
+        EditorExpansion& e = out_.expansions[it->second];
+        if (e.text.find(f.text) == std::string::npos) e.text += "\n// ---- and, where expanded again:\n" + f.text;
+        continue;
+      }
+      at_index[key] = out_.expansions.size();
+      out_.expansions.push_back({at, f.path.rfind("<build string", 0) == 0 ? "the build string (add_build_string)"
+                                                                               : "what #insert inserts here",
+                                 f.text});
+    }
   }
 
  private:
@@ -1050,22 +1196,49 @@ class EditorIndexer {
     return r;
   }
 
-  void add_ref(const EditorLocation& at, const EditorLocation& def, std::string hover) {
+  void add_ref(const EditorLocation& at, const EditorLocation& def, std::string hover, int token = -1, int mods = 0) {
     if (at.file.empty()) return;
     if (!seen_refs_.insert({at.file, at.line, at.col}).second) return;
-    out_.refs.push_back({at, def, std::move(hover)});
+    if (at.file == def.file && at.line == def.line && at.col == def.col) mods |= kModDeclaration;
+    if (def.file.empty()) mods |= kModDefaultLibrary;  // (built in, or in an embedded module such as Basic)
+    out_.refs.push_back({at, def, std::move(hover), token, mods});
+  }
+
+  std::set<std::tuple<uint32_t, uint32_t, uint32_t>> param_locs_;
+
+  // How a name of symbol s is highlighted.
+  std::pair<int, int> token_of(const Symbol* s) {
+    switch (s->kind) {
+      case SymKind::Module: case SymKind::Library: return {kTokNamespace, 0};
+      case SymKind::Type: {
+        const Type* t = s->cv.t;
+        if (t && t->kind == TypeKind::Struct && t->name == s->name) return {kTokStruct, 0};
+        if (t && t->kind == TypeKind::Enum && t->name == s->name) return {kTokEnum, 0};
+        return {kTokType, 0};
+      }
+      case SymKind::PolyStruct: return {kTokStruct, 0};
+      case SymKind::Proc: case SymKind::PolyProc:
+        return {s->proc && s->proc->is_macro ? kTokMacro : kTokFunction, 0};
+      case SymKind::Builtin: return {kTokFunction, kModDefaultLibrary};
+      case SymKind::Const: return {kTokVariable, kModReadonly};
+      case SymKind::Var:
+        return {param_locs_.count({s->loc.file, s->loc.line, s->loc.col}) ? kTokParameter : kTokVariable, 0};
+    }
+    return {kTokVariable, 0};
   }
 
   void declaration(Symbol* s) {
     if (!s || s->name.empty()) return;
     EditorLocation at = place(s->loc, 0, s->name);
-    add_ref(at, at, describe(s));
+    auto [tok, mods] = token_of(s);
+    add_ref(at, at, describe(s), tok, mods);
   }
 
   void use(SourceLoc loc, const std::string& name, Symbol* s) {
     EditorLocation at = place(loc, 0, name);
     if (at.file.empty()) return;
-    add_ref(at, s->kind == SymKind::Builtin ? EditorLocation{} : place(s->loc, 0, s->name), describe(s));
+    auto [tok, mods] = token_of(s);
+    add_ref(at, s->kind == SymKind::Builtin ? EditorLocation{} : place(s->loc, 0, s->name), describe(s), tok, mods);
   }
 
   void member(Member* m) {
@@ -1083,13 +1256,13 @@ class EditorIndexer {
       }
       if (!f || f->name != m->name) return;
       add_ref(place(m->name_loc, 0, m->name), place(f->loc, 0, f->name),
-              f->name + ": " + type_name(f->type) + "    (a member of " + type_name(owner) + ")");
+              f->name + ": " + type_name(f->type) + "    (a member of " + type_name(owner) + ")", kTokProperty);
     } else if (m->mkind == MemberKind::EnumValue && m->type) {
       const Type* et = m->type->underlying();
       for (const EnumMember& em : et->members)
         if (em.name == m->name) {
           add_ref(place(m->name_loc, 0, m->name), place(em.loc, 0, em.name),
-                  type_name(m->type) + "." + em.name + " :: " + int_str(em.value));
+                  type_name(m->type) + "." + em.name + " :: " + int_str(em.value), kTokEnumMember, kModReadonly);
           return;
         }
     }
@@ -1105,7 +1278,7 @@ class EditorIndexer {
       for (const StructField& f : t->fields)
         if (f.name == a.name) {
           add_ref(place(a.name_loc, 0, a.name), place(f.loc, 0, f.name),
-                  f.name + ": " + type_name(f.type) + "    (a member of " + type_name(sl->type) + ")");
+                  f.name + ": " + type_name(f.type) + "    (a member of " + type_name(sl->type) + ")", kTokProperty);
           break;
         }
     }
@@ -1123,7 +1296,7 @@ class EditorIndexer {
         if (d->names.empty() || d->names[0].name != a.name) continue;
         std::string t = s->type && i < s->type->params.size() ? type_name(s->type->params[i]) : "?";
         add_ref(place(a.name_loc, 0, a.name), place(d->names[0].loc, 0, a.name),
-                a.name + ": " + t + "    (a parameter of " + s->name + ")");
+                a.name + ": " + t + "    (a parameter of " + s->name + ")", kTokParameter);
         break;
       }
     }

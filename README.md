@@ -571,7 +571,8 @@ as you type, hover (the type of a variable, a procedure's signature, a
 constant's value, a struct member and the struct it belongs to), go to
 definition (also into modules, `#load`ed files and struct members and enum
 members), the outline of a file (its top-level declarations, with struct and
-enum members), completion, signature help, find references and rename.
+enum members), completion, signature help, find references and rename,
+semantic highlighting and inlay hints.
 
 * Completion offers the names visible at the cursor (the procedure's locals
   declared before it, the file's and its imports' declarations, built-in
@@ -620,8 +621,25 @@ ojay-lsp [--target x86_64|arm32|riscv32] [--main main.jai]... [-- <compiler opti
   gives (files, diagnostics, names and their definitions, the outline) as JSON,
   for debugging. `tests/lsp/test_lsp.py` is a client that tests the server.
 
-For VS Code, any generic LSP client extension can start `ojay-lsp` for `.jai`
-files; in Neovim, for example:
+* Semantic highlighting tells procedures, macros, structs, enums and their
+  members, other types, modules, parameters, variables and constants
+  (`readonly`) apart, marks declarations, and marks what is built into the
+  compiler or its embedded modules (`defaultLibrary`).
+* Inlay hints: the type a declaration infers (`x := 3` shows `: s64`; in a
+  polymorphic procedure, each instance's: `: s64 | float32`), the parameter a
+  literal argument is for (`scale(value: 1.5, factor: 2)`), and whether an
+  `#if` is taken (`#if true: CPU == .X64`).
+* Expansions: hovering over an `#insert` shows the code it inserted (also
+  `add_build_string`'s build strings, where they are added), and over a
+  macro's call the macro's body. The request `ojay/expansion` (`{textDocument,
+  position}` -> `{title, text}` or null) gives the same to editors, for a
+  command that shows it as a document.
+
+`editors/vscode` is a VS Code extension (its README says how to build and
+install it): the TextMate grammar for highlighting without the server,
+`ojay-lsp` started for `.jai` files with settings for its target, main files
+and compiler options, and the commands **Jai: Show Expansion** and **Jai:
+Restart Language Server**. In Neovim, for example:
 
 ```lua
 vim.lsp.config("ojay", { cmd = { "ojay-lsp", "--target", "arm32" }, filetypes = { "jai" },
@@ -2157,6 +2175,7 @@ runtime/    C runtime (printing, allocation, startup) and board linker scripts; 
 tools/      development tools: running images on the MCX N947, the ESP32-C6 and QEMU mps2-an505,
             converting SVD files / CMSIS headers to Jai, checking the C ABI against clang
 packaging/  arch/PKGBUILD: the Arch Linux package
+editors/    vscode/: the VS Code extension (grammar, language client for ojay-lsp)
 tests/      run tests (programs + expected output, optionally a C file linked in), error tests,
             install/ (a find_package(ojay) project built against an install), lsp/ (a client
             testing ojay-lsp)

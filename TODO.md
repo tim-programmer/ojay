@@ -7,8 +7,9 @@ What is implemented is documented in `README.md`; this file lists only what is n
 - [ ] Hover, definitions, completion and references inside templates of polymorphic procedures
       and macros that nothing instantiates (they are only known through their instances)
 - [ ] Signatures of the compiler's built-in procedures (`print`, `size_of`, ...) for signature help
-- [ ] Phase 5: semantic tokens, inlay hints, views of what macros / `#insert` / `#if` expand to,
-      a VS Code extension
+- [ ] Expansions of macros as checked (their body with the arguments in place) and of `#insert`
+      of Code values (a printer for syntax trees); now: a macro's body, and inserted strings
+- [ ] The VS Code extension on the Marketplace / Open VSX; tests of it in an Extension Host
 
 ## C ABI
 

@@ -110,7 +110,7 @@ std::string analysis_to_json(const EditorAnalysis& a) {
   json::Array files, diags, refs, syms;
   for (auto& f : a.files) files.push_back(f);
   for (auto& d : a.diagnostics) diags.push_back(json::Object{{"at", loc_json(d.at)}, {"e", d.error}, {"m", d.message}});
-  for (auto& r : a.refs) refs.push_back(json::Array{loc_json(r.at), loc_json(r.def), r.hover});
+  for (auto& r : a.refs) refs.push_back(json::Array{loc_json(r.at), loc_json(r.def), r.hover, r.token, r.mods});
   for (auto& s : a.symbols) syms.push_back(symbol_json(s));
   json::Array procs, units, types;
   for (auto& p : a.procs)
@@ -119,10 +119,14 @@ std::string analysis_to_json(const EditorAnalysis& a) {
   for (auto& t : a.types) types.push_back(json::Object{{"m", names_json(t.members)}, {"el", t.elem}});
   json::Object file_unit;
   for (auto& [f, u] : a.file_unit) file_unit[f] = u;
+  json::Array hints, expansions;
+  for (auto& h : a.hints) hints.push_back(json::Array{loc_json(h.at), h.label, h.kind, h.pad_left, h.pad_right});
+  for (auto& e : a.expansions) expansions.push_back(json::Array{loc_json(e.at), e.title, e.text});
   json::Value v = json::Object{{"files", std::move(files)}, {"diagnostics", std::move(diags)},
                                {"refs", std::move(refs)}, {"symbols", std::move(syms)},
                                {"procs", std::move(procs)}, {"units", std::move(units)},
-                               {"types", std::move(types)}, {"file_unit", std::move(file_unit)}};
+                               {"types", std::move(types)}, {"file_unit", std::move(file_unit)},
+                               {"hints", std::move(hints)}, {"expansions", std::move(expansions)}};
   std::string out;
   llvm::raw_string_ostream os(out);
   os << v;
@@ -147,8 +151,9 @@ std::optional<EditorAnalysis> analysis_from_json(const std::string& text) {
                                  xo->getString("m").value_or("").str()});
   if (auto* r = o->getArray("refs"))
     for (auto& x : *r)
-      if (auto* xa = x.getAsArray(); xa && xa->size() == 3)
-        a.refs.push_back({loc_from(&(*xa)[0]), loc_from(&(*xa)[1]), (*xa)[2].getAsString().value_or("").str()});
+      if (auto* xa = x.getAsArray(); xa && xa->size() == 5)
+        a.refs.push_back({loc_from(&(*xa)[0]), loc_from(&(*xa)[1]), (*xa)[2].getAsString().value_or("").str(),
+                          (int)(*xa)[3].getAsInteger().value_or(-1), (int)(*xa)[4].getAsInteger().value_or(0)});
   if (auto* s = o->getArray("symbols"))
     for (auto& x : *s)
       if (auto* xo = x.getAsObject()) a.symbols.push_back(symbol_from(*xo));
@@ -162,6 +167,17 @@ std::optional<EditorAnalysis> analysis_from_json(const std::string& text) {
       if (auto* xo = x.getAsObject()) a.types.push_back({names_from(xo->getArray("m")), (int)xo->getInteger("el").value_or(-1)});
   if (auto* fu = o->getObject("file_unit"))
     for (auto& [k, v] : *fu) a.file_unit[k.str()] = (int)v.getAsInteger().value_or(0);
+  if (auto* hs = o->getArray("hints"))
+    for (auto& x : *hs)
+      if (auto* xa = x.getAsArray(); xa && xa->size() == 5)
+        a.hints.push_back({loc_from(&(*xa)[0]), (*xa)[1].getAsString().value_or("").str(),
+                           (int)(*xa)[2].getAsInteger().value_or(0), (*xa)[3].getAsBoolean().value_or(false),
+                           (*xa)[4].getAsBoolean().value_or(false)});
+  if (auto* es = o->getArray("expansions"))
+    for (auto& x : *es)
+      if (auto* xa = x.getAsArray(); xa && xa->size() == 3)
+        a.expansions.push_back({loc_from(&(*xa)[0]), (*xa)[1].getAsString().value_or("").str(),
+                                (*xa)[2].getAsString().value_or("").str()});
   return a;
 }
 
@@ -412,6 +428,9 @@ class Server {
     if (method == "textDocument/references") return references(*id, p);
     if (method == "textDocument/prepareRename") return prepare_rename(*id, p);
     if (method == "textDocument/rename") return rename(*id, p);
+    if (method == "textDocument/semanticTokens/full") return semantic_tokens(*id, p);
+    if (method == "textDocument/inlayHint") return inlay_hints(*id, p);
+    if (method == "ojay/expansion") return expansion_request(*id, p);
     if (id) reply_error(*id, -32601, "method not supported: " + method);  // (notifications are ignored)
   }
 
@@ -453,6 +472,11 @@ class Server {
                                                {"retriggerCharacters", json::Array{")"}}}},
         {"referencesProvider", true},
         {"renameProvider", json::Object{{"prepareProvider", true}}},
+        {"inlayHintProvider", true},
+        {"semanticTokensProvider", json::Object{{"legend", json::Object{{"tokenTypes", token_types()},
+                                                                         {"tokenModifiers", token_modifiers()}}},
+                                                 {"full", true}}},
+        {"experimental", json::Object{{"ojayExpansion", true}}},  // the ojay/expansion request
     };
     if (utf8_) caps["positionEncoding"] = "utf-8";
     reply(id, json::Object{{"capabilities", std::move(caps)},
@@ -736,9 +760,115 @@ class Server {
 
   void hover(const json::Value& id, const json::Object& p) {
     const EditorRef* r = ref_at(p, nullptr);
-    if (!r || r->hover.empty()) return reply(id, nullptr);
-    reply(id, json::Object{{"contents", json::Object{{"kind", "markdown"}, {"value", "```jai\n" + r->hover + "\n```"}}},
-                           {"range", range(r->at)}});
+    const EditorExpansion* x = expansion_at(p);
+    if ((!r || r->hover.empty()) && !x) return reply(id, nullptr);
+    std::string md;
+    if (r && !r->hover.empty()) md = "```jai\n" + r->hover + "\n```";
+    if (x) {  // what the code here expands to
+      std::string text = x->text.size() > 4000 ? x->text.substr(0, 4000) + "\n..." : x->text;
+      md += (md.empty() ? "" : "\n\n---\n\n") + x->title + ":\n\n```jai\n" + text + "\n```";
+    }
+    json::Object result{{"contents", json::Object{{"kind", "markdown"}, {"value", md}}}};
+    if (r) result["range"] = range(r->at);
+    reply(id, std::move(result));
+  }
+
+  // The expansion of the code at the request's position (an #insert, a macro's call).
+  const EditorExpansion* expansion_at(const json::Object& p) {
+    auto* td = p.getObject("textDocument");
+    auto* pos = p.getObject("position");
+    if (!td || !pos) return nullptr;
+    std::string path = uri_to_path(td->getString("uri").value_or("").str());
+    const EditorAnalysis* a = analysis_for(path);
+    if (!a) return nullptr;
+    uint32_t line = (uint32_t)pos->getInteger("line").value_or(0) + 1;
+    uint32_t col = from_client(line_of(text_of(path), line - 1), (uint32_t)pos->getInteger("character").value_or(0)) + 1;
+    for (auto& x : a->expansions)
+      if (x.at.file == path && x.at.line == line && x.at.col <= col && col <= x.at.col + std::max<uint32_t>(x.at.len, 1))
+        return &x;
+    return nullptr;
+  }
+
+  // ojay/expansion {textDocument, position} -> {title, text} or null: for an
+  // editor command that shows it as a document of its own.
+  void expansion_request(const json::Value& id, const json::Object& p) {
+    const EditorExpansion* x = expansion_at(p);
+    if (!x) return reply(id, nullptr);
+    reply(id, json::Object{{"title", x->title}, {"text", x->text}});
+  }
+
+  static json::Array token_types() {
+    json::Array a;
+    for (const char* t : kEditorTokenTypes) a.push_back(t);
+    return a;
+  }
+  static json::Array token_modifiers() {
+    json::Array a;
+    for (const char* m : kEditorTokenModifiers) a.push_back(m);
+    return a;
+  }
+
+  void semantic_tokens(const json::Value& id, const json::Object& p) {
+    auto* td = p.getObject("textDocument");
+    std::string path = td ? uri_to_path(td->getString("uri").value_or("").str()) : "";
+    const EditorAnalysis* a = analysis_for(path);
+    json::Array data;
+    if (a) {
+      std::vector<const EditorRef*> mine;
+      for (auto& r : a->refs)
+        if (r.at.file == path && r.token >= 0 && r.at.len > 0) mine.push_back(&r);
+      std::sort(mine.begin(), mine.end(), [](auto* x, auto* y) {
+        return std::tie(x->at.line, x->at.col) < std::tie(y->at.line, y->at.col);
+      });
+      std::string text = text_of(path);
+      uint32_t prev_line = 0, prev_char = 0, last_line = 0, last_end = 0, cached = 0;
+      std::string line;
+      for (auto* r : mine) {
+        if (r->at.line != cached) {
+          line = line_of(text, r->at.line - 1);
+          cached = r->at.line;
+        }
+        if (r->at.col - 1 + r->at.len > line.size()) continue;  // (an older text's position)
+        uint32_t start = to_client(line, r->at.col - 1), end = to_client(line, r->at.col - 1 + r->at.len);
+        uint32_t l = r->at.line - 1;
+        if (l == last_line && start < last_end && !data.empty()) continue;  // (overlapping)
+        data.push_back(l - prev_line);
+        data.push_back(l == prev_line ? start - prev_char : start);
+        data.push_back(end - start);
+        data.push_back(r->token);
+        data.push_back(r->mods);
+        prev_line = l;
+        prev_char = start;
+        last_line = l;
+        last_end = end;
+      }
+    }
+    reply(id, json::Object{{"data", std::move(data)}});
+  }
+
+  void inlay_hints(const json::Value& id, const json::Object& p) {
+    auto* td = p.getObject("textDocument");
+    std::string path = td ? uri_to_path(td->getString("uri").value_or("").str()) : "";
+    const EditorAnalysis* a = analysis_for(path);
+    uint32_t from = 0, to = UINT32_MAX;
+    if (auto* rg = p.getObject("range")) {
+      if (auto* s = rg->getObject("start")) from = (uint32_t)s->getInteger("line").value_or(0);
+      if (auto* e = rg->getObject("end")) to = (uint32_t)e->getInteger("line").value_or(UINT32_MAX);
+    }
+    json::Array out;
+    if (a) {
+      std::string text = text_of(path);
+      for (auto& h : a->hints) {
+        if (h.at.file != path || h.at.line == 0 || h.at.line - 1 < from || h.at.line - 1 > to) continue;
+        std::string line = line_of(text, h.at.line - 1);
+        if (h.at.col - 1 > line.size()) continue;
+        json::Object o{{"position", json::Object{{"line", h.at.line - 1}, {"character", to_client(line, h.at.col - 1)}}},
+                       {"label", h.label}, {"paddingLeft", h.pad_left}, {"paddingRight", h.pad_right}};
+        if (h.kind) o["kind"] = h.kind;
+        out.push_back(std::move(o));
+      }
+    }
+    reply(id, std::move(out));
   }
 
   void definition(const json::Value& id, const json::Object& p) {

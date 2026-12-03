@@ -47,6 +47,25 @@ struct EditorRef {      // a name the checker resolved
   EditorLocation at;    // where it is written
   EditorLocation def;   // what it names: where that is declared (file empty: built in)
   std::string hover;    // a description: `x: s64`, `f :: (a: s64) -> s64`, ...
+  int token = -1;       // what it is, for highlighting: an index into kEditorTokenTypes
+  int mods = 0;         // and how: bits of kEditorTokenModifiers
+};
+// The semantic token legend (LSP): token types and modifiers.
+inline const char* const kEditorTokenTypes[] = {"namespace", "type", "struct", "enum", "enumMember",
+                                                "parameter", "variable", "property", "function", "macro"};
+inline const char* const kEditorTokenModifiers[] = {"declaration", "readonly", "defaultLibrary"};
+enum EditorToken { kTokNamespace, kTokType, kTokStruct, kTokEnum, kTokEnumMember, kTokParameter, kTokVariable,
+                   kTokProperty, kTokFunction, kTokMacro };
+enum EditorTokenMod { kModDeclaration = 1, kModReadonly = 2, kModDefaultLibrary = 4 };
+struct EditorHint {     // an inlay hint: an inferred type, a parameter's name, an #if's value
+  EditorLocation at;    // where it goes (before the character at `col`)
+  std::string label;
+  int kind = 0;         // LSP InlayHintKind: 1 type, 2 parameter (0: neither)
+  bool pad_left = false, pad_right = false;
+};
+struct EditorExpansion {  // what code at a place expands to: an #insert's text, a macro's body
+  EditorLocation at;
+  std::string title, text;
 };
 struct EditorSymbol {   // a declaration, for an outline
   std::string name, detail;
@@ -80,6 +99,8 @@ struct EditorAnalysis {
   std::vector<std::vector<EditorName>> units;  // the names each unit's files see (its own, its imports', built in)
   std::map<std::string, int> file_unit;        // file -> index into units
   std::vector<EditorType> types;
+  std::vector<EditorHint> hints;
+  std::vector<EditorExpansion> expansions;
 };
 // `args`: the compiler's options and the main file, as on its command line.
 // `overlays`: absolute path -> the text to use instead of the file's (unsaved
