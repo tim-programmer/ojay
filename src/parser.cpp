@@ -1,5 +1,7 @@
 #include "parser.h"
 
+#include <algorithm>
+
 namespace ojay {
 
 const char* binop_str(BinOp op) {
@@ -55,11 +57,105 @@ class Parser {
         advance();
         continue;
       }
-      Stmt* s = parse_stmt(/*top_level=*/true);
+      Stmt* s = recovering_stmt(/*top_level=*/true);
+      if (!s) continue;
       set_vis(s, vis);
       out.push_back(s);
     }
     return out;
+  }
+
+  // Error recovery (parse_file, while an ErrorSink is installed): a statement
+  // that does not parse is reported and skipped up to its end (a ';', or the
+  // '}' closing a block it opened, at the same nesting), and parsing goes on.
+  // A declaration among them (`name :: ...`, `a, b := ...`) leaves its names
+  // behind, declared as broken, so their uses make no errors of their own.
+  bool recover_ = false;
+  bool top_failing_ = false;  // the last top-level statement failed: the next failures there follow from it
+  Stmt* recovering_stmt(bool top_level) {
+    if (!recover_ || !error_sink()) return parse_stmt(top_level);
+    size_t start = p_;
+    try {
+      Stmt* s = parse_stmt(top_level);
+      // (A declaration ends a run of failures; a `return` there is part of a spilled body.)
+      if (top_level && s && s->kind != NK::Return && s->kind != NK::Assign && s->kind != NK::If &&
+          s->kind != NK::While && s->kind != NK::For && s->kind != NK::Block &&
+          !(s->kind == NK::ExprStmt && static_cast<ExprStmt*>(s)->expr->kind != NK::Directive))
+        top_failing_ = false;
+      return s;
+    } catch (const CompileError& e) {
+      // (A run of top-level statements that fail one after the other is one
+      // error: a missing '{' spills a body's statements to the top level.)
+      if (!(top_level && top_failing_)) error_sink()->report(e, /*from_parser=*/true);
+      if (top_level) top_failing_ = true;
+      Decl* broken = broken_decl(start, top_level);
+      p_ = std::max(p_, start);
+      // What the statement opened and did not close yet: blocks ('b'), literals
+      // `.{` ('l'), parentheses and brackets ('p'). A ';' ends it unless it is in
+      // a block of its own (`#insert (break = { ... })`); the '}' that closes its
+      // last block ends it too; a '}' that closes nothing is the enclosing block's.
+      std::vector<char> open;
+      auto step = [&](Tok k) {
+        if (k == Tok::LBrace) open.push_back('b');
+        else if (k == Tok::DotLBrace) open.push_back('l');
+        else if (k == Tok::LParen || k == Tok::LBracket || k == Tok::DotLBracket) open.push_back('p');
+        else if ((k == Tok::RParen || k == Tok::RBracket) && !open.empty() && open.back() == 'p') open.pop_back();
+      };
+      auto in_block = [&] { return std::find(open.begin(), open.end(), 'b') != open.end(); };
+      for (size_t i = start; i < p_ && i < toks_.size(); ++i) {
+        Tok k = toks_[i].kind;
+        if (k == Tok::RBrace) {
+          while (!open.empty() && open.back() == 'p') open.pop_back();
+          if (!open.empty()) open.pop_back();
+        } else {
+          step(k);
+        }
+      }
+      while (!at(Tok::Eof)) {
+        Tok k = cur().kind;
+        if (k == Tok::RBrace) {
+          while (!open.empty() && open.back() == 'p') open.pop_back();
+          if (open.empty()) break;  // the end of the enclosing block: its loop goes on from there
+          char closed = open.back();
+          open.pop_back();
+          if (closed == 'b' && open.empty() && p_ > start) {
+            advance();
+            if (at(Tok::LBrace) || at(Tok::KwElse)) continue;  // more of the statement (`} else {`, `#modify {} {`)
+            accept(Tok::Semi);
+            break;
+          }
+        } else if (k == Tok::Semi && !in_block()) {
+          advance();
+          break;
+        } else {
+          step(k);
+        }
+        advance();
+      }
+      if (p_ == start && !at(Tok::Eof) && !(at(Tok::RBrace) && !top_level)) advance();  // (always move on)
+      return broken;
+    }
+  }
+
+  // The names a statement from token `start` declares, as a broken declaration (or null).
+  Decl* broken_decl(size_t start, bool top_level) {
+    size_t i = start;
+    std::vector<DeclName> names;
+    while (i < toks_.size() && toks_[i].kind == Tok::Ident) {
+      names.push_back({toks_[i].text, toks_[i].loc});
+      Tok next = i + 1 < toks_.size() ? toks_[i + 1].kind : Tok::Eof;
+      if (next == Tok::Colon || next == Tok::ColonColon || next == Tok::ColonEq) {
+        auto* d = ast_.make<Decl>(toks_[start].loc);
+        d->names = std::move(names);
+        d->is_const = next == Tok::ColonColon;
+        d->is_global = top_level;
+        d->broken = true;
+        return d;
+      }
+      if (next != Tok::Comma) break;
+      i += 2;
+    }
+    return nullptr;
   }
 
   static void set_vis(Stmt* s, ScopeVis vis) {
@@ -169,7 +265,7 @@ class Parser {
     while (!at(Tok::RBrace)) {
       if (at(Tok::Eof)) fail(loc, "unterminated block (missing '}')");
       if (accept(Tok::Semi)) continue;
-      b->stmts.push_back(parse_stmt(false));
+      if (Stmt* s = recovering_stmt(false)) b->stmts.push_back(s);
     }
     advance();
     return b;
@@ -1797,8 +1893,18 @@ class Parser {
 }  // namespace
 
 std::vector<Stmt*> parse_file(AstContext& ast, const SourceManager& sm, uint32_t file_id) {
-  Parser p(ast, sm, file_id);
-  return p.parse_top_level();
+  if (!error_sink()) {
+    Parser p(ast, sm, file_id);
+    return p.parse_top_level();
+  }
+  try {  // (recovering: an error in the file's tokens loses the file)
+    Parser p(ast, sm, file_id);
+    p.recover_ = true;
+    return p.parse_top_level();
+  } catch (const CompileError& e) {
+    error_sink()->report(e, /*from_parser=*/true);
+    return {};
+  }
 }
 
 std::vector<Stmt*> parse_source_stmts(AstContext& ast, const SourceManager& sm, uint32_t file_id, bool top_level) {

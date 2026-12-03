@@ -124,6 +124,16 @@ also defines the C entry point `main`; otherwise it is a library object.
 `#system_library` dependencies are recorded in the object's `.deplibs`
 section, which `ld.lld` honors; with other linkers pass them as `-l` options.
 
+Errors: the compiler reports every error it finds, in order of place, up to
+100, and writes no output. The parser skips a statement that does not parse
+(to its `;`, or the `}` closing a block it opened) and reads on; after syntax
+errors nothing is checked. The checker goes on with the next statement,
+declaration or procedure after an error. What failed is not reported again
+where it is used: a declaration that failed (a variable, constant, procedure,
+or a struct whose layout failed) is dropped silently from the statements that
+use it, an error in a macro or polymorphic procedure is reported once, and
+code with errors is never run by `#run`.
+
 ### Linking
 
 `build/lib/ojay/` (or `<prefix>/lib/ojay/` after `ninja install`) holds the
@@ -583,11 +593,11 @@ ojay-lsp [--target x86_64|arm32|riscv32] [--main main.jai]... [-- <compiler opti
 * Positions are UTF-16 code units, or UTF-8 when the client offers it
   (`positionEncoding`); published diagnostics carry the version of the text
   they are about.
-* Limits for now (see `TODO.md`): the compiler stops at the first error, so
-  there is one error at a time, and hover and definitions are only there for
-  the code checked before it; templates of polymorphic procedures are known
-  through their instances (code no call instantiates has none); no completion,
-  references or rename yet.
+* Every error is shown (see the errors paragraph under *Usage*); while there are syntax
+  errors, only they are shown (the rest is still checked, for hover and
+  definitions). Limits for now (see `TODO.md`): templates of polymorphic
+  procedures are known through their instances (code no call instantiates has
+  none); no completion, references or rename yet.
 * `ojay-lsp --dump-analysis <file.jai> [<options>]` prints what one check
   gives (files, diagnostics, names and their definitions, the outline) as JSON,
   for debugging. `tests/lsp/test_lsp.py` is a client that tests the server.

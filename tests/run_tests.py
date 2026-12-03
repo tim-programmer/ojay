@@ -39,6 +39,8 @@ tests/run/*.jai     compiled, linked and executed; stdout must equal the .out
 tests/errors/*.jai  must fail to compile; the first line `// ERROR: text`
                     gives a substring expected in the compiler's stderr (more
                     `// ERROR:` lines right after it give more substrings).
+                    A `// ERRORS: n` line among them says how many errors the
+                    compiler reports (error recovery: no follow-on errors).
                     They are compiled with ojay-x86_64; `// FLAGS: options`
                     lines among those give it more options (e.g. --target).
 tests/lsp/          tests/lsp/test_lsp.py: a client of ojay-lsp (the language server)
@@ -640,13 +642,16 @@ def main():
         src = os.path.join(err_dir, name)
         wants = []
         flags = []
+        count = None
         with open(src) as f:
             for line in f:
-                m = re.match(r"// (ERROR|FLAGS): (.*)", line)
+                m = re.match(r"// (ERROR|FLAGS|ERRORS): (.*)", line)
                 if not m:
                     break
                 if m.group(1) == "FLAGS":
                     flags += shlex.split(m.group(2))
+                elif m.group(1) == "ERRORS":
+                    count = int(m.group(2))
                 else:
                     wants.append(m.group(2).strip())
         if not wants:
@@ -659,6 +664,8 @@ def main():
             failures.append((name, "error", "compiled successfully but should have failed"))
         elif missing:
             failures.append((name, "error", f"stderr does not contain {missing[0]!r}:\n{err}"))
+        elif count is not None and err.count(": error:") != count:
+            failures.append((name, "error", f"{err.count(': error:')} errors reported, not {count}:\n{err}"))
         else:
             passed += 1
             if args.verbose:

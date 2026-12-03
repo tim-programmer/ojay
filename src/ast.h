@@ -290,6 +290,7 @@ struct ProcLit : Expr {
   bool no_call = false;     // #no_call: only a flag (Code_Procedure_Header.Flags.NO_CALL)
   bool entry_point = false; // #entry_point: without a body, a procedure that calls the program's main
   bool elsewhere = false;   // #elsewhere [lib] ["symbol"]: defined in another ojay object (foreign_lib / foreign_name)
+  bool has_errors = false;  // error recovery: a statement of its body failed to check (reported); it never runs
   std::string deprecated_note;
   Block* modify = nullptr;  // #modify { ... }: runs when a polymorphic procedure is instantiated
   std::string name;       // bound name, for diagnostics and symbol names
@@ -468,6 +469,7 @@ struct Decl : Stmt {
   bool is_baked = false;    // compile-time parameter `$N: int` / `$T: Type`
   bool auto_bake = false;   // `$$x: int`: baked into the instance when the argument is a constant
   bool is_global = false;
+  bool broken = false;      // the parser could not read it (its error is reported): its names are poisoned
   bool no_reset = false;    // `g: T #no_reset;`: what #run code leaves in the global is its initial value
   bool elsewhere = false;   // `g: T #elsewhere [lib] ["symbol"];`: a global defined outside the program
   Expr* elsewhere_lib = nullptr;   // the library (an identifier), if given

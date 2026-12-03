@@ -46,6 +46,7 @@ struct Symbol {
   int64_t align = 0;         // a variable's `#align N` (0: its type's alignment)
   int interp_slot = -1;  // #run interpreter: index of a local variable in its procedure's frame
   bool is_context = false;  // `context`: the Context the running procedure was given
+  bool poisoned = false;    // its declaration failed to check (the error is reported): uses are dropped silently
 };
 
 // A `using` in a scope: the members of a struct variable (or of the struct a

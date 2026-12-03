@@ -158,7 +158,7 @@ class Checker : public InterpHost {
       scope_ = sc;
       in_stallable_ = true;
       message_state_ = MessageState{};
-      check_directive_stmt(stmt);
+      attempt([&] { check_directive_stmt(stmt); }, [] {});
       in_stallable_ = false;
       intercepting_ = false;
       scope_ = global_;
@@ -202,7 +202,13 @@ class Checker : public InterpHost {
   std::vector<std::pair<Stmt*, Scope*>> stallable_;
   void prepare() {
     declare_program();
-    for (size_t i = 0; i < global_order_.size(); ++i) resolve(global_order_[i]);
+    for (size_t i = 0; i < global_order_.size(); ++i) {
+      Symbol* g = global_order_[i];
+      attempt([&] { resolve(g); }, [&] {
+        g->poisoned = true;
+        g->state = Symbol::State::Resolved;
+      });
+    }
     // Top-level #assert and #run, in order (#run,stallable: once the rest is
     // typechecked). Code a #run adds (add_build_string / add_build_file) is
     // compiled after it.
@@ -299,7 +305,7 @@ class Checker : public InterpHost {
       scope_ = sc;
       bool was = top_run_;
       top_run_ = d->name == "run";
-      check_directive_stmt(stmt);
+      attempt([&] { check_directive_stmt(stmt); }, [] {});
       top_run_ = was;
       if (!build_strings_.empty() && !in_stallable_) compile_build_strings(false);
     }
@@ -407,6 +413,50 @@ class Checker : public InterpHost {
   std::unordered_map<For*, MacroExpansion*> for_expansions_;  // a for over a value -> its expansion
   Symbol* context_sym_ = nullptr;   // `context`
   bool lazy_collect_ = false;       // collecting the Preload: declarations are not resolved eagerly
+  // Error recovery (an ErrorSink installed): the recovery points (each global
+  // declaration, top-level directive, struct layout, procedure body and
+  // statement) report an error and go on, unless they are inside a try of
+  // their own (no_recover_depth() > 0), whose catch must see the error (to try
+  // another overload, or to add a note such as "in the expansion of macro").
+  struct NoRecover {
+    explicit NoRecover(Checker&) { ++no_recover_depth(); }
+    ~NoRecover() { --no_recover_depth(); }
+  };
+  bool recovering() const { return error_sink() && no_recover_depth() == 0; }
+  // Runs f as a recovery point: an error is reported (a Poisoned one, from a
+  // declaration that failed before, is not), the checker's state is restored,
+  // and on_error runs. Without recovery, f just runs.
+  template <typename F, typename G>
+  bool attempt(F f, G on_error) {
+    if (!recovering()) {
+      f();
+      return true;
+    }
+    Context ctx = save();
+    bool in_run_operand = in_run_operand_;
+    try {
+      f();
+      return true;
+    } catch (const Poisoned&) {
+    } catch (const CompileError& e) {
+      error_sink()->report(e);
+    }
+    restore(ctx);
+    in_run_operand_ = in_run_operand;
+    on_error();
+    return false;
+  }
+  // A statement or declaration that failed: its names, poisoned in `sc`.
+  void poison_names(Decl* d, Scope* sc) {
+    for (auto& n : d->names) {
+      if (n.name.empty()) continue;
+      auto it = sc->syms.find(n.name);
+      Symbol* sym = it != sc->syms.end() ? it->second : declare(sc, n.name, SymKind::Var, n.loc);
+      if (!sym->owner && !sym->is_global) sym->owner = sc->proc;  // (a local of the procedure, not of an outer one)
+      sym->poisoned = true;
+      sym->state = Symbol::State::Resolved;
+    }
+  }
   int collect_unit_ = -1;           // the unit (prog_.modules) whose top level is being collected
   std::set<int> units_with_params_; // units whose #module_parameters were declared
   std::map<int, std::vector<Symbol*>> unit_params_;  // a unit's module parameters (constants)
@@ -484,9 +534,11 @@ class Checker : public InterpHost {
  public:
   // InterpHost: checks a procedure's body before #run executes it.
   void prepare_proc(ProcLit* p) override {
+    if (p->has_errors) throw Poisoned{};  // (its errors are reported: the #run is dropped)
     if (p->body_checked || !p->body) return;
     ComptimeMode mode(*this, !p->registered, p, false);
     check_proc_body(p);
+    if (p->has_errors) throw Poisoned{};
   }
   void prepare_type(Type* t) override { complete_type(t, SourceLoc{}); }
   Symbol* default_context() override { return prog_.default_context; }
@@ -546,6 +598,7 @@ class Checker : public InterpHost {
     // Each statement on its own: one that does not check leaves the rest checkable.
     auto attempt = [&](auto f) {
       try {
+        NoRecover no_recover(*this);  // (errors here are this try's, not a recovery point's)
         f();
       } catch (const CompileError&) {
         restore(start);
@@ -661,6 +714,7 @@ class Checker : public InterpHost {
   template <typename F>
   auto with_note(const std::string& note, F f) {
     try {
+      NoRecover no_recover(*this);  // (errors here are this try's, not a recovery point's)
       return f();
     } catch (const FinalError&) {
       throw;
@@ -685,7 +739,11 @@ class Checker : public InterpHost {
       fail(loc, "cannot use local variable '", name, "' of an enclosing procedure (Jai procedures do not capture)");
   }
 
-  Found find(const std::string& name, SourceLoc loc) { return find_from(scope_, name, loc); }
+  Found find(const std::string& name, SourceLoc loc) {
+    Found f = find_from(scope_, name, loc);
+    if ((f.sym && f.sym->poisoned) || (f.via && f.via->poisoned)) throw Poisoned{};
+    return f;
+  }
   Found find_from(Scope* start, const std::string& name, SourceLoc loc) {
     Found f;
     Scope* also = nullptr;
@@ -1673,6 +1731,7 @@ class Checker : public InterpHost {
       if (!id->sym || !id->sym->is_global) continue;
       Found f;
       try {
+        NoRecover no_recover(*this);  // (errors here are this try's, not a recovery point's)
         f = find_from(scope_, id->name, id->loc);
       } catch (const CompileError&) {
         continue;
@@ -1792,9 +1851,19 @@ class Checker : public InterpHost {
   size_t structs_done_ = 0, pending_done_ = 0;
   void finish_checking() {
     while (structs_done_ < all_structs_.size() || pending_done_ < pending_.size()) {
-      for (; structs_done_ < all_structs_.size(); ++structs_done_) complete_type(all_structs_[structs_done_], SourceLoc{});
-      for (; pending_done_ < pending_.size(); ++pending_done_) check_proc_body(pending_[pending_done_]);
+      for (; structs_done_ < all_structs_.size(); ++structs_done_) complete_struct_recovering(all_structs_[structs_done_]);
+      for (; pending_done_ < pending_.size(); ++pending_done_) {
+        ProcLit* p = pending_[pending_done_];
+        attempt([&] { check_proc_body(p); }, [&] { p->has_errors = true; });
+      }
     }
+  }
+  // A struct whose layout fails is poisoned: laid out as empty, and its uses are dropped.
+  void complete_struct_recovering(Type* t) {
+    attempt([&] { complete_type(t, SourceLoc{}); }, [&] {
+      t->poisoned = true;
+      t->layout_state = Type::LayoutState::Done;
+    });
   }
 
   // ------------------------------------------------------------------ the message loop (#run,stallable)
@@ -1925,11 +1994,11 @@ class Checker : public InterpHost {
     macros_.clear();
     for (bool progress = true; progress;) {
       progress = false;
-      for (; structs_done_ < all_structs_.size(); ++structs_done_) complete_type(all_structs_[structs_done_], SourceLoc{});
+      for (; structs_done_ < all_structs_.size(); ++structs_done_) complete_struct_recovering(all_structs_[structs_done_]);
       for (size_t i = pending_done_; i < pending_.size(); ++i) {
         ProcLit* p = pending_[i];
         if (p->body_checked || !body_ready(p)) continue;
-        check_proc_body(p);
+        attempt([&] { check_proc_body(p); }, [&] { p->has_errors = true; });
         progress = true;
       }
     }
@@ -2249,6 +2318,12 @@ class Checker : public InterpHost {
   // ------------------------------------------------------------------ symbol resolution
 
   void resolve(Symbol* s) {
+    if (s->poisoned) throw Poisoned{};
+    if (s->decl && s->decl->broken) {  // the parser's error is reported
+      s->poisoned = true;
+      s->state = Symbol::State::Resolved;
+      throw Poisoned{};
+    }
     // Anything from the Preload brings in the context machinery.
     if (s->scope == preload_ && !context_ready_) ensure_context_support();
     if (s->state == Symbol::State::Resolved) return;
@@ -2266,6 +2341,7 @@ class Checker : public InterpHost {
     defer_depth_ = 0;
     if (s->is_global) macros_.clear();
     try {
+      NoRecover no_recover(*this);  // (errors here are this try's, not a recovery point's)
       if (s->decl->is_const) resolve_const(s);
       else resolve_global_var(s);
     } catch (...) {
@@ -2741,6 +2817,7 @@ class Checker : public InterpHost {
   }
 
   void complete_type(Type* t, SourceLoc loc) {
+    if (t->poisoned) throw Poisoned{};
     switch (t->kind) {
       case TypeKind::Struct: {
         if (t->layout_state == Type::LayoutState::Done) return;
@@ -2752,8 +2829,25 @@ class Checker : public InterpHost {
         if (t->layout_state == Type::LayoutState::InProgress)
           fail(loc, "struct '", t->name, "' contains itself by value (use a pointer)");
         t->layout_state = Type::LayoutState::InProgress;
+        // A layout that fails is tried again when the error is caught (another
+        // overload, ...); when it is reported (recovering), the struct is poisoned.
+        struct ResetOnError {
+          Checker& c;
+          Type* t;
+          int unwinding = std::uncaught_exceptions();
+          ~ResetOnError() {
+            if (std::uncaught_exceptions() <= unwinding || t->layout_state != Type::LayoutState::InProgress) return;
+            if (c.recovering()) {
+              t->poisoned = true;
+              t->layout_state = Type::LayoutState::Done;
+            } else {
+              t->layout_state = Type::LayoutState::None;
+            }
+          }
+        } reset_on_error{*this, t};
         if (poly_struct_types_.count(t)) {  // an instance of a polymorphic struct: say which one
           try {
+            NoRecover no_recover(*this);  // (errors here are this try's, not a recovery point's)
             complete_struct(t);
           } catch (const CompileError& e) {
             throw CompileError(e.loc, cat(e.what(), "\n    in ", t->name, ", used at ", sm_.describe(loc)));
@@ -2946,18 +3040,26 @@ class Checker : public InterpHost {
     if (p->body_checked) return;
     p->body_checked = true;
     auto inst = poly_instances_.find(p);
+    struct MarkOnError {  // a body whose check stopped at an error never runs (#run)
+      ProcLit* p;
+      int unwinding = std::uncaught_exceptions();
+      ~MarkOnError() {
+        if (std::uncaught_exceptions() > unwinding) p->has_errors = true;
+      }
+    } mark_on_error{p};
     if (inst == poly_instances_.end()) {
       check_proc_body_inner(p);
-      checked_bodies_.push_back(p);
+      if (!p->has_errors) checked_bodies_.push_back(p);  // (typechecked: for message loops)
       return;
     }
     try {
+      NoRecover no_recover(*this);  // (errors here are this try's, not a recovery point's)
       check_proc_body_inner(p);
     } catch (const CompileError& e) {
       throw CompileError(e.loc, cat(e.what(), "\n    in polymorphic procedure '", p->name, "' with ",
                                     inst->second.desc, ", first called at ", sm_.describe(inst->second.use)));
     }
-    checked_bodies_.push_back(p);
+    if (!p->has_errors) checked_bodies_.push_back(p);
   }
 
   void check_proc_body_inner(ProcLit* p) {
@@ -3090,7 +3192,17 @@ class Checker : public InterpHost {
     Scope* saved = scope_;
     if (make_scope) scope_ = new_scope(scope_, proc_);
     b->scope = scope_;
-    for (Stmt* s : b->stmts) check_stmt(s);
+    for (Stmt* s : b->stmts) {
+      if (s->kind == NK::Decl && static_cast<Decl*>(s)->broken) {  // (the parser's error is reported)
+        poison_names(static_cast<Decl*>(s), scope_);
+        continue;
+      }
+      Scope* here = scope_;
+      attempt([&] { check_stmt(s); }, [&] {
+        if (s->kind == NK::Decl) poison_names(static_cast<Decl*>(s), here);
+        if (proc_) proc_->has_errors = true;  // (restored: the procedure the statement is in)
+      });
+    }
     scope_ = saved;
   }
 
@@ -3576,6 +3688,7 @@ class Checker : public InterpHost {
       bool fits = false;
       Context ctx = save();
       try {
+        NoRecover no_recover(*this);  // (errors here are this try's, not a recovery point's)
         fits = pick_overload(probe, cands, "for_expansion", /*builtin_fallback=*/true) != nullptr;
       } catch (const CompileError&) {
       }
@@ -4748,6 +4861,7 @@ class Checker : public InterpHost {
     if (id->poly && !id->sym && !find(id->name, id->loc).sym)
       fail(id->loc, "'$", id->name, "' can only appear in the parameter types of a procedure");
     Symbol* s = id->sym ? id->sym : lookup(id->name, id->loc);
+    if (s->poisoned) throw Poisoned{};
     if (!id->sym && s->overloads.size() > 1) {  // a procedure value: the overload with the expected type
       Symbol* pick = nullptr;
       for (Symbol* o : s->overloads) {
@@ -6530,6 +6644,7 @@ class Checker : public InterpHost {
     poly_instances_[p] = PolyInstance{tmpl, bindings_desc(b), use, false, baked};
     poly_procs_[key] = s;  // before the signature: it may mention the procedure itself
     try {
+      NoRecover no_recover(*this);  // (errors here are this try's, not a recovery point's)
       with_bindings(tmpl->scope, b, [&] {
         define_proc(p, /*for_codegen=*/false);
         return 0;
@@ -7329,6 +7444,7 @@ class Checker : public InterpHost {
           result_hint_ = hint;  // for `-> $R`
           Symbol* pick = nullptr;
           try {
+            NoRecover no_recover(*this);  // (errors here are this try's, not a recovery point's)
             pick = pick_overload(c, cands, id->name, fallback != Builtin::None);
           } catch (...) {
             result_hint_ = saved_hint;
@@ -7539,6 +7655,7 @@ class Checker : public InterpHost {
         } else {
           Context ctx = save();
           try {
+            NoRecover no_recover(*this);  // (errors here are this try's, not a recovery point's)
             instance[s] = poly_for_call(c, s, k);
           } catch (const CompileError& e) {
             restore(ctx);
@@ -7663,6 +7780,7 @@ class Checker : public InterpHost {
           }
           Context ctx = save();
           try {
+            NoRecover no_recover(*this);  // (errors here are this try's, not a recovery point's)
             Symbol* inst = instantiate_proc(s, infer_poly(s, m, loc), loc);
             int cost = 0;
             for (size_t i = 0; i < m.params.size() && cost >= 0; ++i) {

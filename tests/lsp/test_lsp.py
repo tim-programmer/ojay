@@ -213,6 +213,24 @@ def main():
     c.change(MAIN, text, 3)
     check(c.wait_diagnostics(MAIN) == [], "the error goes away once fixed")
 
+    # ---- several errors at once (error recovery); uses of what failed make no errors of their own
+    several = text.replace("total := add(p.x, LIMIT);", "total := add(p.x, \"ten\");\n    more := total * 2;\n"
+                                                         "    bad: int = \"x\";\n    print(\"% %\", bad, more);")
+    several = several.replace("return a + b;", "return a + missing_name;")
+    c.change(MAIN, several)
+    diags = c.wait_diagnostics(MAIN)
+    msgs = sorted(d["message"] for d in diags)
+    check(len(diags) == 3 and any("missing_name" in m for m in msgs) and
+          sum("string" in m for m in msgs) == 2, f"several errors at once: {msgs!r}")
+    # A syntax error: only syntax errors are shown; hover still works elsewhere.
+    c.change(MAIN, several.replace("helper();", "helper(;"))
+    diags = c.wait_diagnostics(MAIN)
+    check(len(diags) == 1 and "expected" in diags[0]["message"], f"a syntax error hides the others: {diags!r}")
+    h = hover_text(c.at("textDocument/hover", MAIN, *position(MAIN, "LIMIT :: 10", 0)))
+    check("LIMIT :: 10" in h, f"hover with a syntax error elsewhere: {h!r}")
+    c.change(MAIN, text)
+    check(c.wait_diagnostics(MAIN) == [], "the errors go away")
+
     # ---- an error in a #loaded file is shown on that file; a parse error
     with open(PART) as f:
         part = f.read()

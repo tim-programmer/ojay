@@ -407,29 +407,35 @@ class Compilation {
   }
 
   // The whole compilation; returns the exit status (errors are printed).
+  // Errors are collected (error recovery: ErrorSink) and printed at the end;
+  // after a syntax error the compiler stops before checking (an editor's
+  // check goes on, for the names it resolves, but shows the syntax errors only).
   int run(const std::function<void(Loader&)>& load_program) {
+    SinkScope scope(&sink_);
     try {
       load(load_program);
+      if (sink_.parse_errors && !g_editor) return report_errors(nullptr);
       sema_->run();
     } catch (const CompileError& e) {
-      print_warnings_now();
-      print_error(sh_.sm, e);
-      print_note();
-      return 1;
+      return report_errors(&e);
+    } catch (const Poisoned&) {  // (its error is among the reported ones)
+      return report_errors(nullptr);
     }
+    if (!sink_.errors.empty()) return report_errors(nullptr);
     print_warnings_now();
     return backend();
   }
   // The rest of a compilation whose messages were intercepted.
   int finish() {
+    SinkScope scope(&sink_);
     try {
       sema_->finish();
     } catch (const CompileError& e) {
-      print_warnings_now();
-      print_error(sh_.sm, e);
-      print_note();
-      return 1;
+      return report_errors(&e);
+    } catch (const Poisoned&) {
+      return report_errors(nullptr);
     }
+    if (!sink_.errors.empty()) return report_errors(nullptr);
     print_warnings_now();
     return backend();
   }
@@ -447,6 +453,34 @@ class Compilation {
   SemaOptions so_;
   std::unique_ptr<SemaSession> sema_;
   bool llvm_failed_ = false, built_ = false, written_ = false, write_ok_ = true;
+
+  ErrorSink sink_;  // the errors found so far (error recovery)
+  using SinkScope = ErrorSinkScope;
+  // There is no code for a program with errors: the compilation stops (from a
+  // message loop waiting for the code: its #run stops), with the errors found.
+  static constexpr const char* kStop = "\x01stop: the program has errors";
+  [[noreturn]] void stop_for_errors() { throw CompileError(SourceLoc{}, kStop); }
+  int report_errors(const CompileError* last) {
+    if (last && std::string(last->what()).rfind(kStop, 0) == 0) last = nullptr;  // (not an error of its own)
+    print_warnings_now();
+    bool syntax_only = g_editor && sink_.parse_errors > 0;
+    size_t n = syntax_only ? sink_.parse_errors : sink_.errors.size();
+    std::vector<const CompileError*> order;  // by file (as loaded) and position
+    for (size_t i = 0; i < n; ++i) order.push_back(&sink_.errors[i]);
+    std::stable_sort(order.begin(), order.end(), [](const CompileError* a, const CompileError* b) {
+      return std::tie(a->loc.file, a->loc.line, a->loc.col) < std::tie(b->loc.file, b->loc.line, b->loc.col);
+    });
+    for (const CompileError* e : order) print_error(sh_.sm, *e);
+    if (last && !syntax_only) {
+      bool again = false;
+      for (auto& e : sink_.errors)
+        again |= e.loc.file == last->loc.file && e.loc.line == last->loc.line && e.loc.col == last->loc.col &&
+                 std::string(e.what()) == last->what();
+      if (!again) print_error(sh_.sm, *last);
+    }
+    print_note();
+    return 1;
+  }
 
   // Errors LLVM reports while emitting code (e.g. a bad #asm instruction) fail the compilation.
   struct DiagHandler : llvm::DiagnosticHandler {
@@ -484,6 +518,7 @@ class Compilation {
   // frontend, or earlier, from a message loop that waits for the phases
   // after typechecking.
   void build() {  // (throws CompileError)
+    if (!sink_.errors.empty()) stop_for_errors();  // (a message loop asking for the code)
     built_ = true;
     if (g_editor) return;  // an editor's check: no code
     CodegenOptions copts;
@@ -514,6 +549,7 @@ class Compilation {
     mpm.run(*mod_, mam);
   }
   bool write() {  // whether the output file was written
+    if (!sink_.errors.empty()) stop_for_errors();
     written_ = true;
     if (g_editor) return true;  // an editor's check: nothing is written
     std::error_code ec;
@@ -583,6 +619,7 @@ class Workspaces : public WorkspaceHost {
   std::string add_string(int64_t w, const std::string& text, SourceLoc at) override {
     Entry* e = find(w);
     if (e && e->session && !e->compiled) {
+      ErrorSinkScope no_recovery(nullptr);  // (an intercepted workspace's errors stop its interceptor)
       e->session->sema().add_build_string(text, at);
       return "";
     }
@@ -592,6 +629,7 @@ class Workspaces : public WorkspaceHost {
     if (!file_exists(path)) return "add_build_file: cannot open file '" + path + "'";
     Entry* e = find(w);
     if (e && e->session && !e->compiled) {
+      ErrorSinkScope no_recovery(nullptr);
       e->session->sema().add_build_file(path, at);
       return "";
     }
@@ -632,6 +670,7 @@ class Workspaces : public WorkspaceHost {
   CompilerMessage next_message(int64_t w, SourceLoc loc) override {
     Entry* e = find(w);
     if (!e || !e->intercepted) fail(loc, "compiler_wait_for_message: workspace ", w, " is not intercepted");
+    ErrorSinkScope no_recovery(nullptr);  // (an intercepted workspace's errors stop its interceptor)
     if (!e->session) {
       e->session = make(w);
       std::vector<std::pair<bool, std::string>> sources = std::move(e->sources);

@@ -5,7 +5,11 @@
 #include <deque>
 #include <sstream>
 #include <stdexcept>
+#include <set>
 #include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
 
 namespace ojay {
 
@@ -68,5 +72,46 @@ template <typename... Args>
 [[noreturn]] void fail(SourceLoc loc, Args&&... args) {
   throw CompileError(loc, cat(std::forward<Args>(args)...));
 }
+
+// Error recovery: while an ErrorSink is installed (error_sink()), the parser
+// and the checker report an error here and go on with the next statement or
+// declaration, instead of stopping at the first. The same error (place and
+// text) is kept once.
+struct ErrorSink {
+  std::vector<CompileError> errors;
+  size_t parse_errors = 0;  // how many of them the parser reported
+  std::set<std::pair<std::tuple<uint32_t, uint32_t, uint32_t>, std::string>> seen;
+  static constexpr size_t kLimit = 100;  // after so many, the next one stops the compilation
+  void report(const CompileError& e, bool from_parser = false) {
+    // (The first line: an error in a macro or a polymorphic procedure is one, wherever it is expanded.)
+    std::string first = e.what();
+    first = first.substr(0, first.find('\n'));
+    if (!seen.insert({{e.loc.file, e.loc.line, e.loc.col}, first}).second) return;
+    if (errors.size() >= kLimit) throw CompileError(SourceLoc{}, "too many errors; stopping");
+    errors.push_back(e);
+    if (from_parser) ++parse_errors;
+  }
+};
+inline ErrorSink*& error_sink() {
+  static ErrorSink* sink = nullptr;
+  return sink;
+}
+// Installs `s` (null: no recovery) for a scope.
+struct ErrorSinkScope {
+  ErrorSink* prev;
+  explicit ErrorSinkScope(ErrorSink* s) : prev(error_sink()) { error_sink() = s; }
+  ~ErrorSinkScope() { error_sink() = prev; }
+};
+// Inside a try whose catch must see the errors (anywhere: every checker
+// shares it), there is no recovery.
+inline int& no_recover_depth() {
+  static int depth = 0;
+  return depth;
+}
+
+// Thrown when code uses a declaration that failed to check (its error is
+// already reported): the statement using it is dropped without an error of
+// its own. Only the recovery points catch it.
+struct Poisoned {};
 
 }  // namespace ojay
