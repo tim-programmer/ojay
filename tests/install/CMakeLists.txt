@@ -16,7 +16,8 @@ foreach(f "${OJAY_LIB}/boards/mcxn947-flash.ld" "${OJAY_LIB}/rtos/ojay_rtos.h"
           "${OJAY_LIB}/rtos/zephyr/zephyr/module.yml" "${OJAY_TOOLS}/run_mcxn947.py" "${OJAY_TOOLS}/mcxn947.cfg"
           "${OJAY_TOOLS}/c2jai.py" "${OJAY_TOOLS}/gen_modules.py"
           "${OJAY_MODULES}/Dynamic_Library.jai" "${OJAY_MODULES}/SDL3/module.jai"
-          "${OJAY_MODULES}/GL/module.jai" "${OJAY_MODULES}/Vulkan/module.jai")
+          "${OJAY_MODULES}/GL/module.jai" "${OJAY_MODULES}/Vulkan/module.jai"
+          "${OJAY_PREFIX}/share/doc/ojay/README.md" "${OJAY_PREFIX}/share/doc/ojay/docs/building.md")
   if(NOT EXISTS "${f}")
     message(FATAL_ERROR "missing from the install: ${f}")
   endif()

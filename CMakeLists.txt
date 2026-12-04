@@ -227,7 +227,7 @@ endif()
 #                                 rtos/ (RTOS glue, the Zephyr module), cmake/ojay.cmake
 #   lib/cmake/ojay/               find_package(ojay)
 #   share/ojay/tools/             board runners, regs2jai.py
-#   share/doc/ojay/               README.md, LICENSE.md
+#   share/doc/ojay/               README.md, LICENSE.md, docs/
 
 install(TARGETS ojay-x86_64 ojay-arm32 ojay-riscv ojay-lsp RUNTIME DESTINATION bin)
 install(FILES ${OJAY_RUNTIME_LIBS} DESTINATION lib/ojay)
@@ -242,3 +242,4 @@ list(TRANSFORM OJAY_TOOL_FILES PREPEND tools/)
 install(PROGRAMS ${OJAY_TOOL_SCRIPTS} DESTINATION share/ojay/tools)
 install(FILES ${OJAY_TOOL_FILES} DESTINATION share/ojay/tools)
 install(FILES README.md LICENSE.md DESTINATION share/doc/ojay)
+install(DIRECTORY docs DESTINATION share/doc/ojay)

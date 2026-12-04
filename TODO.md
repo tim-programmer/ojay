@@ -1,6 +1,6 @@
 # TODO
 
-What is implemented is documented in `README.md`; this file lists only what is not done yet.
+What is implemented is documented in `README.md` and `docs/`; this file lists only what is not done yet.
 
 ## Language server (`ojay-lsp`)
 
