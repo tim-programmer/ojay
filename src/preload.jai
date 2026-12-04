@@ -97,8 +97,8 @@ Temporary_Storage :: struct {
 }
 
 Context :: struct {
-    allocator: Allocator;
-    logger: Logger;
+    allocator: Allocator = .{default_allocator_proc, null};
+    logger: Logger = __default_logger;
     logger_data: *void;
     log_source_identifier: string;
     log_section: *Log_Section;  // the section of log messages that give none
@@ -243,8 +243,8 @@ __reset_temporary_storage :: (ts: *Temporary_Storage) {
     ts.last = null;
 }
 
-// Frees all of a Temporary_Storage's pages (a thread's, when it ends).
-__free_temporary_storage :: (ts: *Temporary_Storage) {
+// Frees all of a Temporary_Storage's pages (a thread's, or a #Context's, when it ends).
+__free_temporary_storage :: (ts: *Temporary_Storage) #no_context {
     while ts.page {
         next := ts.page.next;
         __ojay_raw_free(ts.page);

@@ -229,6 +229,13 @@ strftime      :: (buffer: *u8, size: size_t, format: *u8, t: *tm) -> size_t #for
 __errno_location :: () -> *s32 #foreign libc;
 strerror         :: (error: s32) -> *u8 #foreign libc;
 
+// ------------------------------------------------------------------ dynamic linker
+
+dlopen  :: (filename: *u8, flags: s32) -> *void #foreign libc;
+dlsym   :: (handle: *void, symbol: *u8) -> *void #foreign libc;
+dlclose :: (handle: *void) -> s32 #foreign libc;
+dlerror :: () -> *u8 #foreign libc;
+
 // The calling thread's errno.
 errno :: () -> s32 { return __errno_location().*; }
 set_errno :: (value: s32) { __errno_location().* = value; }
@@ -402,3 +409,13 @@ ENOTEMPTY :: 39;
 ELOOP     :: 40;
 EWOULDBLOCK :: 11;
 ETIMEDOUT :: 110;
+
+RTLD_LOCAL    :: 0x0;
+RTLD_LAZY     :: 0x1;
+RTLD_NOW      :: 0x2;
+RTLD_NOLOAD   :: 0x4;
+RTLD_DEEPBIND :: 0x8;
+RTLD_GLOBAL   :: 0x100;
+RTLD_NODELETE :: 0x1000;
+RTLD_DEFAULT  :: cast(*void) 0;
+RTLD_NEXT     :: cast(*void) 0xFFFF_FFFF_FFFF_FFFF;

@@ -74,10 +74,14 @@ EditorSymbol symbol_from(const json::Object& o) {
 }
 
 json::Value name_json(const EditorName& n) {
-  json::Array params;
-  for (auto& p : n.params) params.push_back(p);
-  json::Object o{{"n", n.name}, {"d", n.detail}, {"k", n.kind}, {"t", n.type}, {"at", loc_json(n.at)}};
-  if (n.is_proc) o["p"] = std::move(params);
+  json::Object o{{"n", n.name}, {"d", n.detail}, {"k", n.kind}};
+  if (n.type >= 0) o["t"] = n.type;
+  if (!n.at.file.empty()) o["at"] = loc_json(n.at);
+  if (n.is_proc) {
+    json::Array params;
+    for (auto& p : n.params) params.push_back(p);
+    o["p"] = std::move(params);
+  }
   return o;
 }
 EditorName name_from(const json::Object& o) {
@@ -1011,7 +1015,7 @@ class Server {
         "char", "string", "file", "filepath", "line", "location", "caller_location", "caller_code", "compile_time",
         "procedure_name", "procedure_of_call", "exists", "this", "type", "bake_arguments", "bake_constants",
         "foreign", "c_call", "system_library", "library", "program_export", "elsewhere", "no_context", "compiler",
-        "scope_file", "scope_export", "scope_module", "align", "place", "as", "add_context", "no_padding", "no_reset",
+        "scope_file", "scope_export", "scope_module", "align", "place", "as", "add_context", "Context", "no_padding", "no_reset",
         "entry_point", "no_call", "must", "deprecated", "no_abc", "symmetric", "asm", "module_parameters"};
     return d;
   }

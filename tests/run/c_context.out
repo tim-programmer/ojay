@@ -1,0 +1,5 @@
+ct=783
+exported n=3 tag=777 val=30
+exported n=5 tag=777 val=50
+fn n=8 tag=42
+results=807 827 50

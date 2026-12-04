@@ -173,8 +173,22 @@ foreach(f ${OJAY_SUPPORT_FILES})
   list(APPEND OJAY_SUPPORT_OUTPUTS ${out})
 endforeach()
 
-# The development tools (board runners, regs2jai.py), in share/ojay/tools.
-set(OJAY_TOOL_SCRIPTS run_mcxn947.py run_esp32c6.py run_mps2.py regs2jai.py)
+# On-disk Jai modules shipped with ojay (SDL3, GL, Vulkan, Dynamic_Library, ...),
+# copied into lib/ojay/modules/ so compilers and ojay-lsp find them automatically.
+file(GLOB_RECURSE OJAY_MODULE_FILES CONFIGURE_DEPENDS RELATIVE ${CMAKE_SOURCE_DIR}/modules
+  ${CMAKE_SOURCE_DIR}/modules/*)
+foreach(f ${OJAY_MODULE_FILES})
+  set(out ${OJAY_RUNTIME_DIR}/modules/${f})
+  get_filename_component(out_dir ${out} DIRECTORY)
+  add_custom_command(OUTPUT ${out}
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${out_dir}
+    COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_SOURCE_DIR}/modules/${f} ${out}
+    DEPENDS ${CMAKE_SOURCE_DIR}/modules/${f} VERBATIM)
+  list(APPEND OJAY_SUPPORT_OUTPUTS ${out})
+endforeach()
+
+# The development tools (board runners, regs2jai.py, c2jai.py), in share/ojay/tools.
+set(OJAY_TOOL_SCRIPTS run_mcxn947.py run_esp32c6.py run_mps2.py regs2jai.py c2jai.py gen_modules.py)
 set(OJAY_TOOL_FILES mcxn947.cfg)
 foreach(f ${OJAY_TOOL_SCRIPTS} ${OJAY_TOOL_FILES})
   set(out ${CMAKE_BINARY_DIR}/share/ojay/tools/${f})
@@ -219,6 +233,7 @@ install(TARGETS ojay-x86_64 ojay-arm32 ojay-riscv ojay-lsp RUNTIME DESTINATION b
 install(FILES ${OJAY_RUNTIME_LIBS} DESTINATION lib/ojay)
 install(FILES ${OJAY_BOARD_SCRIPTS} DESTINATION lib/ojay/boards)
 install(DIRECTORY runtime/rtos runtime/cmake DESTINATION lib/ojay)
+install(DIRECTORY modules DESTINATION lib/ojay)
 install(FILES ${OJAY_RUNTIME_DIR}/cmake/version.cmake DESTINATION lib/ojay/cmake)
 install(FILES ${OJAY_PACKAGE_DIR}/ojayConfig.cmake ${OJAY_PACKAGE_DIR}/ojayConfigVersion.cmake
   DESTINATION lib/cmake/ojay)

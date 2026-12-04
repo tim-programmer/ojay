@@ -1,0 +1,12 @@
+macros: 4660 -7 5 25 c2jai-ok
+enum: 1 -1
+point: 13 24
+pkt int: 1366
+pkt anon: 398
+apply: 111
+var: 10
+vfn: 60
+opaque: 4242
+global before: 100
+global after: 123
+global set: 500

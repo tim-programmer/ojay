@@ -487,6 +487,7 @@ struct Decl : Stmt {
   // sema
   std::vector<Symbol*> syms;
   Type* declared_type = nullptr;
+  std::vector<Stmt*> extra_stmts;  // `#Context` local: stack Temporary_Storage setup and defer cleanup
   explicit Decl(SourceLoc l) : Stmt(NK::Decl, l) {}
 };
 

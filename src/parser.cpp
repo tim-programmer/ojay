@@ -1364,7 +1364,7 @@ class Parser {
       return lit;
     }
     if (d == "type") return parse_type_directive(loc);
-    if (d == "this") return ast_.make<DirectiveExpr>(loc, "this", nullptr);
+    if (d == "this" || d == "Context") return ast_.make<DirectiveExpr>(loc, d, nullptr);
     if (d == "system_library" || d == "library") {
       skip_directive_modifiers();
       std::string n = expect(Tok::String, "library name").text;
@@ -1470,9 +1470,9 @@ class Parser {
           advance();
           return parse_type_directive(loc);
         }
-        if (cur().text == "this") {
-          advance();
-          return ast_.make<DirectiveExpr>(loc, "this", nullptr);
+        if (cur().text == "this" || cur().text == "Context") {
+          std::string name = advance().text;
+          return ast_.make<DirectiveExpr>(loc, std::move(name), nullptr);
         }
         fail(loc, "unexpected directive '#", cur().text, "' in type");
       case Tok::Dollar: {
@@ -1538,9 +1538,10 @@ class Parser {
       }
       if (at(Tok::DotDot)) {
         if (pt->vararg >= 0) fail(cur().loc, "a procedure type can have only one variadic parameter");
-        advance();
+        SourceLoc vloc = advance().loc;
         pt->vararg = (int)pt->params.size();
-        pt->params.push_back(ast_.make<ArrType>(cur().loc, ArrayKind::View, nullptr, parse_type()));
+        Expr* elem = (at(Tok::RParen) || at(Tok::Comma)) ? ast_.make<Ident>(vloc, "Any") : parse_type();
+        pt->params.push_back(ast_.make<ArrType>(vloc, ArrayKind::View, nullptr, elem));
       } else {
         pt->params.push_back(parse_type());
       }
@@ -1564,8 +1565,10 @@ class Parser {
       }
     }
     while (at(Tok::Directive)) {
-      if (cur().text == "c_call") pt->c_call = true;
-      else if (!is_ignored_proc_directive(cur().text)) break;
+      if (cur().text == "c_call") {
+        if (pt->c_call) break;  // a second #c_call belongs to an enclosing procedure type
+        pt->c_call = true;
+      } else if (!is_ignored_proc_directive(cur().text)) break;
       advance();
     }
     return pt;
@@ -1585,8 +1588,9 @@ class Parser {
   }
 
   // In `-> (...)`, distinguishes a parenthesized return list from a procedure type
-  // being returned: `-> (int) -> int` is a proc type.
+  // being returned: `-> (int) -> int`, `-> ()`, `-> (...) #c_call #c_call/#foreign`.
   bool looks_like_proc_type_return() const {
+    if (peek(1).kind == Tok::RParen) return true;  // `-> ()` is always a proc type (return lists are non-empty)
     size_t i = 0;
     int depth = 0;
     for (;; ++i) {
@@ -1595,7 +1599,13 @@ class Parser {
       if (k == Tok::LParen) ++depth;
       else if (k == Tok::RParen && --depth == 0) break;
     }
-    return peek(i + 1).kind == Tok::Arrow;
+    const Token& after = peek(i + 1);
+    if (after.kind == Tok::Arrow) return true;
+    if (after.kind == Tok::Directive && after.text == "c_call") {
+      const Token& next = peek(i + 2);
+      return next.kind == Tok::Directive && (next.text == "c_call" || next.text == "foreign");
+    }
+    return false;
   }
 
   ProcLit* parse_proc_lit() {

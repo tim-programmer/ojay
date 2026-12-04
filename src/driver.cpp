@@ -19,6 +19,8 @@
 #include <llvm/Target/TargetOptions.h>
 #include <llvm/TargetParser/Triple.h>
 
+#include <cctype>
+#include <cstdlib>
 #include <fstream>
 #include <functional>
 #include <iostream>
@@ -76,6 +78,7 @@ struct Options {
   std::string abi;  // --abi: the target ABI name (RISC-V: ilp32, ilp32f, ilp32d, ...)
   bool pic = false;
   std::vector<std::string> import_dirs;
+  std::vector<std::string> sys_module_dirs;  // <prefix>/lib/ojay/modules (and $OJAY_MODULES_DIR)
   bool bounds_checks = true;
   std::string os;  // --os: an RTOS on a bare-metal target ("FREERTOS", "ZEPHYR"); empty: from the triple
 };
@@ -128,6 +131,30 @@ std::string absolute_path(const std::string& path) {
   return std::string(abs);
 }
 
+// Default on-disk module directories: $OJAY_MODULES_DIR (colon-separated) and
+// <prefix>/lib/ojay/modules next to the running compiler / ojay-lsp binary.
+std::vector<std::string> default_sys_module_dirs(const char* argv0) {
+  std::vector<std::string> out;
+  auto add = [&](const std::string& p) {
+    if (p.empty() || !llvm::sys::fs::is_directory(p)) return;
+    std::string abs = absolute_path(p);
+    if (std::find(out.begin(), out.end(), abs) == out.end()) out.push_back(std::move(abs));
+  };
+  if (const char* env = std::getenv("OJAY_MODULES_DIR"); env && *env) {
+    std::stringstream ss(env);
+    std::string part;
+    while (std::getline(ss, part, ':')) add(part);
+  }
+  std::string exe = llvm::sys::fs::getMainExecutable(argv0 ? argv0 : "", reinterpret_cast<void*>(&driver_main));
+  if (!exe.empty()) {
+    llvm::SmallString<256> dir(llvm::sys::path::parent_path(exe));  // <prefix>/bin
+    llvm::sys::path::remove_filename(dir);                          // <prefix>
+    llvm::sys::path::append(dir, "lib", "ojay", "modules");
+    add(std::string(dir));
+  }
+  return out;
+}
+
 bool read_file(const std::string& path, std::string& out) {
   if (g_editor && g_editor->overlays) {
     auto it = g_editor->overlays->find(absolute_path(path));
@@ -173,8 +200,9 @@ void print_warnings(const SourceManager& sm, const Program& prog) {
 // #loads belong to it.
 class Loader {
  public:
-  Loader(AstContext& ast, SourceManager& sm, Program& prog, const std::vector<std::string>& import_dirs)
-      : ast_(ast), sm_(sm), prog_(prog), import_dirs_(import_dirs) {}
+  Loader(AstContext& ast, SourceManager& sm, Program& prog, const std::vector<std::string>& import_dirs,
+         const std::vector<std::string>& sys_module_dirs)
+      : ast_(ast), sm_(sm), prog_(prog), import_dirs_(import_dirs), sys_module_dirs_(sys_module_dirs) {}
 
   void load_main(const std::string& path) {
     prog_.modules.push_back({"", ModuleUnit::Kind::Main, {}});
@@ -228,6 +256,7 @@ class Loader {
   SourceManager& sm_;
   Program& prog_;
   const std::vector<std::string>& import_dirs_;
+  const std::vector<std::string>& sys_module_dirs_;
   std::set<std::string> loaded_;
   std::map<std::string, int> modules_;  // module name (and its arguments, for an instance) -> unit index
   std::set<int> instance_units_;        // units that are instances with arguments: their files are loaded again
@@ -343,7 +372,7 @@ class Loader {
       add_unit(ModuleUnit::Kind::Builtin);
       return unit;
     }
-    // Modules written in Jai that come with the compiler.
+    // Modules written in Jai that come embedded in the compiler.
     if (const char* src = embedded_module_source(name)) {
       if (name == "Thread") prog_.uses_threads = true;
       add_unit(ModuleUnit::Kind::File);
@@ -355,8 +384,19 @@ class Loader {
       tl.insert(tl.end(), stmts.begin(), stmts.end());
       return unit;
     }
-    fail(loc, "module \"", name, "\" not found (searched ", dirs.size(), " director",
-         dirs.size() == 1 ? "y" : "ies", "; use -I to add more)");
+    // On-disk modules shipped with ojay (<prefix>/lib/ojay/modules, $OJAY_MODULES_DIR).
+    for (const std::string& d : sys_module_dirs_) {
+      std::string a = d + "/" + name + ".jai";
+      std::string b = d + "/" + name + "/module.jai";
+      std::string found = file_exists(a) ? a : file_exists(b) ? b : "";
+      if (found.empty()) continue;
+      add_unit(ModuleUnit::Kind::File);
+      load_file(found, loc, unit);
+      return unit;
+    }
+    size_t searched = dirs.size() + sys_module_dirs_.size();
+    fail(loc, "module \"", name, "\" not found (searched ", searched, " director",
+         searched == 1 ? "y" : "ies", "; use -I to add more)");
   }
 };
 
@@ -751,7 +791,7 @@ void Compilation::print_note() {
 }
 
 void Compilation::load(const std::function<void(Loader&)>& load_program) {
-  loader_ = std::make_unique<Loader>(ast_, sh_.sm, prog, o_.import_dirs);
+  loader_ = std::make_unique<Loader>(ast_, sh_.sm, prog, o_.import_dirs, o_.sys_module_dirs);
   load_program(*loader_);
   llvm::Triple tr(llvm::Triple::normalize(o_.triple));
   so_.cpu = tr.isX86() ? "X64" : tr.isAArch64() ? "ARM64" : tr.isARM() || tr.isThumb() ? "ARM32"
@@ -773,7 +813,8 @@ void Compilation::load(const std::function<void(Loader&)>& load_program) {
 }  // namespace
 
 void fill_editor_analysis(EditorAnalysis& out, const SourceManager& sm, AstContext& ast, Program& prog,
-                          TypeTable& types);
+                          TypeTable& types, const std::vector<std::string>& sys_module_dirs,
+                          const std::string& main_file);
 
 int run_driver(int argc, char** argv, const TargetDesc& target, EditorAnalysis* editor_out) {
   Options o;
@@ -781,6 +822,7 @@ int run_driver(int argc, char** argv, const TargetDesc& target, EditorAnalysis* 
   o.cpu = target.cpu;
   o.features = target.features;
   o.pic = target.pic_by_default;
+  o.sys_module_dirs = default_sys_module_dirs(argc > 0 ? argv[0] : "");
   bool cpu_given = false, features_given = false;
 
   for (int i = 1; i < argc; ++i) {
@@ -904,7 +946,8 @@ int run_driver(int argc, char** argv, const TargetDesc& target, EditorAnalysis* 
   Compilation main(shared, o, o.input, 1, workspaces);
   int rc = main.run([&](Loader& l) { l.load_main(o.input); });
   if (editor_out) {  // an editor's check: the main program only
-    fill_editor_analysis(*editor_out, shared.sm, main.ast(), main.prog, *shared.types);
+    fill_editor_analysis(*editor_out, shared.sm, main.ast(), main.prog, *shared.types, o.sys_module_dirs,
+                         absolute_path(o.input));
     return rc;
   }
   if (rc != 0) return rc;
@@ -953,19 +996,22 @@ namespace {
 // diagnostics) into an EditorAnalysis.
 class EditorIndexer {
  public:
-  EditorIndexer(EditorAnalysis& out, const SourceManager& sm, AstContext& ast, Program& prog)
-      : out_(out), sm_(sm), ast_(ast), prog_(prog) {}
+  EditorIndexer(EditorAnalysis& out, const SourceManager& sm, AstContext& ast, Program& prog,
+                const std::vector<std::string>& sys_module_dirs, const std::string& main_file)
+      : out_(out), sm_(sm), ast_(ast), prog_(prog), sys_module_dirs_(sys_module_dirs), main_file_(main_file) {}
 
   void run() {
-    for (const auto& n : ast_.nodes())  // (parameters, by where they are declared: for highlighting)
-      if (n->kind == NK::ProcLit)
-        for (const Decl* d : static_cast<ProcLit*>(n.get())->params)
-          if (!d->names.empty()) param_locs_.insert({d->names[0].loc.file, d->names[0].loc.line, d->names[0].loc.col});
+    skip_id_.assign(sm_.count(), false);
     for (const auto& f : prog_.files)
       if (!f.path.empty() && f.path[0] != '<' && sm_.get(f.id).origin.line == 0) {
         paths_[f.id] = f.path;
         out_.files.push_back(f.path);
+        if (f.id < skip_id_.size()) skip_id_[f.id] = skip_file(f.path);
       }
+    for (const auto& n : ast_.nodes())  // (parameters, by where they are declared: for highlighting)
+      if (n->kind == NK::ProcLit && !skip_loc(n->loc))
+        for (const Decl* d : static_cast<ProcLit*>(n.get())->params)
+          if (!d->names.empty()) param_locs_.insert({d->names[0].loc.file, d->names[0].loc.line, d->names[0].loc.col});
     if (g_editor)
       for (auto& d : g_editor->diagnostics) {
         EditorDiagnostic e;
@@ -977,16 +1023,19 @@ class EditorIndexer {
     // Declarations (a hover on a declaration's own name), and the top level.
     for (const auto& sc : prog_.scopes)
       for (auto& [name, sym] : sc->syms) {
-        declaration(sym);
-        for (Symbol* o : sym->overloads) declaration(o);
-        if (sc->is_module) {
-          outline(sym);
-          for (Symbol* o : sym->overloads)
-            if (o != sym) outline(o);
+        if (!skip_loc(sym->loc)) {
+          declaration(sym);
+          if (sc->is_module) outline(sym);
+        }
+        for (Symbol* o : sym->overloads) {
+          if (skip_loc(o->loc)) continue;
+          declaration(o);
+          if (sc->is_module && o != sym) outline(o);
         }
       }
     // Uses: identifiers and members (also in the copies polymorphic instances and macros made).
     for (const auto& n : ast_.nodes()) {
+      if (skip_loc(n->loc)) continue;
       if (n->kind == NK::Ident) {
         auto* id = static_cast<Ident*>(n.get());
         if (id->sym && !id->sym->name.empty()) use(id->loc, id->sym->name, id->sym);
@@ -996,7 +1045,7 @@ class EditorIndexer {
         auto* sd = static_cast<StructDef*>(n.get());
         if (Type* t = sd->struct_type)
           for (const StructField& f : t->fields) {
-            if (f.name.empty()) continue;
+            if (f.name.empty() || skip_loc(f.loc)) continue;
             EditorLocation at = place(f.loc, 0, f.name);
             add_ref(at, at, f.name + ": " + type_name(f.type) + "    (a member of " + type_name(t) + ")", kTokProperty);
           }
@@ -1005,6 +1054,7 @@ class EditorIndexer {
         if (ed->type)
           if (const Type* t = ed->type->kind == TypeKind::TypeT && ed->is_const() ? ed->cv.t : nullptr)
             for (const EnumMember& m : t->members) {
+              if (skip_loc(m.loc)) continue;
               EditorLocation at = place(m.loc, 0, m.name);
               add_ref(at, at, type_name(t) + "." + m.name + " :: " + int_str(m.value), kTokEnumMember, kModReadonly);
             }
@@ -1035,6 +1085,7 @@ class EditorIndexer {
   // Hints by place; a type hint lists each type its instances gave (`: s64 | float32`).
   std::map<std::tuple<std::string, uint32_t, uint32_t>, std::pair<EditorHint, std::vector<std::string>>> hints_;
   void add_hint(const EditorLocation& at, const std::string& label, int kind, bool left, bool right) {
+    if (at.file.empty() || skip_file(at.file)) return;
     auto key = std::make_tuple(at.file, at.line, at.col);
     auto it = hints_.find(key);
     if (it == hints_.end()) it = hints_.emplace(key, std::make_pair(EditorHint{at, label, kind, left, right},
@@ -1164,8 +1215,31 @@ class EditorIndexer {
   const SourceManager& sm_;
   AstContext& ast_;
   Program& prog_;
+  const std::vector<std::string>& sys_module_dirs_;
+  std::string main_file_;
   std::map<uint32_t, std::string> paths_;  // the program's files by id
+  std::vector<bool> skip_id_;
   std::set<std::tuple<std::string, uint32_t, uint32_t>> seen_refs_, seen_outline_;
+
+  bool is_sys_module(const std::string& path) const {
+    for (const std::string& d : sys_module_dirs_) {
+      if (path.size() > d.size() && path.compare(0, d.size(), d) == 0 && path[d.size()] == '/') return true;
+    }
+    return false;
+  }
+
+  // Skip per-node refs/symbols/hints/procs for unopened files under lib/ojay/modules
+  // so importing large bindings (SDL3, GL, Vulkan) keeps ojay-lsp fast.
+  bool skip_file(const std::string& path) const {
+    if (!is_sys_module(path)) return false;
+    if (path == main_file_) return false;
+    if (g_editor && g_editor->overlays && g_editor->overlays->count(path)) return false;
+    return true;
+  }
+
+  bool skip_loc(SourceLoc loc) const {
+    return loc.file < skip_id_.size() && skip_id_[loc.file];
+  }
 
   // Where `loc` is in a file of the program (text made by #insert: where it
   // was inserted). With a name, the location is checked against the text
@@ -1181,7 +1255,13 @@ class EditorIndexer {
     if (!name.empty()) {
       std::string line = sm_.line_text(loc);
       uint32_t col = loc.col;
-      auto at = [&](uint32_t c) { return c >= 1 && line.compare(c - 1, name.size(), name) == 0; };
+      auto is_id = [](unsigned char ch) { return std::isalnum(ch) || ch == '_' || ch >= 0x80; };
+      auto at = [&](uint32_t c) {
+        if (c < 1 || c - 1 + name.size() > line.size()) return false;
+        if (line.compare(c - 1, name.size(), name) != 0) return false;
+        size_t after = c - 1 + name.size();
+        return after >= line.size() || !is_id((unsigned char)line[after]);
+      };
       if (!at(col)) {
         if (at(col + 1)) col += 1;
         else return r;
@@ -1197,10 +1277,10 @@ class EditorIndexer {
   }
 
   void add_ref(const EditorLocation& at, const EditorLocation& def, std::string hover, int token = -1, int mods = 0) {
-    if (at.file.empty()) return;
+    if (at.file.empty() || skip_file(at.file)) return;
     if (!seen_refs_.insert({at.file, at.line, at.col}).second) return;
     if (at.file == def.file && at.line == def.line && at.col == def.col) mods |= kModDeclaration;
-    if (def.file.empty()) mods |= kModDefaultLibrary;  // (built in, or in an embedded module such as Basic)
+    if (def.file.empty() || is_sys_module(def.file)) mods |= kModDefaultLibrary;  // (built in, or shipped module)
     out_.refs.push_back({at, def, std::move(hover), token, mods});
   }
 
@@ -1353,7 +1433,7 @@ class EditorIndexer {
           if (f.type) struct_members(f.type->underlying());
           continue;
         }
-        field(f.name, f.type, place(f.loc, 0, f.name));
+        field(f.name, f.type);
         if (f.is_using && f.type) {
           const Type* u = f.type->underlying();
           if (u->kind == TypeKind::Pointer && u->elem) u = u->elem->underlying();
@@ -1379,7 +1459,6 @@ class EditorIndexer {
           n.detail = type_name(t) + "." + m.name + " :: " + int_str(m.value);
           n.kind = 20;  // EnumMember
           n.type = id;
-          n.at = place(m.loc, 0, m.name);
           et.members.push_back(std::move(n));
         }
         break;
@@ -1411,6 +1490,53 @@ class EditorIndexer {
     return id;
   }
 
+  void add_using_names(std::vector<EditorName>& out, const Scope* sc, bool exported_only) {
+    for (const UsingEntry& u : sc->usings) {
+      if (exported_only && !u.exported) continue;
+      if (u.var && u.var->type) {
+        const Type* st = u.var->type->underlying();
+        if (st->kind == TypeKind::Pointer && st->elem) st = st->elem->underlying();
+        if (st->kind != TypeKind::Struct) continue;
+        std::function<void(const Type*)> walk = [&](const Type* t) {
+          for (const StructField& f : t->fields) {
+            if (f.anonymous) {
+              if (f.type) walk(f.type->underlying());
+              continue;
+            }
+            EditorName n;
+            n.name = f.name;
+            n.detail = f.name + ": " + type_name(f.type);
+            if (f.type && f.type->is_proc()) {
+              n.kind = 3;  // Function
+              n.is_proc = true;
+              for (size_t i = 0; i < f.type->params.size(); ++i)
+                n.params.push_back((int)i == f.type->vararg ? ".." + type_name(f.type->params[i]->elem)
+                                                            : type_name(f.type->params[i]));
+            } else {
+              n.kind = 5;  // Field
+              n.type = type_id(f.type);
+            }
+            out.push_back(std::move(n));
+            if (f.is_using && f.type) {
+              const Type* ut = f.type->underlying();
+              if (ut->kind == TypeKind::Pointer && ut->elem) ut = ut->elem->underlying();
+              if (ut->kind == TypeKind::Struct) walk(ut);
+            }
+          }
+        };
+        walk(st);
+      } else if (u.enum_type) {
+        for (const EnumMember& m : u.enum_type->members) {
+          EditorName n;
+          n.name = m.name;
+          n.detail = type_name(u.enum_type) + "." + m.name + " :: " + int_str(m.value);
+          n.kind = 20;  // EnumMember
+          out.push_back(std::move(n));
+        }
+      }
+    }
+  }
+
   // The table entry of a module (`M.`): its declarations.
   int module_id(const Scope* sc) {
     if (!sc) return -1;
@@ -1421,16 +1547,17 @@ class EditorIndexer {
     out_.types.emplace_back();
     EditorType et;
     for (auto& [name, sym] : sc->syms) add_names(et.members, sym);
+    add_using_names(et.members, sc, /*exported_only=*/true);
     out_.types[(size_t)id] = std::move(et);
     return id;
   }
 
-  EditorName name_of(Symbol* s) {
+  EditorName name_of(Symbol* s, bool need_at = false) {
     EditorName n;
     n.name = s->name;
     n.detail = describe(s);
     n.kind = completion_kind(s);
-    n.at = place(s->loc, 0, s->name);
+    if (need_at) n.at = place(s->loc, 0, s->name);
     if (s->kind == SymKind::Var || s->kind == SymKind::Const) n.type = type_id(s->type);
     else if (s->kind == SymKind::Type && s->cv.t && s->cv.t->kind == TypeKind::Enum) n.type = type_id(s->cv.t);
     else if (s->kind == SymKind::Module) n.type = module_id(s->module_scope);
@@ -1466,8 +1593,15 @@ class EditorIndexer {
     std::map<const Scope*, std::vector<const Scope*>> file_scopes;
     for (const auto& sc : prog_.scopes)
       if (sc->is_module && sc->parent && sc->parent->is_module) file_scopes[sc->parent].push_back(sc.get());
+    // Only build completion tables for units that have at least one active (non-skipped) file.
+    std::set<int> active_units;
+    for (const auto& f : prog_.files) {
+      auto path = paths_.find(f.id);
+      if (path != paths_.end() && !skip_file(path->second)) active_units.insert(f.unit);
+    }
     std::map<const Scope*, int> unit_of_scope;
     for (size_t u = 0; u < prog_.modules.size(); ++u) {
+      if (!active_units.count((int)u)) continue;
       const Scope* us = prog_.modules[u].scope;
       if (!us) continue;
       auto known = unit_of_scope.find(us);  // (merged instances of a module share it)
@@ -1475,14 +1609,15 @@ class EditorIndexer {
       unit_of_scope[us] = (int)out_.units.size();
       std::vector<EditorName> names;
       std::set<const Scope*> done;
-      auto add_scope = [&](const Scope* sc) {
+      auto add_scope = [&](const Scope* sc, bool imported) {
         if (!sc || !done.insert(sc).second) return;
         for (auto& [name, sym] : sc->syms) add_names(names, sym);
+        add_using_names(names, sc, /*exported_only=*/imported);
       };
-      add_scope(us);
-      for (const Scope* fs : file_scopes[us]) add_scope(fs);
-      for (const Scope* im : us->imports) add_scope(im);
-      for (const Scope* p = us->parent; p; p = p->parent) add_scope(p);
+      add_scope(us, false);
+      for (const Scope* fs : file_scopes[us]) add_scope(fs, false);
+      for (const Scope* im : us->imports) add_scope(im, true);
+      for (const Scope* p = us->parent; p; p = p->parent) add_scope(p, false);
       out_.units.push_back(std::move(names));
     }
     for (const auto& f : prog_.files) {
@@ -1496,9 +1631,9 @@ class EditorIndexer {
     std::set<std::tuple<std::string, uint32_t, uint32_t, std::string>> seen;
     for (const auto& sc : prog_.scopes) {
       ProcLit* p = sc->proc;
-      if (!p || !p->body || sc->is_module) continue;
+      if (!p || !p->body || sc->is_module || skip_loc(p->body->loc)) continue;
       EditorLocation start = place(p->body->loc, 1), end = place(p->body->end, 1);
-      if (start.file.empty() || end.file.empty() || end.file != start.file) continue;
+      if (start.file.empty() || end.file.empty() || end.file != start.file || skip_file(start.file)) continue;
       auto key = std::make_tuple(start.file, start.line, start.col);
       auto it = by_body.find(key);
       if (it == by_body.end()) {
@@ -1507,7 +1642,7 @@ class EditorIndexer {
       }
       for (auto& [name, sym] : sc->syms) {
         if (!sym || sym->name.empty() || sym->poisoned) continue;
-        EditorName n = name_of(sym);
+        EditorName n = name_of(sym, /*need_at=*/true);
         if (n.at.file.empty()) continue;
         if (!seen.insert({n.at.file, n.at.line, n.at.col, n.name}).second) continue;
         out_.procs[it->second].names.push_back(std::move(n));
@@ -1627,7 +1762,7 @@ class EditorIndexer {
   void outline(Symbol* s) {
     if (!s || s->name.empty() || s->kind == SymKind::Builtin) return;
     EditorLocation at = place(s->loc, 0, s->name);
-    if (at.file.empty()) return;
+    if (at.file.empty() || skip_file(at.file)) return;
     if (!seen_outline_.insert({at.file, at.line, at.col}).second) return;
     EditorSymbol e;
     e.name = s->name;
@@ -1667,8 +1802,9 @@ class EditorIndexer {
 }  // namespace
 
 void fill_editor_analysis(EditorAnalysis& out, const SourceManager& sm, AstContext& ast, Program& prog,
-                          TypeTable& types) {
-  EditorIndexer indexer(out, sm, ast, prog);
+                          TypeTable& types, const std::vector<std::string>& sys_module_dirs,
+                          const std::string& main_file) {
+  EditorIndexer indexer(out, sm, ast, prog, sys_module_dirs, main_file);
   indexer.set_types(&types);
   indexer.run();
 }

@@ -49,6 +49,8 @@ tests/lsp/          tests/lsp/test_lsp.py: a client of ojay-lsp (the language se
 tests/regs2jai/     tools/regs2jai.py: each X_svd_test.jai / X_h_test.jai is
                     run like a run test, with the conversion of X.svd / X.h
                     next to it.
+tests/c2jai/        tools/c2jai.py: each X_test.jai is run like a run test
+                    against X.c, with the generated binding of X.h next to it.
 
 The compilers only produce object files. This script links them against the
 runtime (the same commands as in README.md) and runs the result. ARM32
@@ -607,6 +609,37 @@ def main():
         with open(os.path.join(regs_dir, name[:-4] + ".out")) as f:
             want_out = f.read()
         check_program(name, src, want_out, 0)
+
+    # tools/c2jai.py: X_test.jai #loads X_h.jai generated from X.h, and links X.c if present.
+    c2jai_dir = os.path.join(ROOT, "c2jai")
+    if os.path.isdir(c2jai_dir):
+        has_libclang = subprocess.run([sys.executable, "-c", "import clang.cindex"],
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+        for name in sorted(os.listdir(c2jai_dir)):
+            m = re.fullmatch(r"(\w+)_test\.jai", name)
+            if not m or args.filter not in name:
+                continue
+            if not has_libclang:
+                print(f"note: skipping tests/c2jai/{name} (python clang.cindex not installed)")
+                continue
+            with open(os.path.join(c2jai_dir, name)) as f:
+                text = f.read()
+            extra = re.search(r"^// C2JAI:(.*)$", text, re.M)
+            skip = [s.strip() for s in re.findall(r"^// SKIP:(.*)$", text, re.M)]
+            generated = os.path.join(tmp, f"{m.group(1)}_h.jai")
+            r = subprocess.run([sys.executable, os.path.join(REPO, "tools", "c2jai.py"),
+                                f"{m.group(1)}.h", "-o", generated] +
+                               (shlex.split(extra.group(1)) if extra else []),
+                               cwd=c2jai_dir, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+            if r.returncode != 0:
+                failures.append((name, "c2jai", "generation failed:\n" + r.stderr.decode()))
+                continue
+            src = os.path.join(tmp, name)
+            shutil.copy(os.path.join(c2jai_dir, name), src)
+            with open(os.path.join(c2jai_dir, name[:-4] + ".out")) as f:
+                want_out = f.read()
+            c_src = os.path.join(c2jai_dir, f"{m.group(1)}.c")
+            check_program(name, src, want_out, 0, c_src=c_src if os.path.exists(c_src) else None, skip=skip)
 
     if args.install == "auto" and (not args.filter or args.filter == "install"):
         problem = install_check(os.path.abspath(args.build_dir), tmp)

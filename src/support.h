@@ -23,12 +23,13 @@ struct SourceFile {
   std::string path;
   std::string text;
   SourceLoc origin;  // text made by #insert: where it was inserted (line 0 otherwise)
+  mutable std::vector<size_t> line_starts;  // byte offset of each 1-based line, built lazily
 };
 
 class SourceManager {
  public:
   uint32_t add(std::string path, std::string text, SourceLoc origin = {}) {
-    files_.push_back({std::move(path), std::move(text), origin});
+    files_.push_back({std::move(path), std::move(text), origin, {}});
     return static_cast<uint32_t>(files_.size() - 1);
   }
   const SourceFile& get(uint32_t id) const { return files_.at(id); }
@@ -44,12 +45,18 @@ class SourceManager {
   // Returns the text of the line containing `loc` (without newline).
   std::string line_text(SourceLoc loc) const {
     if (loc.line == 0 || loc.file >= files_.size()) return {};
-    const std::string& t = files_[loc.file].text;
-    size_t pos = 0;
-    for (uint32_t l = 1; l < loc.line && pos < t.size(); ++pos)
-      if (t[pos] == '\n') ++l;
-    size_t end = t.find('\n', pos);
-    return t.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
+    const SourceFile& f = files_[loc.file];
+    const std::string& t = f.text;
+    if (f.line_starts.empty()) {
+      f.line_starts.push_back(0);
+      for (size_t i = 0; i < t.size(); ++i)
+        if (t[i] == '\n') f.line_starts.push_back(i + 1);
+    }
+    size_t idx = (size_t)loc.line - 1;
+    if (idx >= f.line_starts.size()) return {};
+    size_t pos = f.line_starts[idx];
+    size_t end = idx + 1 < f.line_starts.size() ? f.line_starts[idx + 1] - 1 : t.size();
+    return t.substr(pos, end >= pos ? end - pos : 0);
   }
 
  private:

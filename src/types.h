@@ -8,6 +8,7 @@
 #include <memory>
 #include <string>
 #include <tuple>
+#include <unordered_map>
 #include <vector>
 
 #include "support.h"
@@ -124,6 +125,9 @@ struct Type {
   std::vector<PolyParam> poly_params;
   enum class LayoutState { None, InProgress, Done } layout_state = LayoutState::None;
   Decl* struct_decl = nullptr;  // for diagnostics
+  // Cached name -> field path for fast member lookup on large structs (e.g. GL_Procedures).
+  std::unordered_map<std::string, std::vector<int>> field_index;
+  bool field_index_built = false;
 
   // Enum
   std::vector<EnumMember> members;

@@ -1,0 +1,7 @@
+posix cos(0)=1
+posix dlclose=0
+dl open=true
+dl sqrt(81)=9
+missing sym=true has err=true
+missing lib=true has err=true
+close null=true

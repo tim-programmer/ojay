@@ -135,9 +135,9 @@ function(_ojay_compile name source compiler suffix out)
   set(${out} "${obj}" PARENT_SCOPE)
 endfunction()
 
-# ojay_example(<name> [SOURCE file.jai] BOARDS linux|mcxn947|esp32c6...)
+# ojay_example(<name> [SOURCE file.jai] BOARDS linux|mcxn947|esp32c6... [LINUX_LIBS ...])
 function(ojay_example name)
-  cmake_parse_arguments(EX "" "SOURCE" "BOARDS" ${ARGN})
+  cmake_parse_arguments(EX "" "SOURCE" "BOARDS;LINUX_LIBS" ${ARGN})
   if(NOT EX_SOURCE)
     set(EX_SOURCE "${name}.jai")
   endif()
@@ -148,7 +148,7 @@ function(ojay_example name)
     set(exe "${CMAKE_CURRENT_BINARY_DIR}/${name}")
     add_custom_command(
       OUTPUT "${exe}"
-      COMMAND "${HOST_CC}" "${obj}" ${OJAY_LIB}/libojayrt_x86_64_hosted.a -lm -o "${exe}"
+      COMMAND "${HOST_CC}" "${obj}" ${OJAY_LIB}/libojayrt_x86_64_hosted.a ${EX_LINUX_LIBS} -lm -o "${exe}"
       DEPENDS "${obj}" ${OJAY_LIB}/libojayrt_x86_64_hosted.a
       COMMENT "link: ${name}"
       VERBATIM)
@@ -225,6 +225,32 @@ ojay_example(breathe     BOARDS mcxn947)                # #run-computed tables, 
 ojay_example(rgb_threads BOARDS mcxn947)                # threads, time slicing, mutex, semaphore
 ojay_example(chip_info   BOARDS linux mcxn947 esp32c6)  # #run tables, #run,host, chip registers, #asm
 ojay_example(monitor     BOARDS linux mcxn947 esp32c6)  # an interactive console: peek, poke, LEDs
+
+# Linux desktop graphics / font examples (optional: skipped when system dev libs are missing)
+if("linux" IN_LIST _boards)
+  find_package(PkgConfig QUIET)
+  if(PkgConfig_FOUND)
+    pkg_check_modules(SDL3 QUIET sdl3)
+    pkg_check_modules(VULKAN QUIET vulkan)
+    pkg_check_modules(FREETYPE QUIET freetype2)
+  endif()
+  if(SDL3_FOUND)
+    ojay_example(sdl3_2d BOARDS linux LINUX_LIBS ${SDL3_LDFLAGS})
+    ojay_example(sdl3_gl BOARDS linux LINUX_LIBS ${SDL3_LDFLAGS})
+    if(VULKAN_FOUND)
+      ojay_example(sdl3_vulkan BOARDS linux LINUX_LIBS ${SDL3_LDFLAGS})
+    else()
+      message(STATUS "ojay examples: no vulkan (pkg-config); sdl3_vulkan is skipped")
+    endif()
+  else()
+    message(STATUS "ojay examples: no sdl3 (pkg-config); sdl3_2d, sdl3_gl, sdl3_vulkan are skipped")
+  endif()
+  if(FREETYPE_FOUND)
+    ojay_example(freetype_ascii BOARDS linux LINUX_LIBS ${FREETYPE_LDFLAGS})
+  else()
+    message(STATUS "ojay examples: no freetype2 (pkg-config); freetype_ascii is skipped")
+  endif()
+endif()
 
 # ---------------------------------------------------------------- the RTOS examples
 

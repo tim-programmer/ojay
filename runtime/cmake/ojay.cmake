@@ -30,6 +30,7 @@
 
 get_filename_component(OJAY_PREFIX "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)
 set(OJAY_LIB "${OJAY_PREFIX}/lib/ojay")
+set(OJAY_MODULES "${OJAY_LIB}/modules")
 set(OJAY_TOOLS "${OJAY_PREFIX}/share/ojay/tools")
 if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/version.cmake")
   include("${CMAKE_CURRENT_LIST_DIR}/version.cmake")  # (OJAY_VERSION)

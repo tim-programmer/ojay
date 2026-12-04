@@ -61,9 +61,9 @@ The install has the same layout as the build tree, so either can be used as
 | Path                  | What it holds |
 |-----------------------|---------------|
 | `bin/ojay-*`          | the compilers |
-| `lib/ojay/`           | the runtime libraries (`libojayrt_*.a`), `boards/` (linker scripts), `rtos/` (the RTOS glue and the Zephyr module), `cmake/ojay.cmake` |
+| `lib/ojay/`           | the runtime libraries (`libojayrt_*.a`), `modules/` (shipped on-disk Linux modules: `Dynamic_Library`, `SDL3`, `GL`, `GLES3`, `EGL`, `Vulkan`, `Wayland`, `X11`, `FreeType`), `boards/` (linker scripts), `rtos/` (the RTOS glue and the Zephyr module), `cmake/ojay.cmake` |
 | `lib/cmake/ojay/`     | the CMake package: `find_package(ojay)` |
-| `share/ojay/tools/`   | `run_mcxn947.py` (with `mcxn947.cfg`), `run_esp32c6.py`, `run_mps2.py`, `regs2jai.py` |
+| `share/ojay/tools/`   | `run_mcxn947.py` (with `mcxn947.cfg`), `run_esp32c6.py`, `run_mps2.py`, `regs2jai.py`, `c2jai.py`, `gen_modules.py` |
 | `share/doc/ojay/`     | this README and the licence |
 
 A CMake project uses it with `find_package(ojay)` (the prefix in
@@ -80,7 +80,7 @@ target_link_libraries(app PRIVATE ojay::rt_x86_64_hosted)
 `#load`s changes) into an object of the target. Each runtime library is an
 imported target `ojay::rt_<name>` (`ojay::rt_arm32_baremetal`,
 `ojay::rt_arm32_freertos`, `ojay::rt_riscv32_esp32c6`, ...). The package also
-sets `OJAY_PREFIX`, `OJAY_LIB` (`lib/ojay`), `OJAY_TOOLS`, `OJAY_ARM32`,
+sets `OJAY_PREFIX`, `OJAY_LIB` (`lib/ojay`), `OJAY_MODULES` (`lib/ojay/modules`), `OJAY_TOOLS`, `OJAY_ARM32`,
 `OJAY_RISCV`, `OJAY_X86_64` and `OJAY_VERSION`. `tests/install` is such a
 project; `tests/run_tests.py` installs the build into a temporary prefix
 and builds and runs it there (`--install=auto|none`). The examples build
@@ -757,7 +757,9 @@ Implemented:
   transform: *Transform;` makes `e.x` mean `e.transform.x`), parameters
   (`(using e: *Entity)`), local declarations (`using e := ...;`), and
   `using x;` / `using Enum_Type;` statements, also at top level (for the
-  whole program or module, or with `#scope_file` the file)
+  whole program or module, exported to `#import` and `M :: #import` when under
+  `#scope_export`, or private to the module/file under `#scope_module` /
+  `#scope_file`)
 * `#as` struct members: with `#as using base: Entity;` a `Player` converts
   implicitly to an `Entity` (its `base`), and a `*Player` to a `*Entity`
   (`*p.base`), also through several levels; `#as value: float;` makes a
@@ -799,7 +801,10 @@ Implemented:
   `inline`: `f :: inline (x: int) {...}` inlines every call of `f`,
   `inline f(x)` that one call (also at `-O0`)
 * Modules: `#import "Name"` finds `Name.jai` or `Name/module.jai` in a
-  `modules` directory next to the importing file or in a `-I` directory. Each
+  `modules` directory next to the importing file, in a `-I` directory, among
+  the compiler's built-in/embedded modules, or in the shipped on-disk module
+  directories (`$OJAY_MODULES_DIR` and `<prefix>/lib/ojay/modules`, searched
+  automatically by all `ojay-*` compilers and `ojay-lsp`). Each
   module has its own scope: its declarations are visible where it is
   imported, imports are not transitive, and a program's own declarations take
   precedence. `M :: #import "Name";` makes them available only as `M.name`
@@ -1044,7 +1049,8 @@ Implemented:
     `raise`, `signal`, `getenv`, `setenv`, `unsetenv`, `sysconf`, `uname`,
     `gethostname`, `sched_yield`), time (`time`, `clock_gettime`,
     `clock_getres`, `gettimeofday`, `nanosleep`, `sleep`, `usleep`,
-    `localtime_r`, `gmtime_r`, `mktime`, `timegm`, `strftime`) and errors
+    `localtime_r`, `gmtime_r`, `mktime`, `timegm`, `strftime`), dynamic loading
+    (`dlopen`, `dlsym`, `dlclose`, `dlerror`, `RTLD_*`) and errors
     (`errno()`, `set_errno`, `strerror`). The types have glibc's x86-64
     layouts (`stat_t` is `struct stat`; `timespec`, `timeval`, `tm`,
     `utsname`, `dirent`, `pollfd`, `iovec`, `DIR`), with the C type names
@@ -1054,6 +1060,43 @@ Implemented:
     `tools/check_c_abi.py` checks all of it against the C headers. The
     static x86-64 runtime has no C library, so programs that use the module
     link with the hosted one.
+  * Linux graphics, multimedia and dynamic-loading modules (on-disk in
+    `modules/`, staged to `<prefix>/lib/ojay/modules/` and found automatically
+    by `ojay-x86_64` and `ojay-lsp`; every module `#assert`s
+    `OS == .LINUX && (CPU == .X64 || CPU == .ARM64)` so bare-metal `arm32` and
+    `riscv` targets stay lean and reject them cleanly):
+    * `Dynamic_Library`: ergonomic wrapper over POSIX `dlopen`/`dlsym`/`dlclose`/`dlerror`
+      (`Library_Handle`, `open_library`, `try_open_library`, `close_library`,
+      `get_symbol`, `get_proc`, `last_library_error`).
+    * `SDL3`: SDL 3 bindings (`SDL3/SDL.h` + `SDL3/SDL_vulkan.h`: windowing,
+      events, input, audio, 2D renderer, OpenGL/Vulkan/GPU hooks) plus version,
+      keycode, rect and `SDL_GetErrorString()` helpers (`#system_library "libSDL3"`).
+    * `GL`: OpenGL 4.6 Core Profile constants, types, and `gl: GL_Procedures`
+      (exported via `using gl;`), populated at runtime by `gl_load(SDL_GL_GetProcAddress)`,
+      `gl_load(eglGetProcAddress)` or `gl_load_from_library()`.
+    * `GLES3`: OpenGL ES 3.2 constants, types, and `gles3: GLES3_Procedures`
+      (`gles3_load`, `gles3_load_from_library`).
+    * `EGL`: EGL 1.5 bindings + Wayland/X11/GBM/surfaceless platform constants
+      (`#system_library "libEGL"`).
+    * `Vulkan`: Vulkan 1.4 Core + Linux WSI (Wayland, Xlib, XCB) bindings with
+      `#module_parameters (LINK_VULKAN := true)`:
+      `#import "Vulkan"` links `#foreign libvulkan`, while
+      `#import "Vulkan"(LINK_VULKAN = false)` has zero link-time dependency on
+      `libvulkan` and loads commands dynamically via `vk_load_library()`,
+      `vk_load_global(SDL_Vulkan_GetVkGetInstanceProcAddr())`,
+      `vk_load_instance(instance)` and `vk_load_device(device)`.
+    * `Wayland`: `wayland-client` core bindings and inline protocol helpers
+      (`#system_library "libwayland-client"`).
+    * `X11`: Xlib / Xutil / keysym bindings and `DefaultScreen`/`RootWindow`
+      helpers (`#system_library "libX11"`).
+    * `FreeType`: FreeType 2 font-rasterization bindings (`#system_library "libfreetype"`).
+    * Binding generator: `tools/c2jai.py` (libclang-based C header to Jai
+      binding generator with exact struct layout verification via
+      `#assert size_of(...) == N`, anonymous structs/unions, bitfield packing,
+      macro constant evaluation, `#foreign` / `#elsewhere`, and `--proc-struct`
+      dynamic loader tables) and `tools/gen_modules.py` to regenerate the
+      shipped bindings from installed system headers. `tools/check_c_abi.py`
+      verifies the generated bindings against installed C headers with clang.
   Differences from Jai's modules: `array_reserve` and `String_Builder`
   memory come from the array's / builder's allocator (`context.allocator`
   when it first grows), and a `Log_Section` only has a `name`.
@@ -1293,15 +1336,16 @@ on_event :: (e: Event) -> s32 #c_call #program_export "app_on_event" { ... }  //
 * A string constant (a literal, or a constant declared with one) converts
   to `*u8`: it is zero-terminated, so `open("/tmp/x", O_RDONLY)` works. A
   string variable does not (pass `s.data` of a constant, or `to_c_string(s)`).
-* C varargs: a `#foreign` procedure whose last parameter is `args: ..` (or
-  `..Any`), like `printf :: (format: *u8, args: ..) -> s32 #foreign libc;`,
+* C varargs: a `#foreign` procedure or `#c_call` procedure type whose last
+  parameter is `args: ..` (or `..Any`), like
+  `printf :: (format: *u8, args: ..) -> s32 #foreign libc;`,
   takes any number of further arguments, passed as C passes them: integers
   narrower than 32 bits and bools as `int`, `float32` as `double`, an
   integer constant as `int` if it fits (as in C), else `s64`; pointers and
   wider integers as they are. Strings, structs and arrays cannot be passed
   (pass `s.data` or `to_c_string(s)`). On Arm the whole call uses the base
   (soft-float) convention, as C does for variadic functions. `#c_call`
-  procedures written in Jai cannot be variadic.
+  procedure definitions written in Jai cannot be variadic.
 * Structs with `#align` members are C structs with `_Alignas` members, and
   overlapping `#place` members are an anonymous union in C
   (`a: s64; #place a; lo, hi: u32;` is
@@ -1588,9 +1632,12 @@ reset_temporary_storage();
 * `#c_call` and `#foreign` procedures, and procedures marked `#no_context`,
   have no context: using `context`, calling a procedure that needs one, or
   using an allocating built-in in them is an error, except inside a
-  `push_context` block. A `#c_call` callback that needs a context saves
-  one in a global beforehand and pushes it:
-  `push_context saved_context { ... }`.
+  `push_context` block. A `#c_call` callback that needs a context either saves
+  one beforehand or creates a default-initialized one with `#Context`:
+  `ctx: #Context; push_context ctx { ... }` gives a fresh `Context` (default
+  allocator, default logger, `#add_context` defaults, and its own stack-backed
+  `Temporary_Storage` whose pages are freed automatically when the scope
+  exits).
 * Lowering: the context is one global pointer, `__ojay_context`, which
   points to a static default `Context` (the default allocator is
   `default_allocator_proc`). It needs no initialization at startup, so the C
@@ -2134,6 +2181,10 @@ toolchain is missing are skipped.
 | `rgb_threads`   | MCX N947                 | the Thread module on bare metal: a thread per LED colour and a busy one counting primes, first cooperative, then with 1 ms time slices (the blinkers' worst lateness drops from about 35 ms to 0), with a Mutex and a Semaphore |
 | `chip_info`     | Linux, MCX N947, ESP32-C6 | each CPU identified through `#asm` (`cpuid`, `mrs` of CONTROL/PRIMASK/MSP/MSPLIM, `csrr` of the machine ID CSRs) and each chip through its ID registers (the MCX N947's SYSCON IDs, the ESP32-C6's MAC from eFuse), a CRC-32 table made by `#run` and checked by `#assert` while compiling, `#run,host` |
 | `monitor`       | Linux, MCX N947, ESP32-C6 | an interactive console (the Console and String modules): `peek` / `poke` registers, `led`, `uptime`, `sum`, `quit`; `echo on` for serial terminals |
+| `sdl3_2d`       | Linux (`sdl3`)           | SDL3 window + 2D renderer, keyboard/event loop, `#Context` inside an SDL `#c_call` log callback (`--frames N` for headless runs) |
+| `sdl3_gl`       | Linux (`sdl3`)           | SDL3 + OpenGL 3.3 Core Profile: `gl_load(SDL_GL_GetProcAddress)`, GLSL shaders, VAO/VBO, rotating triangle with `Math`'s `Quaternion` and `Matrix4` |
+| `sdl3_vulkan`   | Linux (`sdl3`, `vulkan`) | SDL3 + dynamic Vulkan (`LINK_VULKAN = false`, zero link-time dependency on `libvulkan`), `SDL_Vulkan_CreateSurface`, physical device and queue-family inspection (`--headless` supported) |
+| `freetype_ascii`| Linux (`freetype2`)      | FreeType 2 TrueType/OpenType glyph rasterization rendered as terminal ASCII art |
 | `rtos/freertos`, `rtos/zephyr` | MCX N947, under FreeRTOS / Zephyr | Jai in an RTOS application (the same `rtos/app.jai` in both): Jai's `main` as the application's, Jai calling the RTOS (`xTaskCreate`, `vTaskDelay`, `printk`, ...) and the C side, a C task calling `#program_export` procedures, the Thread module over RTOS tasks (an LED thread per colour, a Mutex, a Semaphore), and two threads checking that each task keeps its own context while the RTOS switches between them every millisecond; exits 0 when every check passed |
 
 The RTOS examples are CMake projects of their own (a FreeRTOS application
@@ -2170,15 +2221,18 @@ the MRT's clock and the core clock (SysTick) were found to differ by 0.1% to
 ```
 src/        compiler: lexer, parser, sema (types/checking), interp (#run), codegen (LLVM),
             abi (C calling conventions), driver; main_lsp.cpp: the language server (ojay-lsp)
+modules/    shipped on-disk Linux modules (Dynamic_Library, SDL3, GL, GLES3, EGL, Vulkan,
+            Wayland, X11, FreeType), staged to lib/ojay/modules/
 runtime/    C runtime (printing, allocation, startup) and board linker scripts; rtos/: the RTOS
             glue and the Zephyr module; cmake/ojay.cmake: ojay_target_jai for C projects
 tools/      development tools: running images on the MCX N947, the ESP32-C6 and QEMU mps2-an505,
-            converting SVD files / CMSIS headers to Jai, checking the C ABI against clang
+            converting SVD/CMSIS files (regs2jai.py) and C headers (c2jai.py, gen_modules.py)
+            to Jai, checking the C ABI against clang (check_c_abi.py)
 packaging/  arch/PKGBUILD: the Arch Linux package
 editors/    vscode/: the VS Code extension (grammar, language client for ojay-lsp)
 tests/      run tests (programs + expected output, optionally a C file linked in), error tests,
-            install/ (a find_package(ojay) project built against an install), lsp/ (a client
-            testing ojay-lsp)
+            regs2jai/ and c2jai/ generator tests, install/ (a find_package(ojay) project built
+            against an install), lsp/ (a client testing ojay-lsp)
 cmake/      ojayConfig.cmake (the CMake package)
 examples/   programs for the boards, with their CMake build (see *Examples*)
 ```

@@ -1359,7 +1359,12 @@ class CodeGen {
         emit_expr_any(e);
         return;
       }
-      case NK::Decl: emit_local_decl(static_cast<Decl*>(s)); return;
+      case NK::Decl: {
+        auto* d = static_cast<Decl*>(s);
+        emit_local_decl(d);
+        if (!d->extra_stmts.empty()) emit_stmts(d->extra_stmts);
+        return;
+      }
       case NK::Using: return;  // resolved by sema
       case NK::Assign: emit_assign(static_cast<Assign*>(s)); return;
       case NK::If: emit_if(static_cast<If*>(s)); return;
@@ -2084,7 +2089,7 @@ class CodeGen {
   llvm::Value* emit_unary(Unary* u) {
     switch (u->op) {
       case UnOp::AddrOf:
-        if (u->operand->type->is_proc()) return rvalue(u->operand);
+        if (u->type->is_proc()) return rvalue(u->operand);
         return lvalue(u->operand);
       case UnOp::Deref:
         return b_.CreateLoad(lt(u->type), rvalue(u->operand));

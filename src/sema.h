@@ -54,6 +54,7 @@ struct Symbol {
 struct UsingEntry {
   Symbol* var = nullptr;
   Type* enum_type = nullptr;
+  bool exported = true;  // top-level `using` under #scope_export is visible to importers
 };
 
 struct Scope {
@@ -61,6 +62,9 @@ struct Scope {
   ProcLit* proc = nullptr;  // enclosing procedure (null at global scope)
   std::unordered_map<std::string, Symbol*> syms;
   std::vector<UsingEntry> usings;
+  // Cached O(1) lookup over `usings` (name -> last index in `usings`).
+  std::unordered_map<std::string, size_t> using_index;
+  size_t using_indexed = 0;
   bool is_module = false;        // top-level scope of the program or of a module
   std::vector<Scope*> imports;   // module scopes made visible by #import (not transitive)
   Type* this_type = nullptr;     // a struct body's scope (its constants): the struct, which #this names

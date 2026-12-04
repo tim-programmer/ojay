@@ -744,6 +744,56 @@ class Checker : public InterpHost {
     if ((f.sym && f.sym->poisoned) || (f.via && f.via->poisoned)) throw Poisoned{};
     return f;
   }
+  void index_usings(Scope* s) {
+    if (s->using_indexed >= s->usings.size()) return;
+    for (size_t i = s->using_indexed; i < s->usings.size(); ++i) {
+      const UsingEntry& u = s->usings[i];
+      if (u.var) {
+        Type* t = u.var->type->is_pointer() ? u.var->type->elem : u.var->type;
+        if (t && t->kind == TypeKind::Struct)
+          for (const std::string& n : member_names(t)) s->using_index[n] = i;
+      } else if (u.enum_type) {
+        for (const auto& m : u.enum_type->members) s->using_index[m.name] = i;
+      }
+    }
+    s->using_indexed = s->usings.size();
+  }
+
+  Found find_using(Scope* s, const std::string& name, bool exported_only, SourceLoc loc) {
+    Found f;
+    if (s->usings.empty()) return f;
+    index_usings(s);
+    auto it = s->using_index.find(name);
+    if (it == s->using_index.end()) return f;
+    size_t idx = it->second;
+    if (exported_only && !s->usings[idx].exported) {
+      // Fallback if an unexported `using` shadowed an earlier exported one.
+      bool found = false;
+      for (size_t i = idx; i-- > 0;) {
+        const UsingEntry& u = s->usings[i];
+        if (!u.exported) continue;
+        if (u.var) {
+          Type* t = u.var->type->is_pointer() ? u.var->type->elem : u.var->type;
+          std::vector<int> path;
+          if (t->kind == TypeKind::Struct && find_field(t, name, path)) { idx = i; found = true; break; }
+        } else if (u.enum_type) {
+          for (const auto& m : u.enum_type->members)
+            if (m.name == name) { idx = i; found = true; break; }
+          if (found) break;
+        }
+      }
+      if (!found) return f;
+    }
+    const UsingEntry& u = s->usings[idx];
+    if (u.var) {
+      check_capture(u.var, name, loc);
+      f.via = u.var;
+    } else {
+      f.enum_type = u.enum_type;
+    }
+    return f;
+  }
+
   Found find_from(Scope* start, const std::string& name, SourceLoc loc) {
     Found f;
     Scope* also = nullptr;
@@ -755,23 +805,7 @@ class Checker : public InterpHost {
         f.sym = it->second;
         return f;
       }
-      for (auto u = s->usings.rbegin(); u != s->usings.rend(); ++u) {
-        if (u->var) {
-          Type* t = u->var->type->is_pointer() ? u->var->type->elem : u->var->type;
-          std::vector<int> path;
-          if (t->kind == TypeKind::Struct && find_field(t, name, path)) {
-            check_capture(u->var, name, loc);
-            f.via = u->var;
-            return f;
-          }
-        } else {
-          for (auto& m : u->enum_type->members)
-            if (m.name == name) {
-              f.enum_type = u->enum_type;
-              return f;
-            }
-        }
-      }
+      if (Found u = find_using(s, name, /*exported_only=*/false, loc); u.via || u.enum_type) return u;
       for (Scope* im : s->imports) {
         auto jt = im->syms.find(name);
         if (jt != im->syms.end()) {
@@ -780,6 +814,9 @@ class Checker : public InterpHost {
             return f;
           }
         }
+      }
+      for (Scope* im : s->imports) {
+        if (Found u = find_using(im, name, /*exported_only=*/true, loc); u.via || u.enum_type) return u;
       }
     }
     if (also) return find_from(also, name, loc);
@@ -1514,7 +1551,8 @@ class Checker : public InterpHost {
         return 0;
       });
     }
-    // A top-level `using` applies to the whole unit (its file with #scope_file).
+    // A top-level `using` applies to the whole unit (its file with #scope_file);
+    // under #scope_export it is also visible to importers of this module.
     for (auto [u, fs] : top_usings) {
       ContextGuard guard(*this);
       scope_ = fs;
@@ -1523,9 +1561,17 @@ class Checker : public InterpHost {
       size_t before = fs->usings.size();
       check_using(u);
       cur_file_scope_ = saved_fs;
-      if (into != fs && fs->usings.size() > before) {
-        into->usings.push_back(fs->usings.back());
-        fs->usings.pop_back();
+      if (fs->usings.size() > before) {
+        UsingEntry entry = fs->usings.back();
+        entry.exported = u->vis == ScopeVis::Export;
+        if (into != fs) {
+          fs->usings.pop_back();
+          fs->using_index.clear();
+          fs->using_indexed = 0;
+          into->usings.push_back(entry);
+        } else {
+          fs->usings.back().exported = entry.exported;
+        }
       }
     }
   }
@@ -3430,6 +3476,58 @@ class Checker : public InterpHost {
       if (d->is_using) add_using_var(s, d->loc);
     }
     if (d->names.size() == 1) d->declared_type = types[0];
+    // `ctx: #Context;`: give each local #Context its own stack Temporary_Storage,
+    // freed automatically when leaving this scope (works in #c_call callbacks too).
+    if (!d->uninit && d->values.empty() && d->type_expr && d->type_expr->kind == NK::Directive &&
+        static_cast<DirectiveExpr*>(d->type_expr)->name == "Context") {
+      Symbol* ts_type_sym = preload_sym("Temporary_Storage");
+      resolve(ts_type_sym);
+      Type* ts_type = ts_type_sym->cv.t;
+      complete_type(ts_type, d->loc);
+      Symbol* free_ts = preload_sym("__free_temporary_storage");
+      resolve(free_ts);
+      SourceLoc synth{};
+      for (Symbol* ctx_sym : d->syms) {
+        if (!ctx_sym || ctx_sym->name == "_") continue;
+        // Synthetic local Temporary_Storage (not inserted into scope_->syms so it stays hidden).
+        auto* ts_decl = ast_.make<Decl>(synth);
+        ts_decl->names.push_back({"__ojay_ts", synth});
+        ts_decl->declared_type = ts_type;
+        Symbol* ts_sym = new_symbol("__ojay_ts", SymKind::Var, synth);
+        ts_sym->scope = into;
+        ts_sym->type = ts_type;
+        ts_sym->owner = proc_;
+        ts_sym->decl = ts_decl;
+        ts_sym->state = Symbol::State::Resolved;
+        ts_decl->syms.push_back(ts_sym);
+        d->extra_stmts.push_back(ts_decl);
+
+        // ctx.temporary_storage = *__ojay_ts;
+        auto* ctx_id = ast_.make<Ident>(synth, ctx_sym->name);
+        ctx_id->sym = ctx_sym;
+        auto* field = ast_.make<Member>(synth, ctx_id, "temporary_storage");
+        auto* ts_id1 = ast_.make<Ident>(synth, "__ojay_ts");
+        ts_id1->sym = ts_sym;
+        auto* addr1 = ast_.make<Unary>(synth, UnOp::AddrOf, ts_id1);
+        auto* asgn = ast_.make<Assign>(synth, Tok::Eq);
+        asgn->lhs.push_back(field);
+        asgn->rhs.push_back(addr1);
+        check_stmt(asgn);
+        d->extra_stmts.push_back(asgn);
+
+        // defer __free_temporary_storage(*__ojay_ts);
+        auto* fn_id = ast_.make<Ident>(synth, "__free_temporary_storage");
+        fn_id->sym = free_ts;
+        auto* ts_id2 = ast_.make<Ident>(synth, "__ojay_ts");
+        ts_id2->sym = ts_sym;
+        auto* addr2 = ast_.make<Unary>(synth, UnOp::AddrOf, ts_id2);
+        auto* call = ast_.make<Call>(synth, fn_id);
+        call->args.push_back({"", synth, addr2, false});
+        auto* defer_stmt = ast_.make<Defer>(synth, ast_.make<ExprStmt>(synth, call));
+        check_stmt(defer_stmt);
+        d->extra_stmts.push_back(defer_stmt);
+      }
+    }
   }
 
   void add_using_var(Symbol* s, SourceLoc loc) {
@@ -4159,7 +4257,22 @@ class Checker : public InterpHost {
         auto* m = static_cast<Member*>(e);
         if (m->base)
           if (Scope* ms = module_of(m->base)) {  // Module.name
-            Symbol* s = module_member(ms, m);
+            auto it = ms->syms.find(m->name);
+            Symbol* s = it == ms->syms.end() ? nullptr : exported_sym(it->second);
+            if (!s) {
+              Found u = find_using(ms, m->name, /*exported_only=*/true, m->loc);
+              if (u.via) {
+                auto* base = ast_.make<Ident>(m->loc, u.via->name);
+                base->sym = u.via;
+                m->base = base;
+                return check_member(m, hint);
+              }
+              if (u.enum_type) {
+                m->base = nullptr;
+                return enum_member(m, u.enum_type);
+              }
+              s = module_member(ms, m);  // reports the error
+            }
             if (s->overloads.size() > 1) {
               Symbol* pick = nullptr;
               for (Symbol* o : s->overloads) {
@@ -4251,9 +4364,11 @@ class Checker : public InterpHost {
           if (r->kind != TypeKind::Void) rs.push_back(r);
         }
         if (p->c_call) {
-          if (p->vararg >= 0) fail(e->loc, "variadic #c_call procedure types are not supported");
+          if (p->vararg >= 0 && p->vararg != (int)ps.size() - 1)
+            fail(e->loc, "the C variadic parameter must be the last parameter of a #c_call procedure type");
           if (rs.size() > 1) fail(e->loc, "#c_call/#foreign procedures cannot return multiple values");
-          for (size_t i = 0; i < ps.size(); ++i) check_c_type(ps[i], p->params[i]->loc, false);
+          for (size_t i = 0; i < ps.size(); ++i)
+            if ((int)i != p->vararg) check_c_type(ps[i], p->params[i]->loc, false);
           if (rs.size() == 1) check_c_type(rs[0], e->loc, true);
         }
         e->cv = ConstValue::of_type(T.proc(ps, rs, p->c_call, p->vararg));
@@ -4320,6 +4435,12 @@ class Checker : public InterpHost {
           return T.bool_t;
         }
         if (d->name == "this") return check_this(e);
+        if (d->name == "Context") {
+          ensure_context_support();
+          complete_type(context_type_, d->loc);
+          e->cv = ConstValue::of_type(context_type_);
+          return T.type_t;
+        }
         if (d->name == "procedure_name") {
           if (!proc_) fail(e->loc, "#procedure_name is only allowed inside a procedure");
           e->cv = ConstValue::of_string(proc_->name);
@@ -4809,7 +4930,9 @@ class Checker : public InterpHost {
       if (m->base && name_exists(m->base))
         if (Scope* ms = module_of(m->base)) {
           auto it = ms->syms.find(m->name);
-          return it != ms->syms.end() && exported_sym(it->second);
+          if (it != ms->syms.end() && exported_sym(it->second)) return true;
+          Found u = find_using(ms, m->name, true, m->loc);
+          return u.via != nullptr || u.enum_type != nullptr;
         }
       return false;
     }
@@ -4935,7 +5058,9 @@ class Checker : public InterpHost {
           u->cv = ConstValue::of_type(T.pointer_to(u->operand->cv.t));
           return T.type_t;
         }
-        if (t->is_proc() && u->operand->kind == NK::Ident) return t;  // *proc == proc
+        if (t->is_proc() && u->operand->kind == NK::Ident && static_cast<Ident*>(u->operand)->sym &&
+            static_cast<Ident*>(u->operand)->sym->kind == SymKind::Proc)
+          return t;  // *proc == proc (only for procedure constants, not variables of proc type)
         if (!is_lvalue(u->operand)) fail(u->loc, "cannot take the address of this expression");
         return T.pointer_to(t);
       }
@@ -5295,9 +5420,42 @@ class Checker : public InterpHost {
     return out;
   }
 
+  void build_field_index(Type* root, Type* cur, std::vector<int>& path) {
+    for (size_t i = 0; i < cur->fields.size(); ++i) {
+      auto& f = cur->fields[i];
+      path.push_back((int)i);
+      if (!f.anonymous) root->field_index.emplace(f.name, path);
+      if (Type* u = used_struct(f)) build_field_index(root, u, path);
+      path.pop_back();
+    }
+  }
+
   // Finds member `name` of struct t, looking inside anonymous members; appends
   // the field indices that lead to it to `path`.
   Type* find_field(Type* t, const std::string& name, std::vector<int>& path) {
+    if (t->layout_state == Type::LayoutState::Done && t->fields.size() >= 16) {
+      if (!t->field_index_built) {
+        std::vector<int> p;
+        build_field_index(t, t, p);
+        t->field_index_built = true;
+      }
+      auto it = t->field_index.find(name);
+      if (it == t->field_index.end()) return nullptr;
+      Type* cur = t;
+      for (int idx : it->second) {
+        path.push_back(idx);
+        const StructField& f = cur->fields[(size_t)idx];
+        cur = f.type;
+        if (f.is_using && cur->is_pointer() && cur->elem->kind == TypeKind::Struct) cur = cur->elem;
+      }
+      // Return the leaf field's actual type (not dereferenced if the leaf itself is a pointer).
+      Type* leaf_owner = t;
+      for (size_t k = 0; k + 1 < it->second.size(); ++k) {
+        const StructField& f = leaf_owner->fields[(size_t)it->second[k]];
+        leaf_owner = f.is_using && f.type->is_pointer() ? f.type->elem : f.type;
+      }
+      return leaf_owner->fields[(size_t)it->second.back()].type;
+    }
     for (size_t i = 0; i < t->fields.size(); ++i) {
       auto& f = t->fields[i];
       path.push_back((int)i);
@@ -7401,10 +7559,20 @@ class Checker : public InterpHost {
     if (c->callee->kind == NK::Member && static_cast<Member*>(c->callee)->base) {
       auto* m = static_cast<Member*>(c->callee);
       if (Scope* ms = module_of(m->base)) {
-        qualified = module_member(ms, m);
-        from_module = true;
-        qualified_set = ms->syms.at(m->name);  // the head of its overload set
-        c->callee = ast_.make<Ident>(m->loc, m->name);
+        auto it = ms->syms.find(m->name);
+        Symbol* es = it == ms->syms.end() ? nullptr : exported_sym(it->second);
+        if (es) {
+          qualified = es;
+          from_module = true;
+          qualified_set = it->second;  // the head of its overload set
+          c->callee = ast_.make<Ident>(m->loc, m->name);
+        } else if (Found u = find_using(ms, m->name, /*exported_only=*/true, m->loc); u.via) {
+          auto* base = ast_.make<Ident>(m->loc, u.via->name);
+          base->sym = u.via;
+          m->base = base;
+        } else {
+          qualified = module_member(ms, m);  // reports the error
+        }
       } else if (Symbol* cs = member_constant(m)) {  // S.make(...): a procedure (or struct) constant of S
         qualified = cs;
         c->callee = ast_.make<Ident>(m->loc, m->name);
@@ -7492,7 +7660,7 @@ class Checker : public InterpHost {
       lit = static_cast<Ident*>(c->callee)->sym->proc;
     c->proc_type = ct;
     if (lit) note_call(c, lit);
-    if (!ct->c_call)
+    if (!ct->c_call && !(lit && lit->no_context))
       require_context(c->loc, lit ? "calling " + proc_desc(lit) : std::string("calling a procedure value"));
     bind_args(c, ct, lit);
     if (ct->returns.empty()) return T.void_t;

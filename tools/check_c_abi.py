@@ -360,7 +360,7 @@ def signatures(ir):
 
 POSIX_HEADERS = ["fcntl.h", "unistd.h", "sys/types.h", "sys/stat.h", "sys/time.h", "sys/uio.h", "sys/wait.h",
                  "sys/utsname.h", "time.h", "errno.h", "signal.h", "dirent.h", "poll.h", "stdlib.h", "string.h",
-                 "sched.h"]
+                 "sched.h", "dlfcn.h"]
 POSIX_C_STRUCT = {"stat_t": "struct stat"}  # Jai name -> C type (else `struct <name>`)
 
 
@@ -525,6 +525,258 @@ def check_posix_target(build_dir, clang, tmp, verbose, cpu, triple, clang_flags,
     return failures
 
 
+# ---- shipped Linux graphics/multimedia modules (modules/) against installed C headers
+
+def _pkg_cflags(pkg):
+    try:
+        return subprocess.check_output(["pkg-config", "--cflags", pkg], text=True, stderr=subprocess.DEVNULL).split()
+    except (OSError, subprocess.CalledProcessError):
+        return []
+
+
+def _extract_foreign_funcs(paths):
+    """Returns [(jai_name, c_name), ...] for every top-level `#foreign` decl in `paths`."""
+    out = []
+    seen = set()
+    for p in paths:
+        with open(p) as f:
+            src = f.read()
+        for m in re.finditer(r'^(\w+)\s*::\s*\([^\n]*#foreign\s+\w+(?:\s+"([^"]+)")?;', src, re.M):
+            jname, cname = m.group(1), m.group(2) or m.group(1)
+            if jname not in seen:
+                seen.add(jname)
+                out.append((jname, cname))
+    return out
+
+
+# Each entry: (module_name, probe_header, extra_includes, pkg, cflags, binding_files,
+#              structs [(jai_name, c_type, [members])], constants [names])
+GRAPHICS_MODULES = [
+    ("SDL3", "/usr/include/SDL3/SDL.h",
+     ["#include <SDL3/SDL.h>", "#include <SDL3/SDL_vulkan.h>"],
+     "sdl3", ["-D_GNU_SOURCE"], ["SDL3/bindings.jai"],
+     [
+         ("SDL_Rect", "SDL_Rect", ["x", "y", "w", "h"]),
+         ("SDL_FRect", "SDL_FRect", ["x", "y", "w", "h"]),
+         ("SDL_Color", "SDL_Color", ["r", "g", "b", "a"]),
+         ("SDL_FColor", "SDL_FColor", ["r", "g", "b", "a"]),
+         ("SDL_AudioSpec", "SDL_AudioSpec", ["format", "channels", "freq"]),
+         ("SDL_Surface", "SDL_Surface", ["flags", "format", "w", "h", "pitch", "pixels"]),
+         ("SDL_Vertex", "SDL_Vertex", ["position", "color", "tex_coord"]),
+         ("SDL_DisplayMode", "SDL_DisplayMode", ["displayID", "format", "w", "h", "pixel_density", "refresh_rate"]),
+         ("SDL_KeyboardEvent", "SDL_KeyboardEvent", ["type", "timestamp", "windowID", "which", "scancode", "key", "mod", "down", "repeat"]),
+         ("SDL_MouseButtonEvent", "SDL_MouseButtonEvent", ["type", "timestamp", "windowID", "button", "down", "clicks", "x", "y"]),
+         ("SDL_Event", "SDL_Event", []),
+     ],
+     ["SDL_INIT_VIDEO", "SDL_INIT_AUDIO", "SDL_WINDOW_OPENGL", "SDL_WINDOW_VULKAN", "SDL_WINDOW_RESIZABLE",
+      "SDL_EVENT_QUIT", "SDL_EVENT_KEY_DOWN", "SDLK_ESCAPE"]),
+    ("EGL", "/usr/include/EGL/egl.h",
+     ["#include <EGL/egl.h>"],
+     None, [], ["EGL/bindings.jai"],
+     [],
+     ["EGL_OPENGL_API", "EGL_OPENGL_ES_API", "EGL_PBUFFER_BIT", "EGL_NONE", "EGL_SURFACE_TYPE",
+      "EGL_RENDERABLE_TYPE", "EGL_CONTEXT_MAJOR_VERSION", "EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT"]),
+    ("Vulkan", "/usr/include/vulkan/vulkan.h",
+     ["#include <vulkan/vulkan.h>"],
+     None, ["-DVK_USE_PLATFORM_WAYLAND_KHR", "-DVK_USE_PLATFORM_XLIB_KHR", "-DVK_USE_PLATFORM_XCB_KHR"],
+     ["Vulkan/functions.jai"],
+     [
+         ("VkApplicationInfo", "VkApplicationInfo", ["sType", "pNext", "pApplicationName", "applicationVersion", "pEngineName", "engineVersion", "apiVersion"]),
+         ("VkInstanceCreateInfo", "VkInstanceCreateInfo", ["sType", "pNext", "flags", "pApplicationInfo", "enabledLayerCount", "ppEnabledLayerNames", "enabledExtensionCount", "ppEnabledExtensionNames"]),
+         ("VkPhysicalDeviceProperties", "VkPhysicalDeviceProperties", ["apiVersion", "driverVersion", "vendorID", "deviceID", "deviceType", "deviceName", "pipelineCacheUUID", "limits", "sparseProperties"]),
+         ("VkPhysicalDeviceMemoryProperties", "VkPhysicalDeviceMemoryProperties", ["memoryTypeCount", "memoryTypes", "memoryHeapCount", "memoryHeaps"]),
+         ("VkDeviceCreateInfo", "VkDeviceCreateInfo", ["sType", "pNext", "flags", "queueCreateInfoCount", "pQueueCreateInfos", "enabledExtensionCount", "ppEnabledExtensionNames", "pEnabledFeatures"]),
+         ("VkSwapchainCreateInfoKHR", "VkSwapchainCreateInfoKHR", ["sType", "surface", "minImageCount", "imageFormat", "imageColorSpace", "imageExtent", "imageArrayLayers", "imageUsage", "presentMode", "clipped"]),
+         ("VkGraphicsPipelineCreateInfo", "VkGraphicsPipelineCreateInfo", ["sType", "stageCount", "pStages", "pVertexInputState", "layout", "renderPass", "subpass"]),
+         ("VkSubmitInfo", "VkSubmitInfo", ["sType", "waitSemaphoreCount", "commandBufferCount", "signalSemaphoreCount"]),
+         ("VkWaylandSurfaceCreateInfoKHR", "VkWaylandSurfaceCreateInfoKHR", ["sType", "display", "surface"]),
+         ("VkXlibSurfaceCreateInfoKHR", "VkXlibSurfaceCreateInfoKHR", ["sType", "dpy", "window"]),
+         ("VkXcbSurfaceCreateInfoKHR", "VkXcbSurfaceCreateInfoKHR", ["sType", "connection", "window"]),
+     ],
+     ["VK_SUCCESS", "VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO", "VK_QUEUE_GRAPHICS_BIT", "VK_FORMAT_B8G8R8A8_SRGB"]),
+    ("Wayland", "/usr/include/wayland-client.h",
+     ["#include <wayland-client.h>"],
+     None, [], ["Wayland/bindings.jai"],
+     [
+         ("wl_interface", "struct wl_interface", ["name", "version", "method_count", "methods", "event_count", "events"]),
+         ("wl_message", "struct wl_message", ["name", "signature", "types"]),
+         ("wl_list", "struct wl_list", ["prev", "next"]),
+         ("wl_array", "struct wl_array", ["size", "alloc", "data"]),
+         ("wl_argument", "union wl_argument", []),
+     ],
+     ["WL_MARSHAL_FLAG_DESTROY"]),
+    ("X11", "/usr/include/X11/Xlib.h",
+     ["#include <X11/Xlib.h>", "#include <X11/Xutil.h>", "#include <X11/keysym.h>"],
+     None, [], ["X11/bindings.jai"],
+     [
+         ("XKeyEvent", "XKeyEvent", ["type", "serial", "send_event", "display", "window", "root", "subwindow", "time", "x", "y", "state", "keycode"]),
+         ("XButtonEvent", "XButtonEvent", ["type", "display", "window", "x", "y", "state", "button"]),
+         ("XConfigureEvent", "XConfigureEvent", ["type", "display", "event", "window", "x", "y", "width", "height"]),
+         ("XWindowAttributes", "XWindowAttributes", ["x", "y", "width", "height", "depth", "visual", "root", "map_state"]),
+         ("XSetWindowAttributes", "XSetWindowAttributes", ["background_pixel", "border_pixel", "event_mask", "colormap"]),
+         ("XSizeHints", "XSizeHints", ["flags", "x", "y", "width", "height", "min_width", "min_height"]),
+         ("XVisualInfo", "XVisualInfo", ["visual", "visualid", "screen", "depth", "bits_per_rgb"]),
+         ("XImage", "XImage", ["width", "height", "format", "data", "byte_order", "bitmap_unit", "depth", "bytes_per_line", "bits_per_pixel"]),
+         ("XEvent", "XEvent", []),
+     ],
+     ["KeyPress", "KeyRelease", "ButtonPress", "Expose", "StructureNotifyMask", "ExposureMask", "KeyPressMask", "XK_Escape"]),
+    ("FreeType", "/usr/include/freetype2/ft2build.h",
+     ["#include <ft2build.h>", "#include FT_FREETYPE_H"],
+     "freetype2", [], ["FreeType/bindings.jai"],
+     [
+         ("FT_Vector", "FT_Vector", ["x", "y"]),
+         ("FT_BBox", "FT_BBox", ["xMin", "yMin", "xMax", "yMax"]),
+         ("FT_Matrix", "FT_Matrix", [("xx_", "xx"), "xy", "yx", "yy"]),
+         ("FT_Bitmap", "FT_Bitmap", ["rows", "width", "pitch", "buffer", "num_grays", "pixel_mode"]),
+         ("FT_Glyph_Metrics", "FT_Glyph_Metrics", ["width", "height", "horiBearingX", "horiBearingY", "horiAdvance"]),
+         ("FT_Size_Metrics", "FT_Size_Metrics", ["x_ppem", "y_ppem", "x_scale", "y_scale", "ascender", "descender", "height"]),
+         ("FT_GlyphSlotRec", "FT_GlyphSlotRec", ["library", "face", "metrics", "advance", "format", "bitmap", "bitmap_left", "bitmap_top"]),
+         ("FT_FaceRec", "FT_FaceRec", ["num_faces", "face_index", "face_flags", "num_glyphs", "family_name", "style_name", "glyph", "size"]),
+     ],
+     ["FT_LOAD_DEFAULT", "FT_LOAD_RENDER", "FT_RENDER_MODE_NORMAL", "FT_PIXEL_MODE_GRAY"]),
+    ("GL", "/usr/include/GL/glcorearb.h",
+     ["#include <GL/glcorearb.h>"],
+     None, ["-DGL_GLEXT_PROTOTYPES"], [],
+     [],
+     ["GL_COLOR_BUFFER_BIT", "GL_DEPTH_BUFFER_BIT", "GL_TRIANGLES", "GL_FLOAT", "GL_UNSIGNED_BYTE",
+      "GL_RGBA", "GL_VERSION", "GL_VERTEX_SHADER", "GL_FRAGMENT_SHADER", "GL_ARRAY_BUFFER",
+      "GL_STATIC_DRAW", "GL_TRUE", "GL_FALSE", "GL_NO_ERROR"]),
+    ("GLES3", "/usr/include/GLES3/gl32.h",
+     ["#include <GLES3/gl32.h>"],
+     None, ["-DGL_GLEXT_PROTOTYPES"], [],
+     [],
+     ["GL_COLOR_BUFFER_BIT", "GL_TRIANGLES", "GL_FLOAT", "GL_RGBA", "GL_VERSION",
+      "GL_VERTEX_SHADER", "GL_FRAGMENT_SHADER", "GL_ARRAY_BUFFER", "GL_STATIC_DRAW", "GL_NO_ERROR"]),
+]
+
+
+def check_graphics_modules(build_dir, clang, tmp, verbose):
+    """Checks the shipped Linux modules in modules/ against installed C headers."""
+    if sys.platform != "linux":
+        print("Linux modules: not checked (needs a Linux host)")
+        return 0
+    mod_root = os.path.join(REPO, "modules")
+    ojay = os.path.join(build_dir, "bin", "ojay-x86_64")
+    total_failures = 0
+    for mod, probe, includes, pkg, base_cflags, binding_files, structs, constants in GRAPHICS_MODULES:
+        cflags = list(base_cflags)
+        if pkg:
+            cflags += _pkg_cflags(pkg)
+        if not os.path.isfile(probe) and not any(
+            os.path.isfile(os.path.join(f[2:], os.path.basename(probe))) for f in cflags if f.startswith("-I")
+        ):
+            print(f"{mod} module: not checked (headers not installed)")
+            continue
+        funcs = _extract_foreign_funcs([os.path.join(mod_root, bf) for bf in binding_files])
+
+        keys, exprs = [], []
+        for jname, ctype, members in structs:
+            keys.append(f"struct {jname}")
+            exprs.append(f"(long long)sizeof({ctype})")
+            for m in members:
+                jm, cm = m if isinstance(m, tuple) else (m, m)
+                keys.append(f"member {jname}.{jm}")
+                exprs.append(f"(long long)offsetof({ctype}, {cm})")
+                keys.append(f"size {jname}.{jm}")
+                exprs.append(f"(long long)sizeof((({ctype} *)0)->{cm})")
+        for k in constants:
+            keys.append(f"const {k}")
+            exprs.append(f"(long long)({k})")
+
+        c = list(includes) + ["#include <stddef.h>", "#include <stdint.h>"]
+        if exprs:
+            c.append("long long layout_values[] = {" + ", ".join(exprs) + "};")
+        if funcs:
+            # Undefine C convenience macros (e.g. `#define SDL_memcpy memcpy`) so `&fn`
+            # checks the real exported symbol declared in the header.
+            c += [f"#undef {cname}" for _, cname in funcs]
+            c.append("void *refs[] = {" + ", ".join(f"(void *)&{cname}" for _, cname in funcs) + "};")
+        c_path = os.path.join(tmp, f"gfx_{mod}.c")
+        with open(c_path, "w") as f:
+            f.write("\n".join(c) + "\n")
+        r = subprocess.run([clang, "--target=x86_64-pc-linux-gnu"] + cflags + ["-O0", "-w", "-S", "-emit-llvm", "-o", "-", c_path],
+                           capture_output=True, text=True)
+        if r.returncode:
+            print(f"{mod} module: clang failed:\n{r.stderr}")
+            total_failures += 1
+            continue
+        want_layout = []
+        if exprs:
+            m = re.search(r"^@layout_values = .*?\[\d+ x i64\] \[(.*)\]", r.stdout, re.M)
+            values = re.findall(r"i64 (-?\d+)", m.group(1)) if m else []
+            if len(values) != len(keys):
+                print(f"{mod} module: could not read layout values from clang's IR")
+                total_failures += 1
+                continue
+            want = {}
+            for key, v in zip(keys, values):
+                kind, name = key.split(" ", 1)
+                if kind == "size":
+                    want["member " + name] = want["member " + name] + " " + v
+                else:
+                    want[key] = v
+            want_layout = [f"{k} {v}" for k, v in want.items()]
+        want_sigs = signatures("\n".join(l for l in r.stdout.splitlines()
+                                         if l.startswith("declare") or re.match(r"^%\S+ = type ", l)))
+
+        jai = ['#import "Basic";', f'#import "{mod}";',
+               "show_size :: (T: Type, name: string) {",
+               "    info := cast(*Type_Info_Struct) T;",
+               '    print("struct % %\\n", name, info.runtime_size);',
+               "}",
+               "show_member :: (T: Type, name: string, field: string) {",
+               "    info := cast(*Type_Info_Struct) T;",
+               "    for info.members {",
+               "        if it.name == field {",
+               '            print("member %.% % %\\n", name, field, it.offset_in_bytes, it.type.runtime_size);',
+               "            return;",
+               "        }",
+               "    }",
+               "}", "#run {"]
+        for jname, _, members in structs:
+            jai.append(f'    show_size({jname}, "{jname}");')
+            for mem in members:
+                jm = mem[0] if isinstance(mem, tuple) else mem
+                jai.append(f'    show_member({jname}, "{jname}", "{jm}");')
+        for k in constants:
+            jai.append(f'    print("const {k} %\\n", cast(s64) {k});')
+        jai += ["}", "main :: () {"]
+        for i, (jname, _) in enumerate(funcs):
+            jai.append(f"    ref_{i} := {jname};")
+        jai.append("}")
+        jai_path = os.path.join(tmp, f"gfx_{mod}.jai")
+        ir_path = os.path.join(tmp, f"gfx_{mod}.ll")
+        with open(jai_path, "w") as f:
+            f.write("\n".join(jai) + "\n")
+        r = subprocess.run([ojay, "--emit-llvm", "-o", ir_path, jai_path], capture_output=True, text=True)
+        if r.returncode:
+            print(f"{mod} module: ojay failed:\n{r.stderr}")
+            total_failures += 1
+            continue
+        got_layout = r.stdout.splitlines()
+        with open(ir_path) as f:
+            got_sigs = signatures(f.read())
+
+        failures = 0
+        want_s, got_s = set(want_layout), set(got_layout)
+        for line in sorted(want_s - got_s):
+            failures += 1
+            key = " ".join(line.split()[:2])
+            mine = [g for g in got_layout if g.startswith(key + " ")]
+            print(f"MISMATCH [{mod}] C headers: {line}\n   {mod}: {mine[0] if mine else '(missing)'}")
+        for jname, cname in funcs:
+            g, w = got_sigs.get(cname), want_sigs.get(cname)
+            if g != w:
+                failures += 1
+                print(f"MISMATCH [{mod}] {jname} ({cname})\n   ojay:  {g}\n   clang: {w}")
+            elif verbose:
+                print(f"ok [{mod}] {jname}: {g}")
+        print(f"{mod} module: {len(funcs)} functions, {len(structs)} structs and {len(constants)} constants "
+              f"({len(want_layout) + len(funcs)} checks), {failures} differ from the C headers")
+        total_failures += failures
+    return total_failures
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--build-dir", default=os.path.join(REPO, "build"))
@@ -620,8 +872,9 @@ def main():
                 print(f"ok [{lib}] {name}: {g}")
     print(f"{rt_checked - rt_failures} runtime entry points match the runtime libraries, {rt_failures} differ")
     posix_failures = check_posix(args.build_dir, clang, tmp, args.verbose) or 0
+    gfx_failures = check_graphics_modules(args.build_dir, clang, tmp, args.verbose) or 0
     shutil.rmtree(tmp, ignore_errors=True)
-    return 1 if failures or rt_failures or posix_failures else 0
+    return 1 if failures or rt_failures or posix_failures or gfx_failures else 0
 
 
 if __name__ == "__main__":

@@ -29,6 +29,4 @@ What is implemented is documented in `README.md`; this file lists only what is n
 - [ ] RTOS support beyond the Cortex-M33 under FreeRTOS and Zephyr: RISC-V (the ESP32-C6 under
       ESP-IDF's FreeRTOS or Zephyr), other RTOSes (a glue file implementing
       `runtime/rtos/ojay_rtos.h`), the File module under an RTOS (no semihosting there)
-- [ ] A context for `#c_call` procedures that C calls before any Jai code ran (Jai's
-      `#Context`: a default-initialized `Context` that works, with its own temporary storage)
 - [ ] More RISC-V chips beyond the ESP32-C6

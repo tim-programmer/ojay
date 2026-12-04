@@ -3182,7 +3182,15 @@ class Machine {
         if (e->kind != NK::Directive) eval_any(e);  // #assert / #run: done by the checker
         return Flow::Normal;
       }
-      case NK::Decl: exec_decl(static_cast<Decl*>(s)); return Flow::Normal;
+      case NK::Decl: {
+        auto* d = static_cast<Decl*>(s);
+        exec_decl(d);
+        for (Stmt* x : d->extra_stmts) {
+          Flow fl = exec(x);
+          if (fl != Flow::Normal) return fl;
+        }
+        return Flow::Normal;
+      }
       case NK::Using: return Flow::Normal;
       case NK::Assign: exec_assign(static_cast<Assign*>(s)); return Flow::Normal;
       case NK::If: {
@@ -3746,7 +3754,7 @@ class Machine {
   Val eval_unary(Unary* u) {
     switch (u->op) {
       case UnOp::AddrOf:
-        if (u->operand->type->is_proc()) return eval(u->operand);
+        if (u->type->is_proc()) return eval(u->operand);
         return make_ptr(lval(u->operand));
       case UnOp::Deref: return load(get_ptr(eval(u->operand)), u->type, u->loc);
       case UnOp::Not: return make_bool(!truth(eval(u->operand), u->operand->type));

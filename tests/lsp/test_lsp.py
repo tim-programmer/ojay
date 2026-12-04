@@ -428,6 +428,46 @@ def main():
     check(c.wait_diagnostics(MAIN) == [], "#if CPU with the arm32 target")
     c.close()
 
+    # ---- shipped on-disk modules (lib/ojay/modules): auto-discovery, hover, definition,
+    #      exported `using` completion, and signature help on SDL3 + GL
+    gfx_src = (
+        '#import "Basic";\n'
+        '#import "SDL3";\n'
+        '#import "GL";\n'
+        'main :: () {\n'
+        '    win := SDL_CreateWindow("demo", 640, 480, SDL_WINDOW_OPENGL);\n'
+        '    glClear(GL_COLOR_BUFFER_BIT);\n'
+        '    if win  SDL_DestroyWindow(win);\n'
+        '}\n'
+    )
+    c = Client(server)
+    c.open(MAIN, gfx_src)
+    check(c.wait_diagnostics(MAIN) == [], "shipped SDL3 + GL modules check with no diagnostics")
+    h = hover_text(c.at("textDocument/hover", MAIN, 4, gfx_src.split("\n")[4].index("SDL_CreateWindow") + 2))
+    check("SDL_CreateWindow" in h and "SDL_Window" in h, f"hover on SDL_CreateWindow: {h!r}")
+    d = c.at("textDocument/definition", MAIN, 4, gfx_src.split("\n")[4].index("SDL_CreateWindow") + 2)
+    check(d and d["uri"].endswith("/SDL3/bindings.jai"), f"definition of SDL_CreateWindow: {d!r}")
+    h = hover_text(c.at("textDocument/hover", MAIN, 5, gfx_src.split("\n")[5].index("glClear") + 2))
+    check("glClear" in h, f"hover on exported using proc glClear: {h!r}")
+    d = c.at("textDocument/definition", MAIN, 5, gfx_src.split("\n")[5].index("glClear") + 2)
+    check(d and d["uri"].endswith("/GL/bindings.jai"), f"definition of glClear: {d!r}")
+
+    gfx_comp = gfx_src.replace("    if win", "    glCl\n    if win")
+    c.change(MAIN, gfx_comp)
+    c.wait_diagnostics(MAIN)
+    got = labels(c.at("textDocument/completion", MAIN, 6, len("    glCl")))
+    check("glClear" in got and got["glClear"].get("kind") == 3, f"completion includes exported using glClear: {'glClear' in got}")
+    check("SDL_CreateWindow" in got and got["SDL_CreateWindow"].get("kind") == 3,
+          f"completion includes SDL_CreateWindow: {'SDL_CreateWindow' in got}")
+
+    gfx_sig = gfx_src.replace("    if win", '    _w := SDL_CreateWindow("a", \n    if win')
+    c.change(MAIN, gfx_sig)
+    c.wait_diagnostics(MAIN)
+    sig = c.at("textDocument/signatureHelp", MAIN, 6, len('    _w := SDL_CreateWindow("a", '))
+    check(sig and sig["signatures"][0]["label"].startswith("SDL_CreateWindow ::") and sig["activeParameter"] == 1,
+          f"signature help on SDL_CreateWindow: {sig!r}")
+    c.close()
+
     print(f"lsp: {'all checks passed' if not failures else str(len(failures)) + ' failed'}", flush=True)
     sys.exit(1 if failures else 0)
 

@@ -1,0 +1,7 @@
+ct=24
+local=100
+global=18
+struct=15
+deref=6
+nested=22 36
+addr=18 22
