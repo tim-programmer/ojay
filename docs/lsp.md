@@ -21,7 +21,9 @@ input and output) built on the compilers' front end, for editors.
   on what the last check knew, by name, so it also works in a line still being
   typed.
 * **Signature help**: Shows the parameters of the procedure (each overload)
-  whose call the cursor is in, and which argument it is at.
+  whose call the cursor is in, and which argument it is at. The procedures
+  built into the compiler (`print`, `size_of`, `New`, `array_add`, `sqrt`, ...)
+  have signatures too, also in their hover.
 * **Find references and rename**: Covers every use the checker resolved, in
   every file of the checked programs: declarations, uses, struct members (`p.x`,
   `.{x = 1}`), enum members, and named arguments (`f(a = 1)`). Rename refuses
@@ -29,8 +31,16 @@ input and output) built on the compilers' front end, for editors.
   `print`), names that are not identifiers, and a rename while a check is
   running (the positions would be the old text's). It cannot see names in code
   that is not checked: strings made into code (`#insert "..."`, `#code` that is
-  never inserted), and templates of polymorphic procedures and macros that
-  nothing instantiates.
+  never inserted).
+* **Templates nothing instantiates**: A polymorphic procedure that nothing
+  calls, and a macro that nothing expands, are checked as if they were called
+  (in the files the editor shows, not in the shipped modules): their type
+  variables are types of their own (`x: $T`), their compile-time parameters
+  (`$N`) and a macro's parameters ordinary ones. So hover, definitions,
+  completion, references and inlay hints work in them as well. What depends on
+  the type (`a + b` for `a: T`) or on a caller (`` `x `` in a macro) is not
+  known there, `#run` does not run, and no errors are reported from them (only
+  their instances' and expansions' are).
 * **Semantic highlighting**: Tells procedures, macros, structs, enums and their
   members, other types, modules, parameters, variables, and constants
   (`readonly`) apart, marks declarations, and marks what is built into the
@@ -39,9 +49,14 @@ input and output) built on the compilers' front end, for editors.
   polymorphic procedure, each instance's: `: s64 | float32`), the parameter a
   literal argument is for (`scale(value: 1.5, factor: 2)`), and whether an `#if`
   is taken (`#if true: CPU == .X64`).
-* **Expansions**: Hovering over an `#insert` shows the code it inserted (also
+* **Expansions**: Hovering over an `#insert` shows the code it inserted (a
+  string, or a Code value, printed from the checked syntax tree; also
   `add_build_string`'s build strings, where they are added), and over a macro's
-  call the macro's body. The custom request `ojay/expansion`
+  call what it expanded to: the macro's parameters declared with the arguments,
+  then its body as checked, with the `#insert`s in it replaced by what they
+  inserted, and of each `#if` the branch taken. Code expanded more than once
+  (in a macro or a polymorphic procedure) shows each different expansion. The
+  custom request `ojay/expansion`
   (`{textDocument, position}` → `{title, text}` or `null`) gives the same to
   editors, for a command that shows it as a document.
 
@@ -68,9 +83,6 @@ ojay-lsp [--target x86_64|arm32|riscv32] [--main main.jai]... [-- <compiler opti
   (relative `mainFiles` are relative to the workspace's root).
 * **Positions**: UTF-16 code units, or UTF-8 when the client offers it
   (`positionEncoding`).
-* **Current limits** (see [`TODO.md`](../TODO.md)): Templates of polymorphic
-  procedures and macros are known through their instances (code no call
-  instantiates has none).
 * **Debugging and testing**: `ojay-lsp --dump-analysis <file.jai> [<options>]`
   prints what one check gives (files, diagnostics, names and their definitions,
   the outline) as JSON. `tests/lsp/test_lsp.py` is a client that tests the
@@ -81,11 +93,13 @@ ojay-lsp [--target x86_64|arm32|riscv32] [--main main.jai]... [-- <compiler opti
 ### Visual Studio Code
 
 `editors/vscode` is a VS Code extension (see
-[`editors/vscode/README.md`](../editors/vscode/README.md) for how to build and
-install it): a TextMate grammar for highlighting without the server, `ojay-lsp`
-started for `.jai` files with settings for its target, main files, and compiler
-options, and the commands **Jai: Show Expansion** and **Jai: Restart Language
-Server**.
+[`editors/vscode/README.md`](../editors/vscode/README.md) for how to build,
+test, install and publish it): a TextMate grammar for highlighting without the
+server, `ojay-lsp` started for `.jai` files with settings for its target, main
+files, and compiler options, and the commands **Jai: Show Expansion** and
+**Jai: Restart Language Server**. Its tests (`npm test` there, or
+`tests/run_tests.py --filter vscode`) run in an Extension Host of the VS Code
+installed, against the `ojay-lsp` built.
 
 ### Neovim
 

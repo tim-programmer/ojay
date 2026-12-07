@@ -194,6 +194,93 @@ class Checker : public InterpHost {
     finish_program();
   }
   bool external_complete() const { return message_state_.complete; }
+
+  // SemaSession::check_templates.
+  void check_templates(const std::function<bool(SourceLoc)>& wanted) {
+    std::unordered_set<const ProcLit*> instantiated;
+    for (auto& [p, in] : poly_instances_)
+      if (in.tmpl && in.tmpl->proc) instantiated.insert(in.tmpl->proc);
+    size_t warnings = prog_.warnings.size();
+    std::set<std::tuple<uint32_t, uint32_t, uint32_t>> done;  // (by place: copies of a template are one)
+    for (int round = 0; round < 8; ++round) {  // (templates in the templates checked: the next round)
+      std::vector<Symbol*> todo;
+      for (size_t i = 0; i < prog_.symbols.size(); ++i) {
+        Symbol* s = prog_.symbols[i].get();
+        if (!s->proc || s->poisoned || s->proc->loc.line == 0 || poly_instances_.count(s->proc) ||
+            !wanted(s->proc->loc))
+          continue;
+        bool poly = s->kind == SymKind::PolyProc;
+        bool macro = s->kind == SymKind::Proc && s->proc->is_macro;
+        if (poly ? instantiated.count(s->proc) > 0 : !macro || expanded_macros_.count(s->proc)) continue;
+        if (!done.insert({s->proc->loc.file, s->proc->loc.line, s->proc->loc.col}).second) continue;
+        todo.push_back(s);
+      }
+      if (todo.empty()) break;
+      for (Symbol* s : todo) check_template(s);
+    }
+    prog_.warnings.resize(warnings);
+  }
+
+ private:
+  bool in_template_ = false;  // checking a template (check_templates): its type variables are PolyVars
+  std::unordered_set<const ProcLit*> expanded_macros_;  // the macros some call expanded
+
+  // A copy of polymorphic procedure or macro `tmpl`, checked as a procedure:
+  // its type variables are Polymorphic_Variable types, its compile-time
+  // parameters ($N) and a macro's parameters ordinary ones. Errors are dropped.
+  void check_template(Symbol* tmpl) {
+    ErrorSink drop;  // (one per template: the limit on errors)
+    ErrorSinkScope sink(&drop);
+    Context saved = save();
+    bool saved_in_run = in_run_operand_;
+    in_run_operand_ = false;
+    in_template_ = true;
+    try {
+      resolve(tmpl);
+      ProcLit* src = tmpl->proc;
+      Bindings b;
+      if (src->is_poly) {
+        b = poly_vars(src);
+        for (PolyBinding& x : b) {
+          bool value = false;
+          for (Decl* d : src->params) value |= (d->is_baked || d->auto_bake) && d->names[0].name == x.name;
+          if (value) {
+            x.runtime = true;  // (not declared by the bindings: an ordinary parameter)
+            continue;
+          }
+          x.bound = true;
+          x.type = T.poly_var(x.name);
+        }
+      }
+      auto* p = static_cast<ProcLit*>(clone_expr(ast_, src));
+      p->is_poly = p->poly_returns = p->is_macro = false;
+      p->modify = nullptr;
+      for (Decl* d : p->params) d->is_baked = d->auto_bake = false;
+      Scope* tscope = tmpl->scope ? tmpl->scope : global_;
+      scope_ = bind_scope(tscope, b);  // (as with_bindings)
+      proc_ = tscope->proc;
+      loops_.clear();
+      defer_depth_ = 0;
+      macros_.clear();
+      define_proc(p, /*for_codegen=*/false);
+      if (p->body && !p->body_checked) {
+        p->body_checked = true;
+        attempt([&] { check_proc_body_inner(p); }, [] {});
+      }
+    } catch (const CompileError&) {
+    } catch (const Poisoned&) {
+    }
+    try {
+      finish_checking();  // (what it made others want)
+    } catch (const CompileError&) {
+    } catch (const Poisoned&) {
+    }
+    in_template_ = false;
+    restore(saved);
+    in_run_operand_ = saved_in_run;
+  }
+
+ public:
   void external_add(const std::string& text, bool is_file, SourceLoc loc) { compiler_add_build_string(text, is_file, loc); }
 
  private:
@@ -522,6 +609,13 @@ class Checker : public InterpHost {
   }
 
   // `p` is used by the code being checked.
+  // The #run interpreter (never while a template is checked for an editor:
+  // its values are Polymorphic_Variables).
+  ConstValue interp_run(Expr* e, SourceLoc loc, bool want_value) {
+    if (in_template_) fail(loc, "(a template: nothing runs)");
+    return interp_.run(e, loc, want_value);
+  }
+
   void want_proc(ProcLit* p) {
     if (p->registered || p->is_macro) return;
     if (!comptime_) return register_proc(p);
@@ -1152,8 +1246,8 @@ class Checker : public InterpHost {
 
   // The types of overload sets and polymorphic type variables: Type values
   // (type_of) describe them, but nothing has them.
-  static bool only_described(const Type* t) {
-    return t->kind == TypeKind::OverloadSet || t->kind == TypeKind::PolyVar;
+  bool only_described(const Type* t) const {
+    return t->kind == TypeKind::OverloadSet || (t->kind == TypeKind::PolyVar && !in_template_);
   }
   static constexpr const char* only_described_why = " (only Type values describe it; nothing has it)";
 
@@ -1634,7 +1728,7 @@ class Checker : public InterpHost {
       return statement ? T.void_t : t;
     }
     if (statement) {
-      if (!d->operand->is_const()) interp_.run(d->operand, d->loc, false);
+      if (!d->operand->is_const()) interp_run(d->operand, d->loc, false);
       d->type = T.void_t;
       return T.void_t;
     }
@@ -1643,7 +1737,7 @@ class Checker : public InterpHost {
       return t;
     }
     complete_type(t, d->loc);
-    d->cv = interp_.run(d->operand, d->loc, true);
+    d->cv = interp_run(d->operand, d->loc, true);
     want_const_procs(d->cv);
     if (d->cv.kind == ConstValue::None) fail(d->loc, "#run expression does not produce a value");
     return t;
@@ -1726,12 +1820,12 @@ class Checker : public InterpHost {
   ConstValue host_eval(Expr* x, SourceLoc loc, Type* t, bool statement) {
     ContextGuard guard(*this);
     if (statement) {
-      if (!x->is_const()) interp_.run(x, loc, false);
+      if (!x->is_const()) interp_run(x, loc, false);
       return ConstValue{};
     }
     if (x->is_const()) return x->cv;
     complete_type(t, loc);
-    ConstValue v = interp_.run(x, loc, true);
+    ConstValue v = interp_run(x, loc, true);
     if (v.kind == ConstValue::None) fail(loc, "#run expression does not produce a value");
     return v;
   }
@@ -3382,6 +3476,7 @@ class Checker : public InterpHost {
         auto* si = static_cast<StaticIf*>(s);
         bool taken = eval_static_cond(si->cond);
         si->taken = taken ? 1 : 0;
+        si->in_template = in_template_;
         for (Stmt* x : taken ? si->then_s : si->else_s) check_stmt(x);
         return;
       }
@@ -7190,6 +7285,7 @@ class Checker : public InterpHost {
         return 0;
       }
       const CodeEntry& c = code_entry(v);
+      ins->from_code = true;
       if (c.block) blk->stmts = static_cast<Block*>(clone_stmt(ast_, c.block))->stmts;
       else blk->stmts.push_back(ast_.make<ExprStmt>(c.expr->loc, clone_expr(ast_, c.expr)));
       if (ins->remove_code) insert_removes_.push_back({ins->remove_code, save(), in_run_operand_});
@@ -7227,7 +7323,9 @@ class Checker : public InterpHost {
       x = clone_expr(ast_, c.expr);
       e = x;
       Type* t = nullptr;
+      d->inserted = x;
       in_insert_scope(c, d->insert_scope, d->scope_target, [&] { t = check(e, hint); });
+      d->inserted = e;  // (what checking it made of it)
       return t;
     });
   }
@@ -7292,6 +7390,7 @@ class Checker : public InterpHost {
                                    macros_[0].exp->macro->name, "' at ", sm_.describe(macros_[0].exp->loc)));
     }
     c->proc_type = m->type;
+    expanded_macros_.insert(m);
     bind_args(c, m->type, m);  // in the caller's context
     auto* body = ast_.make<Block>(c->loc);
     auto* x = ast_.make<MacroExpansion>(c->loc, m, body);
@@ -7469,7 +7568,7 @@ class Checker : public InterpHost {
     for (Expr* a : args) call->args.push_back(Arg{"", loc, a});
     Expr* e = call;
     check(e, nullptr);
-    ConstValue v = interp_.run(e, loc, true);
+    ConstValue v = interp_run(e, loc, true);
     ModifyResult r;
     const auto& es = *v.elems;
     r.ok = es.at(0).b;
@@ -8745,6 +8844,7 @@ void SemaSession::add_build_file(const std::string& path, SourceLoc loc) {
 }
 void SemaSession::finish() { impl_->c.external_finish(); }
 bool SemaSession::complete() const { return impl_->c.external_complete(); }
+void SemaSession::check_templates(const std::function<bool(SourceLoc)>& wanted) { impl_->c.check_templates(wanted); }
 
 void analyze(AstContext& ast, SourceManager& sm, TypeTable& types, Program& prog, const SemaOptions& opts) {
   SemaSession(ast, sm, types, prog, opts).run();

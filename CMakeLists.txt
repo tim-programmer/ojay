@@ -50,6 +50,7 @@ add_library(ojay_core STATIC
   src/lexer.cpp
   src/parser.cpp
   src/ast_clone.cpp
+  src/ast_print.cpp
   src/types.cpp
   src/sema.cpp
   src/interp.cpp

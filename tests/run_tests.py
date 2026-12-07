@@ -46,6 +46,9 @@ tests/errors/*.jai  must fail to compile; the first line `// ERROR: text`
 tests/lsp/          tests/lsp/test_lsp.py: a client of ojay-lsp (the language server)
                     checking its diagnostics, hover, definitions and symbols on
                     tests/lsp/project (--filter lsp runs only it).
+editors/vscode/test the VS Code extension's tests, in an Extension Host of the
+                    VS Code installed (it opens a window): only with
+                    --filter vscode (node test/run.js there does the same).
 tests/regs2jai/     tools/regs2jai.py: each X_svd_test.jai / X_h_test.jai is
                     run like a run test, with the conversion of X.svd / X.h
                     next to it.
@@ -659,6 +662,19 @@ def main():
             passed += 1
             if args.verbose:
                 print("ok   tests/lsp [lsp]")
+
+    if args.filter == "vscode":  # the VS Code extension in an Extension Host (opens a window: only when asked)
+        env = dict(os.environ, OJAY_LSP=os.path.join(os.path.abspath(args.build_dir), "bin", "ojay-lsp"))
+        r = subprocess.run(["node", os.path.join(ROOT, "..", "editors", "vscode", "test", "run.js")],
+                           capture_output=True, env=env)
+        out = (r.stdout + r.stderr).decode(errors="replace")
+        if r.returncode != 0:
+            failures.append(("editors/vscode", "vscode",
+                             "\n".join(l for l in out.splitlines() if "FAIL" in l or "vscode" in l) or out[-3000:]))
+        else:
+            passed += 1
+            if args.verbose:
+                print("ok   editors/vscode [vscode]")
 
     rtos_notes = []
     if not args.filter or args.filter == "rtos":

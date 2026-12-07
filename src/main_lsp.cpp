@@ -4,10 +4,8 @@
 // else each open file that no other checked program loads. Each check runs in
 // a child process (fork), so a crash, a #run that prints, or a slow program
 // cannot disturb the server; a change while one runs restarts it. The child
-// sends its EditorAnalysis (driver.h) back as JSON.
-//
-// Phase 1 and 2 of the language server (TODO.md): diagnostics, hover, go to
-// definition and document symbols.
+// sends its EditorAnalysis (driver.h) back as JSON. What it offers: see
+// docs/lsp.md.
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
@@ -1204,7 +1202,8 @@ void usage(std::ostream& os) {
   os << "usage: ojay-lsp [--target x86_64|arm32|riscv32] [--main <file.jai>]... [-- <compiler options>]\n"
      << "\n"
      << "A language server for Jai (the Language Server Protocol over standard input and output),\n"
-     << "on the ojay compilers' front end: diagnostics, hover, go to definition, document symbols.\n"
+     << "on the ojay compilers' front end: diagnostics, hover, go to definition, outline, completion,\n"
+     << "signature help, references, rename, semantic tokens, inlay hints, expansions (ojay/expansion).\n"
      << "\n"
      << "  --target <arch>   the compiler whose target to check for (default x86_64); its #if CPU / OS\n"
      << "  --main <file>     a main program to check (repeatable); without one, each open file that\n"

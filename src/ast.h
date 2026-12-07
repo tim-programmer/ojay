@@ -408,6 +408,7 @@ struct DirectiveExpr : Expr {
   Expr* scope_target = nullptr;
   bool stallable = false;  // `#run,stallable`: runs once the rest of the program is typechecked (message loop)
   bool host = false;       // `#run,host`: checked and run with the host's settings (CPU, OS, pointer size)
+  Expr* inserted = nullptr;  // sema: `#insert` of Code as an expression: the checked expression it became
   DirectiveExpr(SourceLoc l, std::string n, Expr* e) : Expr(NK::Directive, l), name(std::move(n)), operand(e) {}
 };
 
@@ -617,6 +618,7 @@ struct StaticIf : Stmt {
   std::vector<Stmt*> then_s;
   std::vector<Stmt*> else_s;
   int taken = -1;  // sema: 1 = then, 0 = else
+  bool in_template = false;  // sema: decided while a template was checked for an editor (not really decided)
   StaticIf(SourceLoc l, Expr* c) : Stmt(NK::StaticIf, l), cond(c) {}
 };
 
@@ -633,6 +635,7 @@ struct Insert : Stmt {
   bool insert_scope = false;     // `#insert,scope(target) x;` (see DirectiveExpr)
   Expr* scope_target = nullptr;
   Block* result = nullptr;
+  bool from_code = false;  // sema: the operand was Code (not a string)
   Insert(SourceLoc l, Expr* e) : Stmt(NK::Insert, l), operand(e) {}
 };
 
@@ -677,6 +680,11 @@ class AstContext;
 using CloneMap = std::unordered_map<const Node*, Node*>;
 Expr* clone_expr(AstContext& ast, const Expr* e, CloneMap* map = nullptr);
 Stmt* clone_stmt(AstContext& ast, const Stmt* s, CloneMap* map = nullptr);
+
+// Syntax trees as source text (ast_print.cpp), for editor tools. Rewrites the
+// checker made print as what they stand for (an #insert: what it inserted).
+std::string print_expr(const Expr* e);
+std::string print_stmts(const std::vector<Stmt*>& stmts);
 
 class AstContext {
  public:

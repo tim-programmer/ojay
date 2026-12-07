@@ -440,6 +440,7 @@ class Compilation {
   // Loads the program and sets up its analysis (throws CompileError).
   void load(const std::function<void(Loader&)>& load);
   SemaSession& sema() { return *sema_; }
+  bool has_sema() const { return sema_ != nullptr; }
   void print_note();
   void print_warnings_now() {
     print_warnings(sh_.sm, prog);
@@ -946,6 +947,23 @@ int run_driver(int argc, char** argv, const TargetDesc& target, EditorAnalysis* 
   Compilation main(shared, o, o.input, 1, workspaces);
   int rc = main.run([&](Loader& l) { l.load_main(o.input); });
   if (editor_out) {  // an editor's check: the main program only
+    // The templates nothing instantiated, in the files the editor shows (not
+    // the shipped modules' it has not opened), for the names in them.
+    auto wanted = [&](SourceLoc loc) {
+      while (loc.line != 0 && loc.file < shared.sm.count() && shared.sm.get(loc.file).origin.line != 0)
+        loc = shared.sm.get(loc.file).origin;
+      if (loc.line == 0 || loc.file >= shared.sm.count()) return false;
+      const std::string& path = shared.sm.get(loc.file).path;
+      if (path.empty() || path[0] == '<') return false;
+      if (g_editor->overlays && g_editor->overlays->count(path)) return true;
+      for (const std::string& d : o.sys_module_dirs)
+        if (path.size() > d.size() && path.compare(0, d.size(), d) == 0 && path[d.size()] == '/') return false;
+      return true;
+    };
+    try {
+      if (main.has_sema()) main.sema().check_templates(wanted);
+    } catch (...) {  // (whatever went wrong there, the analysis so far stands)
+    }
     fill_editor_analysis(*editor_out, shared.sm, main.ast(), main.prog, *shared.types, o.sys_module_dirs,
                          absolute_path(o.input));
     return rc;
@@ -991,6 +1009,65 @@ EditorAnalysis analyze_for_editor(const std::vector<std::string>& args, const Ta
 }
 
 namespace {
+
+// The signatures of the procedures built into the compiler (as a call may
+// be written: parameters `name: type`, with ` = default` where one may be
+// left out), for hover and signature help.
+struct BuiltinSignature {
+  std::vector<std::string> params;
+  std::string returns;  // empty: none
+};
+const BuiltinSignature* builtin_signature(const std::string& name) {
+  static const std::map<std::string, BuiltinSignature> table = {
+      {"size_of", {{"T: Type"}, "s64"}},
+      {"type_of", {{"expression: Any"}, "Type"}},
+      {"type_info", {{"T: Type"}, "*Type_Info"}},
+      {"is_constant", {{"expression: Any"}, "bool"}},
+      {"initializer_of", {{"T: Type"}, "(*T) #no_context"}},
+      {"print", {{"format: string", "args: ..Any", "to_standard_error: bool = false"}, ""}},
+      {"sprint", {{"format: string", "args: ..Any"}, "string"}},
+      {"tprint", {{"format: string", "args: ..Any"}, "string"}},
+      {"write_string", {{"s: string", "to_standard_error: bool = false"}, ""}},
+      {"alloc", {{"size: s64", "allocator: Allocator = context.allocator"}, "*void"}},
+      {"free", {{"memory: *void", "allocator: Allocator = context.allocator"}, ""}},
+      {"realloc", {{"memory: *void", "size: s64", "old_size: s64", "allocator: Allocator = context.allocator"}, "*void"}},
+      {"New", {{"T: Type", "initialized: bool = true", "allocator: Allocator = context.allocator"}, "*T"}},
+      {"NewArray",
+       {{"count: s64", "T: Type", "initialized: bool = true", "allocator: Allocator = context.allocator"}, "[] T"}},
+      {"array_add", {{"array: *[..] T", "item: T = (a new element)"}, "*T"}},
+      {"array_reserve", {{"array: *[..] T", "capacity: s64"}, ""}},
+      {"array_free", {{"array: [] T"}, ""}},
+      {"array_reset", {{"array: *[..] T"}, ""}},
+      {"assert", {{"arg: bool", "message: string = \"\"", "args: ..Any", "loc: Source_Code_Location = #caller_location"}, ""}},
+      {"exit", {{"status: s32"}, ""}},
+      {"memcpy", {{"dest: *void", "source: *void", "count: s64"}, ""}},
+      {"memset", {{"dest: *void", "value: u8", "count: s64"}, ""}},
+      {"to_c_string", {{"s: string"}, "*u8"}},
+      {"get_command_line_arguments", {{}, "[] string"}},
+      {"volatile_load", {{"pointer: *T"}, "T"}},
+      {"volatile_store", {{"pointer: *T", "value: T"}, ""}},
+      {"sqrt", {{"x: float"}, "float"}},
+      {"sin", {{"x: float"}, "float"}},
+      {"cos", {{"x: float"}, "float"}},
+      {"tan", {{"x: float"}, "float"}},
+      {"floor", {{"x: float"}, "float"}},
+      {"ceil", {{"x: float"}, "float"}},
+      {"round", {{"x: float"}, "float"}},
+      {"exp", {{"x: float"}, "float"}},
+      {"log", {{"x: float"}, "float"}},
+      {"atan2", {{"y: float", "x: float"}, "float"}},
+      {"pow", {{"x: float", "y: float"}, "float"}},
+  };
+  auto it = table.find(name);
+  return it == table.end() ? nullptr : &it->second;
+}
+std::string builtin_signature_text(const std::string& name, const BuiltinSignature& sig) {
+  std::string s = name + " :: (";
+  for (size_t i = 0; i < sig.params.size(); ++i) s += (i ? ", " : "") + sig.params[i];
+  s += ")";
+  if (!sig.returns.empty()) s += " -> " + sig.returns;
+  return s;
+}
 
 // Turns what the check left (the syntax trees, their symbols and types, the
 // diagnostics) into an EditorAnalysis.
@@ -1067,12 +1144,18 @@ class EditorIndexer {
         type_hints(static_cast<Decl*>(n.get()));
       } else if (n->kind == NK::StaticIf) {
         auto* si = static_cast<StaticIf*>(n.get());
-        if (si->taken >= 0 && si->cond) {
+        if (si->taken >= 0 && si->cond && !si->in_template) {
           EditorLocation at = place(leftmost(si->cond)->loc, 0);
           if (!at.file.empty()) add_hint(at, si->taken ? "true:" : "false:", 0, false, true);
         }
       } else if (n->kind == NK::Expansion) {
         macro_expansion(static_cast<MacroExpansion*>(n.get()));
+      } else if (n->kind == NK::Insert) {
+        auto* ins = static_cast<Insert*>(n.get());
+        if (ins->from_code && ins->result) code_insert(ins->loc, print_stmts(ins->result->stmts));
+      } else if (n->kind == NK::Directive) {
+        auto* d = static_cast<DirectiveExpr*>(n.get());
+        if (d->name == "insert" && d->inserted) code_insert(d->loc, print_expr(d->inserted));
       }
     }
     inserted_text();
@@ -1155,40 +1238,46 @@ class EditorIndexer {
     }
   }
 
-  std::set<std::tuple<std::string, uint32_t, uint32_t>> expanded_;
-  // A macro's call: its body, as the code it expands to.
-  void macro_expansion(MacroExpansion* x) {
-    ProcLit* m = x->macro;
-    if (!m || !m->body) return;
-    EditorLocation at = place(x->loc, 0, m->name);
-    if (at.file.empty()) at = place(x->loc, 0);
-    EditorLocation from = place(m->body->loc, 1), to = place(m->body->end, 1);
-    if (at.file.empty() || from.file.empty() || to.file != from.file) return;
-    if (!expanded_.insert({at.file, at.line, at.col}).second) return;
-    std::string text = source_between(m->body->loc, m->body->end);
-    out_.expansions.push_back({at, "macro " + m->name + " (its body, as each call expands it)", text});
+  // Expansions by place: one entry per place, with each different text (an
+  // expansion inside a macro or a polymorphic procedure: one per expansion of that).
+  std::map<std::tuple<std::string, uint32_t, uint32_t>, size_t> expansion_at_;
+  void add_expansion(const EditorLocation& at, const std::string& title, const std::string& text) {
+    if (at.file.empty() || skip_file(at.file)) return;
+    auto key = std::make_tuple(at.file, at.line, at.col);
+    auto it = expansion_at_.find(key);
+    if (it != expansion_at_.end()) {  // (expanded again, by another expansion of the code it is in)
+      EditorExpansion& e = out_.expansions[it->second];
+      if (e.text != text && e.text.find("\n// ---- and, where expanded again:\n" + text) == std::string::npos)
+        e.text += "\n// ---- and, where expanded again:\n" + text;
+      return;
+    }
+    expansion_at_[key] = out_.expansions.size();
+    out_.expansions.push_back({at, title, text});
   }
 
-  // The text of a file from `a` to `b` (both included, `b` one character).
-  std::string source_between(SourceLoc a, SourceLoc b) {
-    if (a.file != b.file || a.file >= sm_.count()) return "";
-    const std::string& t = sm_.get(a.file).text;
-    auto offset = [&](SourceLoc l) {
-      size_t pos = 0;
-      for (uint32_t i = 1; i < l.line; ++i) {
-        size_t nl = t.find('\n', pos);
-        if (nl == std::string::npos) return t.size();
-        pos = nl + 1;
-      }
-      return std::min(t.size(), pos + (l.col ? l.col - 1 : 0));
-    };
-    size_t s = offset(a), e = offset(b);
-    return e >= s ? t.substr(s, e - s + 1) : "";
+  // A macro's call: the code it expanded to, as checked (its parameters
+  // declared with the arguments, then its body).
+  void macro_expansion(MacroExpansion* x) {
+    ProcLit* m = x->macro;
+    if (!m || !x->body) return;
+    EditorLocation at = place(x->loc, 0, m->name);
+    if (at.file.empty()) at = place(x->loc, 0);
+    if (at.file.empty()) return;
+    std::string name = m->name.empty() ? "<anonymous>" : m->name;
+    add_expansion(at, "macro " + name + ", expanded here (its arguments in place)", print_stmts(x->body->stmts));
+  }
+
+  // `#insert` of a Code value: the code it inserted, as checked.
+  void code_insert(SourceLoc loc, const std::string& text) {
+    EditorLocation at = place(loc, 0);
+    if (at.file.empty()) return;
+    std::string line = sm_.line_text(loc);
+    if (at.col >= 1 && line.compare(at.col - 1, 7, "#insert") == 0) at.len = 7;
+    add_expansion(at, "what #insert inserts here", text);
   }
 
   // `#insert` of a string, and the build strings of add_build_string: the text, where it went.
   void inserted_text() {
-    std::map<std::tuple<std::string, uint32_t, uint32_t>, size_t> at_index;
     for (uint32_t id = 0; id < sm_.count(); ++id) {
       const auto& f = sm_.get(id);
       if (f.origin.line == 0) continue;
@@ -1196,17 +1285,9 @@ class EditorIndexer {
       if (at.file.empty()) continue;
       std::string line = sm_.line_text(f.origin);
       if (line.compare(at.col - 1, 7, "#insert") == 0) at.len = 7;
-      auto key = std::make_tuple(at.file, at.line, at.col);
-      auto it = at_index.find(key);
-      if (it != at_index.end()) {  // (inserted again, by another expansion of the code it is in)
-        EditorExpansion& e = out_.expansions[it->second];
-        if (e.text.find(f.text) == std::string::npos) e.text += "\n// ---- and, where expanded again:\n" + f.text;
-        continue;
-      }
-      at_index[key] = out_.expansions.size();
-      out_.expansions.push_back({at, f.path.rfind("<build string", 0) == 0 ? "the build string (add_build_string)"
-                                                                               : "what #insert inserts here",
-                                 f.text});
+      add_expansion(at, f.path.rfind("<build string", 0) == 0 ? "the build string (add_build_string)"
+                                                              : "what #insert inserts here",
+                    f.text);
     }
   }
 
@@ -1572,6 +1653,15 @@ class EditorIndexer {
         if (!d->values.empty()) p += " = ...";
         n.params.push_back(p);
       }
+    } else if (s->kind == SymKind::Builtin) {
+      if (const BuiltinSignature* sig = builtin_signature(s->name)) {
+        n.is_proc = true;
+        n.detail = builtin_signature_text(s->name, *sig);
+        for (const std::string& p : sig->params) {
+          size_t eq = p.find(" = ");
+          n.params.push_back(eq == std::string::npos ? p : p.substr(0, eq) + " = ...");
+        }
+      }
     } else if (s->kind == SymKind::PolyProc && s->proc) {  // (its parameters' types are patterns: their names)
       n.is_proc = true;
       for (const Decl* d : s->proc->params) n.params.push_back(d->names.empty() ? "_" : d->names[0].name);
@@ -1754,7 +1844,10 @@ class EditorIndexer {
       case SymKind::Module: return s->name + " :: #import (a module)";
       case SymKind::Library: return s->name + " :: " + (s->library && s->library->system ? "#system_library" : "#library") +
                                     (s->library ? " \"" + s->library->lib_name + "\"" : "");
-      case SymKind::Builtin: return s->name + "    (built in)";
+      case SymKind::Builtin:
+        if (const BuiltinSignature* sig = builtin_signature(s->name))
+          return builtin_signature_text(s->name, *sig) + "    (built in)";
+        return s->name + "    (built in)";
       default: return source_line(s);
     }
   }

@@ -4,18 +4,41 @@
   "description": "Jai for Visual Studio Code: syntax highlighting and the ojay language server (errors as you type, hover, go to definition, completion, references, rename, semantic highlighting, inlay hints)",
   "version": "0.1.0",
   "publisher": "ojay",
-  "license": "SEE LICENSE IN ../../LICENSE.md",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/tim-programmer/ojay.git",
+    "directory": "editors/vscode"
+  },
+  "homepage": "https://github.com/tim-programmer/ojay/blob/main/docs/lsp.md",
+  "bugs": {
+    "url": "https://github.com/tim-programmer/ojay/issues"
+  },
+  "keywords": [
+    "jai",
+    "ojay",
+    "language server",
+    "lsp"
+  ],
   "engines": {
     "vscode": "^1.75.0"
   },
-  "categories": ["Programming Languages"],
+  "categories": [
+    "Programming Languages"
+  ],
+  "activationEvents": [],
   "main": "./extension.js",
   "contributes": {
     "languages": [
       {
         "id": "jai",
-        "aliases": ["Jai", "jai"],
-        "extensions": [".jai"],
+        "aliases": [
+          "Jai",
+          "jai"
+        ],
+        "extensions": [
+          ".jai"
+        ],
         "configuration": "./language-configuration.json"
       }
     ],
@@ -48,19 +71,27 @@
         },
         "ojay.target": {
           "type": "string",
-          "enum": ["x86_64", "arm32", "riscv32"],
+          "enum": [
+            "x86_64",
+            "arm32",
+            "riscv32"
+          ],
           "default": "x86_64",
           "description": "The compiler whose target the code is checked for (its CPU, OS and pointer size, for #if)."
         },
         "ojay.mainFiles": {
           "type": "array",
-          "items": { "type": "string" },
+          "items": {
+            "type": "string"
+          },
           "default": [],
           "description": "The main programs to check (relative to the workspace folder). Empty: each open file that no other checked program loads is checked as a program."
         },
         "ojay.compilerArgs": {
           "type": "array",
-          "items": { "type": "string" },
+          "items": {
+            "type": "string"
+          },
           "default": [],
           "description": "Compiler options for the checks, e.g. [\"-I\", \"modules\", \"--os\", \"freertos\"]."
         }
@@ -68,7 +99,11 @@
     }
   },
   "scripts": {
-    "package": "vsce package"
+    "vscode:prepublish": "node -e \"require('fs').copyFileSync('../../LICENSE.md', 'LICENSE.md')\"",
+    "package": "vsce package",
+    "publish:marketplace": "vsce publish",
+    "publish:openvsx": "npx ovsx publish",
+    "test": "node test/run.js"
   },
   "dependencies": {
     "vscode-languageclient": "^9.0.1"

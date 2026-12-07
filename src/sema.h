@@ -228,6 +228,11 @@ class SemaSession {
   void add_build_file(const std::string& path, SourceLoc loc);
   void finish();
   bool complete() const;  // COMPLETE was given
+  // For editors, after the analysis: checks the polymorphic procedures and
+  // macros that nothing instantiated or expanded (those `wanted` accepts),
+  // with their type variables as Polymorphic_Variable types, so that the
+  // names in them are resolved. Errors are dropped (and no #run runs).
+  void check_templates(const std::function<bool(SourceLoc)>& wanted);
 
   struct Impl;
 

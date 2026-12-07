@@ -170,7 +170,7 @@ def main():
     h = hover_text(c.at("textDocument/hover", MAIN, *position(MAIN, "Color.GREEN", 7)))
     check("Color.GREEN :: 1" in h, f"hover on an enum member: {h!r}")
     h = hover_text(c.at("textDocument/hover", MAIN, *position(MAIN, "print(", 1)))
-    check("print" in h, f"hover on a procedure from Basic: {h!r}")
+    check("print :: (format: string" in h and "built in" in h, f"hover on a procedure from Basic: {h!r}")
 
     d = c.at("textDocument/definition", MAIN, *position(MAIN, "add(p.x", 0))
     check(d and d["uri"] == uri(MAIN) and d["range"]["start"]["line"] == position(MAIN, "add ::")[0],
@@ -300,6 +300,20 @@ def main():
     sig = c.at("textDocument/signatureHelp", MAIN, line, end)
     check(sig and sig["signatures"][0]["label"].startswith("area ::") and sig["activeParameter"] == 0,
           f"signature help after a nested literal: {sig!r}")
+    edited, line, end = with_line("helper();", '    print("% %", 1, ')
+    c.change(MAIN, edited)
+    c.wait_diagnostics(MAIN)
+    sig = c.at("textDocument/signatureHelp", MAIN, line, end)
+    check(sig and sig["signatures"][0]["label"].startswith("print :: (format: string, args: ..Any") and
+          sig["activeParameter"] == 2, f"signature help of a built-in procedure: {sig!r}")
+    edited, line, end = with_line("helper();", "    q := New(Point, ")
+    c.change(MAIN, edited)
+    c.wait_diagnostics(MAIN)
+    sig = c.at("textDocument/signatureHelp", MAIN, line, end)
+    params = sig["signatures"][0]["parameters"] if sig else []
+    label = sig["signatures"][0]["label"] if sig else ""
+    check(len(params) == 3 and label[params[1]["label"][0]:params[1]["label"][1]] == "initialized: bool",
+          f"signature help of New: {sig!r}")
     c.change(MAIN, text)
     check(c.wait_diagnostics(MAIN) == [], "back to the program")
 
@@ -391,11 +405,50 @@ def main():
     check(all(got.get(k) == v for k, v in want.items()), f"inlay hints: {got!r}")
     check(position(EXTRAS, "x: int", 1) not in got, "no type hint where the type is written")
 
-    h = hover_text(c.at("textDocument/hover", EXTRAS, *position(EXTRAS, "#insert", 1)))
+    h = hover_text(c.at("textDocument/hover", EXTRAS, *position(EXTRAS, "#insert \"inserted", 1)))
     check("inserted_value := 42;" in h, f"hover on an #insert shows what it inserts: {h!r}")
     h = hover_text(c.at("textDocument/hover", EXTRAS, *position(EXTRAS, "twice(n)", 1)))
-    check("twice :: (x: s64) -> s64 #expand" in h and "return x * 2;" in h, f"hover on a macro's call: {h!r}")
-    x = c.at("ojay/expansion", EXTRAS, *position(EXTRAS, "#insert", 1))
+    check("twice :: (x: s64) -> s64 #expand" in h and "x := n;\nreturn x * 2;" in h,
+          f"hover on a macro's call shows its expansion, the argument in place: {h!r}")
+    x = c.at("ojay/expansion", EXTRAS, *position(EXTRAS, "repeat(#code", 1))
+    check(x and "repeat" in x["title"] and x["text"].count("n += 1;") == 2,
+          f"a macro's expansion with its Code argument inserted: {x!r}")
+    x = c.at("ojay/expansion", EXTRAS, *position(EXTRAS, "#insert plus_one", 1))
+    check(x and x["text"] == "n + 1", f"#insert of a Code value as an expression: {x!r}")
+    x = c.at("ojay/expansion", EXTRAS, *position(EXTRAS, "#insert code;", 1))
+    check(x and x["text"] == "n += 1;", f"#insert of a Code value in a macro: {x!r}")
+
+    # ---- templates nothing instantiates or expands
+    h = hover_text(c.at("textDocument/hover", EXTRAS, *position(EXTRAS, "count := items", 0)))
+    check("count: s64" in h, f"hover in a polymorphic procedure nothing calls: {h!r}")
+    h = hover_text(c.at("textDocument/hover", EXTRAS, *position(EXTRAS, "items.count", 0)))
+    check("items: []$T" in h, f"hover on a parameter of a type variable's type: {h!r}")
+    d = c.at("textDocument/definition", EXTRAS, *position(EXTRAS, "return fallback", 7))
+    check(d and d["range"]["start"]["line"] == position(EXTRAS, "fallback: T")[0] and
+          d["range"]["start"]["character"] == position(EXTRAS, "fallback: T")[1],
+          f"definition in a polymorphic procedure nothing calls: {d!r}")
+    d = c.at("textDocument/definition", EXTRAS, *position(EXTRAS, "w);", 0))
+    check(d and d["range"]["start"] == dict(zip(("line", "character"), position(EXTRAS, "w := v"))),
+          f"definition in a macro nothing expands: {d!r}")
+    refs = c.request("textDocument/references", {"textDocument": {"uri": uri(EXTRAS)}, "position": dict(zip(
+        ("line", "character"), position(EXTRAS, "count := items"))), "context": {"includeDeclaration": True}})
+    check(len(refs or []) == 2, f"references in a polymorphic procedure nothing calls: {refs!r}")
+    got = {(h["position"]["line"], h["position"]["character"]): h["label"] for h in
+           c.request("textDocument/inlayHint", {"textDocument": {"uri": uri(EXTRAS)},
+                                                "range": {"start": {"line": 0, "character": 0},
+                                                          "end": {"line": 100, "character": 0}}})}
+    check(got.get(position(EXTRAS, "count := items", 5)) == ": s64", f"a type hint in a template: {got!r}")
+    with open(EXTRAS) as f:
+        extras = f.read()
+    edited = extras.replace("    count := items.count;", "    count := items.count;\n    items.")
+    c.change(EXTRAS, edited)
+    c.wait_diagnostics(EXTRAS)
+    line = edited.split("\n").index("    items.")
+    got = labels(c.at("textDocument/completion", EXTRAS, line, len("    items.")))
+    check({"count", "data"} <= set(got), f"completion in a polymorphic procedure nothing calls: {sorted(got)}")
+    c.change(EXTRAS, extras)
+    check(c.wait_diagnostics(EXTRAS) == [], "back to the extras program")
+    x = c.at("ojay/expansion", EXTRAS, *position(EXTRAS, "#insert \"inserted", 1))
     check(x and x["text"] == "inserted_value := 42;" and "#insert" in x["title"], f"ojay/expansion: {x!r}")
     check(c.at("ojay/expansion", EXTRAS, *position(EXTRAS, "n := 3")) is None, "ojay/expansion elsewhere: null")
     c.close()
